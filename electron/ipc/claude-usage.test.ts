@@ -265,6 +265,25 @@ describe('fetchClaudeUsage', () => {
   });
 
   it.skipIf(process.platform === 'darwin')(
+    'keeps showing the last endpoint answer once the token lapses',
+    async () => {
+      const request = vi.fn().mockResolvedValue(okCredits);
+      await fetchClaudeUsage({
+        now: NOW,
+        configDir: configWith({ accessToken: 'tok-123', expiresAt: NOW + 60_000 }),
+        request,
+      });
+      const result = await fetchClaudeUsage({
+        now: NOW + 120_000,
+        configDir: configWith({ accessToken: 'tok-123', expiresAt: NOW + 60_000 }),
+        request,
+      });
+      expect(result).toBe(okCredits);
+      expect(request).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === 'darwin')(
     'passes a failed lookup on, and shrugs off an empty one',
     async () => {
       const configDir = configWith({ accessToken: 'tok-123', expiresAt: NOW + 60_000 });
