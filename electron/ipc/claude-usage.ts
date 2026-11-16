@@ -32,6 +32,8 @@ interface SpendLimitJson extends RateWindowJson {
 }
 
 let latest: Extract<UsageResult, { status: 'ok' }> | null = null;
+/** The last usage endpoint answer, kept for the stretch when the login token has lapsed. */
+let lastFetched: Extract<UsageResult, { status: 'ok' }> | null = null;
 
 function parseWindow(value: unknown): UsageWindow | null {
   if (typeof value !== 'object' || value === null) return null;
@@ -108,6 +110,7 @@ export function recordClaudeStatusLine(body: unknown, now = Date.now()): boolean
 /** Forgets the last report. For tests. */
 export function resetClaudeUsage(): void {
   latest = null;
+  lastFetched = null;
 }
 
 function current(window: UsageWindow | null, now: number): UsageWindow | null {
@@ -279,7 +282,11 @@ export async function fetchClaudeUsage(opts: FetchClaudeUsageOptions = {}): Prom
   const json = await readCredentials(opts.configDir ?? claudeConfigDir());
   const credentials = json ? parseAccessToken(json) : null;
   if (!credentials) return reported;
-  if (credentials.expiresAt !== null && credentials.expiresAt <= now) return reported;
+  if (credentials.expiresAt !== null && credentials.expiresAt <= now) {
+    // Between sessions the token lapses and the bar would vanish; the last
+    // answer (with its own fetchedAt) is a better view than none.
+    return lastFetched ?? reported;
+  }
 
   const fetched = await (opts.request ?? requestUsage)({
     scope: 'claude-usage',
@@ -293,6 +300,7 @@ export async function fetchClaudeUsage(opts: FetchClaudeUsageOptions = {}): Prom
     },
     parse: (body) => parseClaudeUsageResponse(body, now),
   });
+  if (fetched.status === 'ok') lastFetched = fetched;
   // An empty lookup should not hide the more specific status line reason.
   return fetched.status === 'unavailable' ? reported : fetched;
 }
