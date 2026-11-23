@@ -11,7 +11,17 @@ import path from 'path';
 export const HOOK_TIMEOUT_SECONDS = 10;
 
 /** Events that carry a `tool_name` and therefore need a matcher. */
-const TOOL_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest'];
+const TOOL_EVENTS = ['PostToolUseFailure', 'PermissionRequest'];
+/**
+ * Every hook launches a shell, `cmd.exe` and `curl` on Windows, so firing one
+ * for each tool call piles processes up across agents. Read-only lookups are
+ * the most frequent calls and the least informative: they rarely prompt, and
+ * the agent is already `working` from the events around them. Everything else
+ * still reports.
+ */
+const QUIET_TOOLS = ['Read', 'Grep', 'Glob', 'LS', 'NotebookRead'];
+export const BUSY_TOOL_MATCHER = `^(?!(?:${QUIET_TOOLS.join('|')})$).*`;
+const BUSY_TOOL_EVENTS = ['PreToolUse', 'PostToolUse'];
 const TURN_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure'];
 // Not status on their own: they tell a lead turn's end from a sub-agent still running.
 const SUBAGENT_EVENTS = ['SubagentStart', 'SubagentStop'];
@@ -131,6 +141,9 @@ export function buildClaudeHookSettings(
   const hooks: Record<string, HookGroup[]> = {};
   for (const event of [...TURN_EVENTS, ...SUBAGENT_EVENTS]) hooks[event] = [{ hooks: [hook] }];
   for (const event of TOOL_EVENTS) hooks[event] = [{ matcher: '*', hooks: [hook] }];
+  for (const event of BUSY_TOOL_EVENTS) {
+    hooks[event] = [{ matcher: BUSY_TOOL_MATCHER, hooks: [hook] }];
+  }
   hooks.Notification = [{ matcher: NOTIFICATION_MATCHER, hooks: [hook] }];
   return statusLine ? { hooks, statusLine } : { hooks };
 }

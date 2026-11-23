@@ -28,7 +28,14 @@ describe('buildClaudeHookSettings', () => {
   });
 
   it('matches every tool and only the blocking notification types', () => {
-    expect(settings.hooks.PreToolUse[0].matcher).toBe('*');
+    const busy = new RegExp(settings.hooks.PreToolUse[0].matcher ?? '');
+    expect(settings.hooks.PostToolUse[0].matcher).toBe(settings.hooks.PreToolUse[0].matcher);
+    expect(busy.test('Bash')).toBe(true);
+    expect(busy.test('Edit')).toBe(true);
+    expect(busy.test('mcp__parallel-code__create_task')).toBe(true);
+    expect(busy.test('Read')).toBe(false);
+    expect(busy.test('Grep')).toBe(false);
+    expect(busy.test('Glob')).toBe(false);
     expect(settings.hooks.PermissionRequest[0].matcher).toBe('*');
     expect(settings.hooks.Stop[0].matcher).toBeUndefined();
     expect(settings.hooks.Notification[0].matcher).toBe(
