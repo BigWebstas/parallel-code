@@ -16,7 +16,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Notify } from './notify.js';
 import { RingBuffer } from '../remote/ring-buffer.js';
-import { resolveTerminalShell } from '../user-shell.js';
+import { interactiveShellArgs, resolveTerminalShell } from '../user-shell.js';
 import { launchProgram, locateWindowsCommand } from '../windows-launch.js';
 import {
   bindMount,
@@ -1091,6 +1091,8 @@ export async function spawnAgent(
   if (handingOff.has(args.agentId)) throw new Error('Wait for the view switch to finish.');
   const channelId = args.onOutput.__CHANNEL_ID__;
   const command = args.command || resolveTerminalShell();
+  // A terminal panel passes `-l` for a login shell; PowerShell and cmd.exe would run it as a command.
+  if (!args.command) args = { ...args, args: interactiveShellArgs(command, args.args) };
   // HOME is frequently unset on Windows and '/' is drive-relative there;
   // fall back to USERPROFILE / the OS home directory instead.
   const cwd = args.cwd || process.env.HOME || process.env.USERPROFILE || safeHomedir();

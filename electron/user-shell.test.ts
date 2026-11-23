@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { resolveTerminalShell, resolveUserShell } from './user-shell.js';
+import { interactiveShellArgs, resolveTerminalShell, resolveUserShell } from './user-shell.js';
+
+describe('interactiveShellArgs', () => {
+  it('drops the login flag for PowerShell and cmd.exe', () => {
+    expect(interactiveShellArgs('C:\\Program Files\\PowerShell\\7\\pwsh.exe', ['-l'])).toEqual([]);
+    expect(
+      interactiveShellArgs('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
+        '-l',
+      ]),
+    ).toEqual([]);
+    expect(interactiveShellArgs('C:\\Windows\\System32\\cmd.exe', ['-l'])).toEqual([]);
+  });
+
+  it('keeps it for POSIX shells', () => {
+    expect(interactiveShellArgs('/bin/zsh', ['-l'])).toEqual(['-l']);
+    expect(interactiveShellArgs('C:\\Program Files\\Git\\bin\\bash.exe', ['-l'])).toEqual(['-l']);
+  });
+});
 
 const mockUserInfo = {
   username: 'test-user',

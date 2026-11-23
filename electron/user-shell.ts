@@ -74,6 +74,22 @@ function resolveShell(
 }
 
 /**
+ * Arguments for an interactive terminal. The panels ask for a login shell with
+ * `-l`, which only POSIX shells understand: cmd.exe and PowerShell take it for
+ * a command to run and print "-l : The term '-l' is not recognized".
+ */
+export function interactiveShellArgs(shell: string, args: readonly string[]): string[] {
+  const base = path.win32
+    .basename(shell)
+    .toLowerCase()
+    .replace(/\.exe$/, '');
+  if (base === 'cmd' || base === 'powershell' || base === 'pwsh') {
+    return args.filter((arg) => arg !== '-l');
+  }
+  return [...args];
+}
+
+/**
  * Shell-specific argv for running `command`. POSIX shells take `-c`;
  * cmd.exe needs `/d /s /c` (`/d` skips AutoRun, `/s` keeps quoting sane) and
  * PowerShell needs `-Command`. Without this, `cmd.exe -c "..."` treats `-c`
