@@ -226,7 +226,13 @@ async function removeWorktreeDir(repoRoot: string, worktreePath: string): Promis
   if (process.platform === 'win32') await prepareTreeForRemoval(worktreePath);
 
   try {
-    await exec('git', ['worktree', 'remove', '--force', worktreePath], { cwd: repoRoot });
+    // Bounded: a git that never returns (a held handle, a stuck hook) would
+    // otherwise keep the task in its closing state forever, and the direct
+    // removal below never got its turn. A timeout falls through to it.
+    await exec('git', ['worktree', 'remove', '--force', worktreePath], {
+      cwd: repoRoot,
+      timeout: GIT_REMOVE_TIMEOUT_MS,
+    });
     logDebug('git', `removeWorktreeDir: git worktree remove succeeded for ${worktreePath}`);
     return;
   } catch (err) {
@@ -301,7 +307,9 @@ async function removeDirWithRetries(dirPath: string): Promise<unknown> {
       try {
         // Separate args: execFile escapes embedded quotes as \", which cmd.exe
         // rejects ("syntax is incorrect") and so made this fallback never work.
-        await exec('cmd.exe', ['/d', '/c', 'rmdir', '/s', '/q', dirPath]);
+        await exec('cmd.exe', ['/d', '/c', 'rmdir', '/s', '/q', dirPath], {
+          timeout: GIT_REMOVE_TIMEOUT_MS,
+        });
         if (!fs.existsSync(dirPath)) {
           logDebug(
             'git',
@@ -816,6 +824,8 @@ export interface RemoveWorktreeOptions {
  * waiting; the ladder keeps going in the background and may still succeed.
  */
 const REMOVAL_BUDGET_MS = 25_000;
+/** Longest a single git or rmdir call may run while removing a worktree. */
+const GIT_REMOVE_TIMEOUT_MS = 20_000;
 
 async function withRemovalBudget(
   removal: Promise<void>,
