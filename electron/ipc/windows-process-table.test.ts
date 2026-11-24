@@ -43,4 +43,15 @@ describe.skipIf(process.platform !== 'win32')('readWindowsProcessTable (real Pow
     expect(self?.startTicks).toBeGreaterThan(0);
     expect((await readWindowsProcessTable()).length).toBeGreaterThan(10);
   }, 60_000);
+
+  it('lets simultaneous reads share one answer instead of failing', async () => {
+    const [a, b, c] = await Promise.all([
+      readWindowsProcessTable(),
+      readWindowsProcessTable(),
+      readWindowsProcessTable(),
+    ]);
+    expect(a.length).toBeGreaterThan(10);
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+  }, 60_000);
 });
