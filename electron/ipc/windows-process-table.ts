@@ -104,12 +104,26 @@ function startHelper(): Helper {
 
 /** The whole Windows process table, from a helper that is started on first use. */
 export function readWindowsProcessTable(): Promise<ProcRow[]> {
+  // Callers that arrive while a read runs (the footer poll, a task close) share
+  // its answer instead of failing, which made the close skip its leftover scan.
+  if (inFlight) return inFlight;
+  const read = readOnce();
+  inFlight = read;
+  const clear = (): void => {
+    if (inFlight === read) inFlight = null;
+  };
+  read.then(clear, clear);
+  return read;
+}
+
+let inFlight: Promise<ProcRow[]> | null = null;
+
+function readOnce(): Promise<ProcRow[]> {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(stopHelper, IDLE_STOP_MS);
   idleTimer.unref();
 
   const current = (helper ??= startHelper());
-  if (current.pending) return Promise.reject(new Error('process table read already in flight'));
   return new Promise<ProcRow[]>((resolve, reject) => {
     const timeout = setTimeout(() => {
       stopHelper();
