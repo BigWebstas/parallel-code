@@ -7,7 +7,8 @@ import { sf } from '../lib/fontScale';
 import type { ResourceSnapshot } from '../ipc/types';
 import { ActivityIcon } from './icons';
 import { ResourcesBreakdown } from './ResourcesBreakdown';
-import { cpuShare, formatBytes, formatCpu, snapshotTotals } from './resources-format';
+import { store } from '../store/core';
+import { cpuShare, formatBytes, formatCpu, runawayGroup, snapshotTotals } from './resources-format';
 
 // The button's live total needs a slow background sample; the open panel a quicker one.
 const OPEN_POLL_MS = 2000;
@@ -92,9 +93,17 @@ export function ResourcesPanel() {
       const memory =
         current.totalMemoryBytes > 0 ? (totals.memoryBytes / current.totalMemoryBytes) * 100 : 0;
       if (cpu >= NEAR_CAPACITY_SHARE || memory >= NEAR_CAPACITY_SHARE) return theme.error;
-      if (cpu >= BUSY_CPU_SHARE) return theme.warning;
+      if (cpu >= BUSY_CPU_SHARE || runawayGroup(current)) return theme.warning;
     }
     return open() ? theme.fg : theme.fgMuted;
+  };
+
+  const buttonTitle = () => {
+    const current = snapshot();
+    const runaway = current ? runawayGroup(current) : null;
+    if (!runaway) return 'CPU and memory per agent';
+    const owner = runaway.taskId ? store.tasks[runaway.taskId]?.name : undefined;
+    return `${owner ?? 'An agent'} has ${runaway.processes.length} processes running. A script in it may be starting them faster than they exit.`;
   };
 
   createEffect(() => {
@@ -140,7 +149,7 @@ export function ResourcesPanel() {
         ref={button}
         type="button"
         aria-expanded={open()}
-        title="CPU and memory per agent"
+        title={buttonTitle()}
         onClick={toggle}
         style={{
           'margin-left': 'auto',
