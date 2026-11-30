@@ -36,7 +36,10 @@ vi.mock('child_process', async (importOriginal) => {
     (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
     {
       [promisify.custom]: (file: string, args: string[], opts: object) => {
-        gitSpawns.push(args);
+        // Windows prepends `-c core.longpaths=true`; count the command itself.
+        gitSpawns.push(
+          args[0] === '-c' && args[1] === 'core.longpaths=true' ? args.slice(2) : args,
+        );
         return run(file, args, opts);
       },
     },
