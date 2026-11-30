@@ -5,11 +5,13 @@ import { expectDefined, type MockStoreHarness } from './test-helpers';
 import { showNotification } from './notification';
 
 // Hoisted so these refs are available both in vi.mock() factories and in test bodies.
-const { mockInvoke, mockIsAgentBracketedPasteEnabled, mockSaveState } = vi.hoisted(() => ({
-  mockInvoke: vi.fn(),
-  mockIsAgentBracketedPasteEnabled: vi.fn(),
-  mockSaveState: vi.fn(),
-}));
+const { mockInvoke, mockIsAgentBracketedPasteEnabled, mockRefreshBranchFacts, mockSaveState } =
+  vi.hoisted(() => ({
+    mockInvoke: vi.fn(),
+    mockRefreshBranchFacts: vi.fn(),
+    mockIsAgentBracketedPasteEnabled: vi.fn(),
+    mockSaveState: vi.fn(),
+  }));
 const core = vi.hoisted(() => ({
   harness: undefined as
     | MockStoreHarness<{
@@ -96,6 +98,7 @@ vi.mock('./core', async () => {
 });
 
 vi.mock('./persistence', () => ({ saveState: mockSaveState }));
+vi.mock('./app-facts', () => ({ refreshBranchFacts: mockRefreshBranchFacts }));
 vi.mock('./focus', () => ({ setTaskFocusedPanel: vi.fn() }));
 vi.mock('./projects', () => ({
   getProject: vi.fn(),
@@ -103,7 +106,13 @@ vi.mock('./projects', () => ({
   getProjectBranchPrefix: vi.fn(),
   isProjectMissing: vi.fn(),
 }));
-vi.mock('../lib/bookmarks', () => ({ setPendingShellCommand: vi.fn() }));
+vi.mock('../lib/bookmarks', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/bookmarks')>()),
+  setPendingShellCommand: vi.fn(),
+}));
+// No close animation: a closed task leaves the store on a 0ms timer, which the
+// top-level afterEach drains, so it cannot delete the next test's same-id task.
+vi.mock('../lib/reducedMotion', () => ({ prefersMotion: () => false }));
 vi.mock('./taskStatus', () => ({
   markAgentSpawned: vi.fn(),
   markAgentBusy: vi.fn(),
@@ -157,6 +166,7 @@ vi.stubGlobal('window', {
 
 import {
   createTask,
+  createImportedTask,
   initMCPListeners,
   setTaskControl,
   collapseTask,
@@ -183,12 +193,25 @@ import {
   selectActiveNeighborAfterRemoval,
   updateTaskName,
   forgetTask,
+  runBookmarkInTask,
+  spawnProgramForTask,
+  spawnShellForTask,
+  startRunInTask,
+  stopRunInTask,
+  closeShell,
 } from './tasks';
+import {
+  consumePendingRunScript,
+  forgetRunShells,
+  noteRunShellExit,
+  runShellId,
+  runState,
+} from './runs';
 import { armSpCompletion, fireSpCompletion, onTaskRenamed } from './superProductivity';
 import { updateTaskBranch } from './task-branch';
 import { getCoordinatorChildren } from './sidebar-order';
 import { recordMergedLines, recordTaskMerged } from './completion';
-import { markAgentSpawned, rescheduleTaskStatusPolling } from './taskStatus';
+import { isAgentIdle, markAgentSpawned, rescheduleTaskStatusPolling } from './taskStatus';
 import { saveState } from './persistence';
 import { MAX_PROMPT_HISTORY } from '../lib/prompt-history';
 import { getProject, getProjectBranchPrefix, getProjectPath, isProjectMissing } from './projects';
@@ -266,6 +289,11 @@ describe('task record helpers', () => {
   );
 });
 
+afterEach(async () => {
+  // Timers of equal delay fire in order, so pending task removals run first.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
   const harness = expectDefined(core.harness, 'mock store harness');
@@ -303,6 +331,34 @@ describe('task removal beside the board', () => {
   it('keeps the side panel when another task goes', () => {
     forgetTask('other', []);
     expect(state().boardPeek).toBe(true);
+  });
+
+  it('keeps suggestions the user never answered as board ideas', () => {
+    const suggestion = { id: 'suggestion_ab12cd34', createdAt: 1, tldr: 'Why.' };
+    Object.assign(mockTasks.shown, {
+      projectId: 'p1',
+      taskSuggestions: [
+        { ...suggestion, title: 'Fix badge', prompt: 'Edit README.md.', status: 'pending' },
+        {
+          ...suggestion,
+          id: 'suggestion_00000001',
+          title: 'Gone',
+          prompt: '',
+          status: 'dismissed',
+        },
+      ],
+    });
+    state().taskIdeas = [{ id: 'old', text: 'Older idea', projectId: null, createdAt: 0 }];
+    forgetTask('shown', []);
+    expect(state().taskIdeas).toEqual([
+      {
+        id: expect.any(String),
+        text: 'Fix badge\n\nEdit README.md.',
+        projectId: 'p1',
+        createdAt: expect.any(Number),
+      },
+      { id: 'old', text: 'Older idea', projectId: null, createdAt: 0 },
+    ]);
   });
 });
 
@@ -532,6 +588,51 @@ describe('MCP_TaskCreated IPC handler', () => {
     expect(mockTasks['sub-task-1'].signalDoneConsumed).toBe(true);
     taskCreatedHandler(baseEvent);
     expect(mockTasks['sub-task-1'].completion).toEqual(completion);
+  });
+
+  it("opens a setup terminal with the project's setup script, once per sub-task", () => {
+    vi.mocked(getProject).mockReturnValueOnce({
+      id: 'proj-1',
+      path: '/repo',
+      worktreeSetupScript: 'npm ci',
+    } as never);
+    taskCreatedHandler(baseEvent);
+    taskCreatedHandler(baseEvent);
+    const shellIds = mockTasks['sub-task-1'].shellAgentIds;
+    expect(shellIds).toHaveLength(1);
+    expect(consumePendingSetupScript(shellIds[0])).toBe('npm ci');
+    forgetSetupShells(shellIds);
+  });
+
+  it("skips the setup terminal for a Docker coordinator's sub-task", () => {
+    // Shells of sub-tasks run on the host, so the setup would miss the container.
+    vi.mocked(getProject).mockReturnValueOnce({
+      id: 'proj-1',
+      path: '/repo',
+      worktreeSetupScript: 'npm ci',
+    } as never);
+    mockTasks['coordinator-1'] = { agentIds: [], shellAgentIds: [], dockerMode: true };
+    try {
+      taskCreatedHandler(baseEvent);
+      expect(mockTasks['sub-task-1'].shellAgentIds).toEqual([]);
+    } finally {
+      delete mockTasks['coordinator-1'];
+    }
+  });
+
+  it("forgets the sub-task's setup terminal when the coordinator closes it", () => {
+    vi.mocked(getProject).mockReturnValueOnce({
+      id: 'proj-1',
+      path: '/repo',
+      worktreeSetupScript: 'npm ci',
+    } as never);
+    Object.assign(expectDefined(core.harness, 'mock store harness').store, { taskGitStatus: {} });
+    taskCreatedHandler(baseEvent);
+    const [shellId] = mockTasks['sub-task-1'].shellAgentIds;
+    const closedHandler = expectDefined(ipcHandlers.get(IPC.MCP_TaskClosed), 'closed handler');
+    closedHandler({ taskId: 'sub-task-1' });
+    expect(setupShellState(shellId)).toBeUndefined();
+    expect(consumePendingSetupScript(shellId)).toBeUndefined();
   });
 
   it('regression: sub-tasks must not be created without controlledBy defined', () => {
@@ -868,6 +969,178 @@ describe('collapseTask and reopen', () => {
   });
 });
 
+describe('suspend and resume scripts', () => {
+  const project = {
+    id: 'proj-1',
+    path: '/repo',
+    worktreeSuspendScript: 'docker compose stop',
+    worktreeResumeScript: 'docker compose start',
+  };
+  const lifecycleCalls = () =>
+    mockInvoke.mock.calls.filter(([c]) => c === IPC.RunWorktreeLifecycleScript);
+
+  beforeEach(() => {
+    vi.mocked(getProject).mockReturnValue(project as never);
+    vi.mocked(getProjectPath).mockReturnValue('/repo');
+    mockTasks.task = {
+      id: 'task',
+      name: 'Fix login',
+      agentIds: ['agent-1'],
+      shellAgentIds: ['shell-1'],
+      gitIsolation: 'worktree',
+      branchName: 'task/x',
+      worktreePath: '/repo/.worktrees/task/x',
+      projectId: 'proj-1',
+    };
+    mockTaskOrder.push('task');
+  });
+
+  afterEach(() => {
+    vi.mocked(getProject).mockReturnValue(undefined);
+    vi.mocked(getProjectPath).mockReturnValue(undefined);
+  });
+
+  it('suspends the worktree after the agents stop, and resumes it on restore', async () => {
+    await collapseTask('task');
+
+    const kinds = mockInvoke.mock.calls
+      .map(([c, args]) =>
+        c === IPC.KillAgent
+          ? `kill:${(args as { agentId: string }).agentId}`
+          : c === IPC.RunWorktreeLifecycleScript
+            ? (args as { kind: string }).kind
+            : undefined,
+      )
+      .filter(Boolean);
+    expect(kinds).toEqual(['kill:agent-1', 'kill:shell-1', 'suspend']);
+    expect(lifecycleCalls()[0]?.[1]).toEqual({
+      kind: 'suspend',
+      projectId: 'proj-1',
+      projectRoot: '/repo',
+      worktreePath: '/repo/.worktrees/task/x',
+      branchName: 'task/x',
+      script: 'docker compose stop',
+    });
+    expect(mockTasks.task.worktreeSuspended).toBe(true);
+
+    uncollapseTask('task');
+
+    expect(lifecycleCalls()[1]?.[1]).toMatchObject({
+      kind: 'resume',
+      worktreePath: '/repo/.worktrees/task/x',
+      script: 'docker compose start',
+    });
+    expect(mockTasks.task.worktreeSuspended).toBeUndefined();
+  });
+
+  it('never waits for the scripts: the task is minimized and restored at once', async () => {
+    let finishSuspend: (value: unknown) => void = () => undefined;
+    mockInvoke.mockImplementation((channel: string) =>
+      channel === IPC.RunWorktreeLifecycleScript
+        ? new Promise((resolve) => (finishSuspend = resolve))
+        : Promise.resolve(undefined),
+    );
+
+    await collapseTask('task');
+    expect(mockTasks.task.collapsed).toBe(true);
+    uncollapseTask('task');
+    expect(mockTasks.task.collapsed).toBe(false);
+    finishSuspend({});
+  });
+
+  it('reports a failed script in a notification naming the task', async () => {
+    mockInvoke.mockImplementation((channel: string, args: { kind?: string }) =>
+      Promise.resolve(
+        channel === IPC.RunWorktreeLifecycleScript
+          ? {
+              warning: `${args.kind === 'suspend' ? 'Suspend' : 'Resume'} script exited with code 1.`,
+            }
+          : undefined,
+      ),
+    );
+
+    await collapseTask('task');
+    await vi.waitFor(() =>
+      expect(showNotification).toHaveBeenCalledWith(
+        'Minimized “Fix login”. Suspend script exited with code 1.',
+        expect.anything(),
+      ),
+    );
+    uncollapseTask('task');
+    await vi.waitFor(() =>
+      expect(showNotification).toHaveBeenCalledWith(
+        'Restored “Fix login”. Resume script exited with code 1.',
+        expect.anything(),
+      ),
+    );
+    expect(mockTasks.task.collapsed).toBe(false);
+  });
+
+  it('reports a script the main process refused to run', async () => {
+    mockInvoke.mockImplementation((channel: string) =>
+      channel === IPC.RunWorktreeLifecycleScript
+        ? Promise.reject(new Error('worktreePath must be absolute'))
+        : Promise.resolve(undefined),
+    );
+
+    await collapseTask('task');
+
+    await vi.waitFor(() =>
+      expect(showNotification).toHaveBeenCalledWith(
+        'Minimized “Fix login”. Suspend script could not run: worktreePath must be absolute',
+        expect.anything(),
+      ),
+    );
+    expect(mockTasks.task.collapsed).toBe(true);
+  });
+
+  it('resumes only a task the suspend script ran for', async () => {
+    // Minimized before the project had a suspend script, e.g. in an earlier session.
+    mockTasks.task.collapsed = true;
+    mockTaskOrder = [];
+    mockCollapsedTaskOrder = ['task'];
+
+    uncollapseTask('task');
+
+    expect(lifecycleCalls()).toEqual([]);
+  });
+
+  it('marks nothing and resumes nothing without a suspend script', async () => {
+    vi.mocked(getProject).mockReturnValue({
+      ...project,
+      worktreeSuspendScript: undefined,
+    } as never);
+
+    await collapseTask('task');
+    expect(mockTasks.task.worktreeSuspended).toBeUndefined();
+    uncollapseTask('task');
+
+    expect(lifecycleCalls()).toEqual([]);
+  });
+
+  it('clears the mark without a resume script', async () => {
+    vi.mocked(getProject).mockReturnValue({ ...project, worktreeResumeScript: undefined } as never);
+
+    await collapseTask('task');
+    uncollapseTask('task');
+
+    expect(lifecycleCalls().map(([, args]) => (args as { kind: string }).kind)).toEqual([
+      'suspend',
+    ]);
+    expect(mockTasks.task.worktreeSuspended).toBeUndefined();
+  });
+
+  it('runs nothing for a task on the current branch', async () => {
+    mockTasks.task.gitIsolation = 'direct';
+    mockTasks.task.worktreePath = '/repo';
+
+    await collapseTask('task');
+    uncollapseTask('task');
+
+    expect(lifecycleCalls()).toEqual([]);
+  });
+});
+
 describe('hasActiveCoordinator condition — coordinator task removal', () => {
   it('condition is false when the store has no tasks', () => {
     const result = Object.values(mockTasks).some((t) => t.coordinatorMode && !t.closingStatus);
@@ -1088,6 +1361,40 @@ describe('MCP startup status transitions', () => {
     expect(mockTasks['child-a'].mcpStartupStatus).toBe('error');
     expect(mockTasks['child-b'].mcpStartupStatus).toBe('ready');
     expect(mockTasks['child-b'].mcpLaunchArgs).toEqual(['--mcp-config', '/tmp/child-b.json']);
+  });
+
+  it('keeps a hydrating child pending until its launch args arrive', async () => {
+    // A child that turns ready without launch args spawns with its stale saved
+    // --mcp-config, which spawn_agent rejects as custom MCP configuration.
+    mockTasks['coord-1'] = { agentIds: [], shellAgentIds: [], mcpStartupStatus: 'ready' };
+    mockTasks['child-1'] = {
+      agentIds: ['agent-child'],
+      shellAgentIds: [],
+      coordinatedBy: 'coord-1',
+      projectId: 'proj-1',
+      gitIsolation: 'worktree',
+      worktreePath: '/repo/.worktrees/child-1',
+      branchName: 'task/child-1',
+      mcpConfigPath: '/tmp/stale.json',
+    };
+    mockAgents['agent-child'] = { def: { command: 'claude', args: [] } };
+    let resolveHydrate: (value: { mcpLaunchArgs: string[] }) => void = () => {};
+    mockInvoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveHydrate = resolve;
+      }),
+    );
+
+    markTaskMcpPending('child-1');
+    const retry = retryTaskMcpStartup('child-1');
+    // Guard: an early "hydrated" signal (removed) used to mark the child ready here.
+    ipcHandlers.get('mcp_task_hydrated')?.({ taskId: 'child-1' });
+    expect(mockTasks['child-1'].mcpStartupStatus).toBe('pending');
+
+    resolveHydrate({ mcpLaunchArgs: ['--mcp-config', '/tmp/fresh.json'] });
+    await retry;
+    expect(mockTasks['child-1'].mcpStartupStatus).toBe('ready');
+    expect(mockTasks['child-1'].mcpLaunchArgs).toEqual(['--mcp-config', '/tmp/fresh.json']);
   });
 
   it('passes the saved completion and revision when hydrating a coordinated child', async () => {
@@ -1502,6 +1809,107 @@ describe('createTask initial agent state', () => {
   });
 });
 
+// Bringing back a worktree whose task was lost: the pane must reopen the
+// conversation that was running there, not start an empty one.
+describe('createImportedTask', () => {
+  const claude = {
+    id: 'claude-code',
+    name: 'Claude',
+    command: 'claude',
+    args: [],
+    resume_args: [],
+    skip_permissions_args: [],
+    description: 'Claude',
+  };
+  const worktree = {
+    path: '/repo/.worktrees/task/old-work-123456',
+    branch_name: 'task/old-work-123456',
+    has_committed_changes: true,
+    has_uncommitted_changes: false,
+    app_created: true,
+  };
+  const sessionId = '240604e8-6d6c-43ce-9178-6d63236f39a9';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    const harness = expectDefined(core.harness, 'mock store harness');
+    harness.reset(harness.state());
+    harness.store.preferUiMode = false;
+    mockTasks = {};
+    mockAgents = {};
+    mockTaskOrder = [];
+    vi.mocked(getProjectPath).mockReturnValue('/repo');
+    vi.mocked(isProjectMissing).mockReturnValue(false);
+    mockProjects = [{ id: 'proj-1', path: '/repo' }];
+    mockInvoke.mockResolvedValue(undefined);
+  });
+
+  it('resumes the chosen session in the first pane', async () => {
+    const taskId = await createImportedTask({
+      projectId: 'proj-1',
+      worktree,
+      agentDef: claude,
+      resumeSessionId: sessionId,
+    });
+    const task = mockTasks[taskId];
+    const agentId = expectDefined(task.agentIds[0], 'first pane id');
+    expect(task.agentSessionIds).toEqual({ [agentId]: sessionId });
+    expect(mockAgents[agentId]).toMatchObject({ resumed: true });
+  });
+
+  it('starts a fresh conversation without a session to resume', async () => {
+    const taskId = await createImportedTask({ projectId: 'proj-1', worktree, agentDef: claude });
+    const task = mockTasks[taskId];
+    const agentId = expectDefined(task.agentIds[0], 'first pane id');
+    expect(task.agentSessionIds?.[agentId]).toEqual(expect.any(String));
+    expect(task.agentSessionIds?.[agentId]).not.toBe(sessionId);
+    expect(mockAgents[agentId]).toMatchObject({ resumed: false });
+  });
+
+  it('leaves the worktree alone on close unless cleanup was chosen', async () => {
+    const kept = await createImportedTask({ projectId: 'proj-1', worktree, agentDef: claude });
+    expect(mockTasks[kept].externalWorktree).toBe(true);
+    mockTasks = {};
+    mockTaskOrder = [];
+    const owned = await createImportedTask({
+      projectId: 'proj-1',
+      worktree,
+      agentDef: claude,
+      cleanupOnClose: true,
+    });
+    expect(mockTasks[owned].externalWorktree).toBe(false);
+  });
+
+  it('takes focus unless told not to', async () => {
+    const state = expectDefined(core.harness, 'mock store harness').store as {
+      activeTaskId?: string;
+    };
+    const focused = await createImportedTask({ projectId: 'proj-1', worktree, agentDef: claude });
+    expect(state.activeTaskId).toBe(focused);
+    mockTasks = {};
+    mockTaskOrder = [];
+    const background = await createImportedTask({
+      projectId: 'proj-1',
+      worktree,
+      agentDef: claude,
+      activate: false,
+    });
+    expect(state.activeTaskId).toBe(focused);
+    expect(mockTasks[background]).toBeDefined();
+  });
+
+  it('creates one task when the same worktree is imported twice at once', async () => {
+    const opts = { projectId: 'proj-1', worktree, agentDef: claude };
+    const results = await Promise.allSettled([createImportedTask(opts), createImportedTask(opts)]);
+    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(Object.keys(mockTasks)).toHaveLength(1);
+    // The reservation ends with the import, so a later import after closing works.
+    mockTasks = {};
+    mockTaskOrder = [];
+    await expect(createImportedTask(opts)).resolves.toEqual(expect.any(String));
+  });
+});
+
 // ─── sendPrompt tests ─────────────────────────────────────────────────────────
 
 function writePayloads(): string[] {
@@ -1584,6 +1992,19 @@ describe('sendPrompt', () => {
 
     expect(writePayloads()).toEqual(['\x1b[I', '\x1b[200~hello Codex\x1b[201~', '\r']);
     expect(mockSetStore).toHaveBeenCalledWith('tasks', 'task-1', 'lastPrompt', 'hello Codex');
+  });
+
+  it('requests the question guard for every write of a babysit prompt', async () => {
+    await sendPrompt('task-1', 'agent-1', 'fix CI', { appPrompt: true, stopOnQuestion: true });
+    const writes = mockInvoke.mock.calls.filter(([channel]) => channel === IPC.WriteToAgent);
+    expect(writes.map(([, args]) => args)).toEqual(
+      ['\x1b[I', 'fix CI', '\r'].map((data) => ({
+        taskId: 'task-1',
+        agentId: 'agent-1',
+        data,
+        stopOnQuestion: true,
+      })),
+    );
   });
 
   it('sends raw prompt text when bracketed paste is not enabled', async () => {
@@ -2114,6 +2535,32 @@ describe('closeTask — IPC cleanup ordering', () => {
     expect(mockTasks['coord-1']?.closingStatus).toBe('removing');
   });
 
+  it("reports a failed teardown when a parent's worktree is removed", async () => {
+    vi.mocked(getCoordinatorChildren).mockReturnValue({ active: [], collapsed: [] });
+    mockTasks['coord-1'] = {
+      name: 'Fix login',
+      agentIds: ['agent-coord'],
+      shellAgentIds: [],
+      coordinatorMode: true,
+      gitIsolation: 'worktree',
+      projectId: 'proj-1',
+    };
+    mockInvoke.mockImplementation((channel: string) =>
+      Promise.resolve(
+        channel === IPC.DelegationRequest
+          ? { detachedChildIds: [], teardownWarning: 'Teardown script exited with code 1.' }
+          : undefined,
+      ),
+    );
+
+    await closeTask('coord-1');
+
+    expect(showNotification).toHaveBeenCalledWith(
+      'Closed “Fix login”. Teardown script exited with code 1.',
+      expect.anything(),
+    );
+  });
+
   it('detaches coordinator children without clearing backend review state', async () => {
     mockInvoke.mockImplementation(async (channel: string) =>
       channel === IPC.DelegationRequest ? { detachedChildIds: ['child-1'] } : undefined,
@@ -2339,6 +2786,17 @@ describe('Super Productivity completion wiring', () => {
     });
     expect(fireSpCompletion).toHaveBeenCalledWith('child-1');
     expect(fireSpCompletion).toHaveBeenCalledWith('child-2');
+  });
+
+  it('reports a failed teardown when the coordinator closes a subtask', () => {
+    const closedHandler = expectDefined(ipcHandlers.get(IPC.MCP_TaskClosed), 'closed handler');
+    Object.assign(expectDefined(core.harness, 'mock store harness').store, { taskGitStatus: {} });
+    mockTasks['child-4'] = { ...worktreeTask(), name: 'Fix login', coordinatedBy: 'coord-1' };
+    closedHandler({ taskId: 'child-4', teardownWarning: 'Teardown script exited with code 1.' });
+    expect(showNotification).toHaveBeenCalledWith(
+      'Closed “Fix login”. Teardown script exited with code 1.',
+      expect.anything(),
+    );
   });
 
   it('a subtask that merged earlier and is closed later still counts as merged', () => {
@@ -2714,5 +3172,172 @@ describe('mergeTask / pushTask preconditions', () => {
     vi.mocked(getProjectPath).mockReturnValue(undefined);
     await expect(pushTask('task-2', channel)).rejects.toThrow('Project folder not found');
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it('pushTask rereads the branch facts, so a card about origin is right at once', async () => {
+    const channel = { onmessage: undefined } as unknown as Parameters<typeof pushTask>[1];
+    mockTasks['task-1'] = {
+      agentIds: [],
+      shellAgentIds: [],
+      gitIsolation: 'worktree',
+      projectId: 'p',
+      branchName: 'task/one',
+    };
+    vi.mocked(getProjectPath).mockReturnValue('/repo');
+    mockInvoke.mockResolvedValue(undefined);
+    mockRefreshBranchFacts.mockClear();
+    await pushTask('task-1', channel);
+    expect(mockRefreshBranchFacts).toHaveBeenCalledWith('task-1');
+
+    mockRefreshBranchFacts.mockClear();
+    mockInvoke.mockRejectedValueOnce(new Error('rejected'));
+    await expect(pushTask('task-1', channel)).rejects.toThrow('rejected');
+    expect(mockRefreshBranchFacts).not.toHaveBeenCalled();
+  });
+});
+
+describe('runBookmarkInTask', () => {
+  it('never types a bookmark into a quiet program terminal such as a cloud session', () => {
+    mockTasks['task-b'] = { agentIds: [], shellAgentIds: [] };
+    const programId = spawnProgramForTask('task-b', { command: 'claude', args: ['--cloud', 'x'] });
+    vi.mocked(isAgentIdle).mockReturnValue(true);
+    mockInvoke.mockClear();
+    mockInvoke.mockResolvedValue(undefined);
+
+    runBookmarkInTask('task-b', 'npm test');
+
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      IPC.WriteToAgent,
+      expect.objectContaining({ agentId: programId }),
+    );
+    expect(mockTasks['task-b'].shellAgentIds).toHaveLength(2);
+  });
+});
+
+describe('run commands', () => {
+  const web = { id: 'run-web', name: 'web', command: 'npm run dev' };
+
+  beforeEach(() => {
+    mockTasks['task-r'] = { agentIds: [], shellAgentIds: [] };
+    mockInvoke.mockClear();
+    mockInvoke.mockResolvedValue(undefined);
+    vi.mocked(showNotification).mockClear();
+  });
+
+  afterEach(() => {
+    forgetRunShells(mockTasks['task-r']?.shellAgentIds ?? []);
+  });
+
+  it('starts a run in a terminal of its own that runs the command once', async () => {
+    await startRunInTask('task-r', web);
+    const [shellId] = mockTasks['task-r'].shellAgentIds;
+    expect(runShellId('task-r', 'run-web')).toBe(shellId);
+    expect(runState('task-r', 'run-web')).toBe('running');
+    expect(consumePendingRunScript(shellId)).toBe('npm run dev');
+    expect(consumePendingRunScript(shellId)).toBeUndefined();
+  });
+
+  it('restarts by closing the previous terminal, so each run keeps one log', async () => {
+    await startRunInTask('task-r', web);
+    const [first] = mockTasks['task-r'].shellAgentIds;
+    await startRunInTask('task-r', web);
+    expect(mockInvoke).toHaveBeenCalledWith(IPC.KillAgent, { agentId: first });
+    expect(mockTasks['task-r'].shellAgentIds).toHaveLength(1);
+    expect(mockTasks['task-r'].shellAgentIds[0]).not.toBe(first);
+    expect(runState('task-r', 'run-web')).toBe('running');
+  });
+
+  it('stops with Ctrl+C and reads the exit that follows as stopped, quietly', async () => {
+    await startRunInTask('task-r', web);
+    const [shellId] = mockTasks['task-r'].shellAgentIds;
+    stopRunInTask('task-r', 'run-web');
+    expect(mockInvoke).toHaveBeenCalledWith(IPC.WriteToAgent, { agentId: shellId, data: '\x03' });
+    // npm exits 1 on SIGINT; the user asked for the stop, so it is no failure.
+    noteRunShellExit(shellId, 'Fix login', 1);
+    expect(runState('task-r', 'run-web')).toBe('stopped');
+    expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  it('focuses the new terminal on every run, not a neighbour of the closed one', async () => {
+    const panels: Record<string, string> = {};
+    Object.assign(core.harness?.store ?? {}, { focusedPanel: panels });
+    const other = spawnShellForTask('task-r');
+    await startRunInTask('task-r', web);
+    expect(panels['task-r']).toBe('shell:1');
+    await startRunInTask('task-r', web);
+    expect(mockTasks['task-r'].shellAgentIds[0]).toBe(other);
+    expect(panels['task-r']).toBe('shell:1');
+  });
+
+  it('marks a command that ends on its own as finished, quietly', async () => {
+    await startRunInTask('task-r', web);
+    noteRunShellExit(mockTasks['task-r'].shellAgentIds[0], 'Fix login', 0);
+    expect(runState('task-r', 'run-web')).toBe('finished');
+    expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  // node-pty reports a process killed by a signal as exit code 0 with that signal.
+  it.each([
+    { how: 'a clean exit', exitCode: 0, signal: null, state: 'finished' },
+    { how: 'Ctrl+C typed in the terminal', exitCode: 0, signal: '2', state: 'stopped' },
+    { how: 'an outside kill', exitCode: 0, signal: '15', state: 'stopped' },
+    { how: 'a crash', exitCode: 1, signal: null, state: 'failed' },
+  ])('reads $how as $state from the PTY exit report', async ({ exitCode, signal, state }) => {
+    await startRunInTask('task-r', web);
+    noteRunShellExit(mockTasks['task-r'].shellAgentIds[0], 'Fix login', exitCode, signal);
+    expect(runState('task-r', 'run-web')).toBe(state);
+    if (state === 'failed') {
+      expect(showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('“web” stopped unexpectedly in “Fix login” (exit 1)'),
+        expect.anything(),
+      );
+    } else {
+      expect(showNotification).not.toHaveBeenCalled();
+    }
+  });
+
+  it('treats Ctrl+C typed in the terminal as a stop and a crash as a failure', async () => {
+    await startRunInTask('task-r', web);
+    noteRunShellExit(mockTasks['task-r'].shellAgentIds[0], 'Fix login', 130);
+    expect(runState('task-r', 'run-web')).toBe('stopped');
+
+    await startRunInTask('task-r', web);
+    noteRunShellExit(mockTasks['task-r'].shellAgentIds[0], 'Fix login', 1);
+    expect(runState('task-r', 'run-web')).toBe('failed');
+    expect(showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('“web” stopped unexpectedly in “Fix login” (exit 1)'),
+      expect.anything(),
+    );
+  });
+
+  it('starts one terminal when restart is pressed twice in quick succession', async () => {
+    await startRunInTask('task-r', web);
+    await Promise.all([startRunInTask('task-r', web), startRunInTask('task-r', web)]);
+    expect(mockTasks['task-r'].shellAgentIds).toHaveLength(1);
+  });
+
+  it('reads the exit of a terminal being closed as a stop, never a crash', async () => {
+    await startRunInTask('task-r', web);
+    const [shellId] = mockTasks['task-r'].shellAgentIds;
+    // On Windows a killed process reports a plain non-zero code and no signal.
+    mockInvoke.mockImplementation(async (channel) => {
+      if (channel === IPC.KillAgent) noteRunShellExit(shellId, 'Fix login', 1);
+    });
+    await closeShell('task-r', shellId);
+    expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  it('shows no run as running after the task is collapsed', async () => {
+    mockTasks['task-r'] = { id: 'task-r', agentIds: [], shellAgentIds: [] };
+    await startRunInTask('task-r', web);
+    await collapseTask('task-r');
+    expect(runState('task-r', 'run-web')).toBeUndefined();
+  });
+
+  it('forgets the run when its terminal closes', async () => {
+    await startRunInTask('task-r', web);
+    await closeShell('task-r', mockTasks['task-r'].shellAgentIds[0]);
+    expect(runState('task-r', 'run-web')).toBeUndefined();
+    expect(mockTasks['task-r'].shellAgentIds).toEqual([]);
   });
 });

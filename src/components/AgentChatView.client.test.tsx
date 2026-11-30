@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentChatView } from './AgentChatView';
 import type { ChatProps } from './chat/ChatView';
 import { store, setStore } from '../store/core';
+import { printedPrLink } from '../store/printed-pr-links';
 import { IPC } from '../../electron/ipc/channels';
 import type { AgentChatState } from '../../electron/shared/agent-chat-types';
 import type { Task } from '../store/types';
@@ -44,6 +45,8 @@ vi.mock('../store/tasks', () => ({
   clearInitialPrompt: (taskId: string) => setStore('tasks', taskId, 'initialPrompt', undefined),
   setTaskPromptDraft: (taskId: string, value: string) =>
     setStore('tasks', taskId, 'promptDraft', value),
+  setTaskPromptDraftActive: (taskId: string, active: boolean) =>
+    setStore('tasks', taskId, 'promptDraftActive', active),
 }));
 vi.mock('../store/focus', () => ({ registerAction: vi.fn(), unregisterAction: vi.fn() }));
 vi.mock('../store/focused-panel', () => ({
@@ -98,6 +101,7 @@ async function tick(): Promise<ChatProps> {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setStore('editorCommand', '');
   mocks.sendPrompt.mockReset();
   mocks.sendPrompt.mockResolvedValue(undefined);
   mocks.chatProps = undefined;
@@ -143,6 +147,29 @@ afterEach(() => {
 });
 
 describe('Codex chat view', () => {
+  it('passes a PR reported by Codex to the task’s PR checker once', () => {
+    dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
+    const url = 'https://github.com/acme/app/pull/42';
+    const next = { ...state(), printedPrUrl: url };
+    mocks.channel?.onmessage?.(next);
+    const link = printedPrLink();
+    expect(link).toEqual({ taskId: 'task-1', url });
+    mocks.channel?.onmessage?.(next);
+    expect(printedPrLink()).toBe(link);
+  });
+
+  it('routes a Codex shell command to the desktop shell action', async () => {
+    dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
+    const chat = await tick();
+    await chat.onShell?.('pwd');
+    expect(mocks.invoke).toHaveBeenCalledWith(IPC.AgentChat, {
+      action: 'shell',
+      agentId: 'agent-1',
+      command: 'pwd',
+    });
+    expect(mocks.sendPrompt).not.toHaveBeenCalled();
+  });
+
   it('sends a queued first prompt once the chat has started', async () => {
     let finishStart = () => {};
     mocks.invoke.mockImplementation((channel, args) =>
@@ -152,7 +179,9 @@ describe('Codex chat view', () => {
     );
     setStore('tasks', 'task-1', 'initialPrompt', 'Fix the tests');
     setStore('tasks', 'task-1', 'promptDraft', 'Fix the tests');
+    let accept = () => {};
     mocks.sendPrompt.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (accept = resolve));
       setStore('tasks', 'task-1', 'initialPrompt', undefined);
     });
 
@@ -172,11 +201,20 @@ describe('Codex chat view', () => {
         'Fix the tests',
       ),
     );
-    mocks.channel?.onmessage?.(state());
+    mocks.channel?.onmessage?.(state({ status: 'working' }));
+    expect(mocks.chatProps?.disabled).toBe(false);
+    expect(task().promptDraft).toBe('');
+    dispose();
+    mocks.invoke.mockResolvedValue(undefined);
+    dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
+    await vi.waitFor(() => expect(mocks.chatProps?.disabled).toBe(false));
+    expect(mocks.sendPrompt).toHaveBeenCalledTimes(1);
+    mocks.chatProps?.onDraft('My follow-up');
+    accept();
+    await vi.waitFor(() => expect(task().initialPrompt).toBeUndefined());
     mocks.channel?.onmessage?.(state());
     expect(mocks.sendPrompt).toHaveBeenCalledTimes(1);
-    expect(task().initialPrompt).toBeUndefined();
-    expect(task().promptDraft).toBe('');
+    expect(task().promptDraft).toBe('My follow-up');
   });
 
   it('keeps a failed first prompt available for a manual retry', async () => {
@@ -224,25 +262,89 @@ describe('Codex chat view', () => {
     expect(onOpenTour).toHaveBeenCalledOnce();
   });
 
-  it('opens the actual file for links containing line and column suffixes', async () => {
+  it('opens source citations at the cited line in the configured editor', async () => {
+    setStore('editorCommand', 'code');
     dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
     const chat = await tick();
     chat.onOpenFile?.('/worktree/src/app.ts:12:3');
     chat.onOpenFile?.('src/app.ts:12');
+    chat.onOpenFile?.('src/app.ts');
     chat.onOpenFile?.('README.md:12');
     chat.onOpenFile?.('./README.md:12');
     chat.onOpenFile?.('/worktree/docs/design.md:10:2');
     chat.onOpenFile?.('/home/me/Downloads/report.csv:4');
     expect(mocks.revealItemInDir.mock.calls).toEqual([['/home/me/Downloads/report.csv']]);
     expect(mocks.openFileInEditor.mock.calls).toEqual([
-      ['/worktree', 'src/app.ts'],
-      ['/worktree', 'src/app.ts'],
+      ['/worktree', 'src/app.ts', { line: 12, editorCommand: 'code' }],
+      ['/worktree', 'src/app.ts', { line: 12, editorCommand: 'code' }],
+      ['/worktree', 'src/app.ts', { line: undefined, editorCommand: 'code' }],
     ]);
     expect(mocks.openCanvasDocument.mock.calls).toEqual([
       ['task-1', 'README.md'],
       ['task-1', 'README.md'],
       ['task-1', 'docs/design.md'],
     ]);
+  });
+
+  it('opens a changed source file at its cited line in the diff without a configured editor', async () => {
+    const review = vi.fn();
+    mocks.invoke.mockImplementation(async (channel) =>
+      channel === IPC.GetChangedFiles ? [{ path: 'src/app.ts', status: 'M' }] : undefined,
+    );
+    dispose = render(
+      () => <AgentChatView task={task()} agentId="agent-1" active onReview={review} />,
+      container,
+    );
+    const chat = await tick();
+    await chat.onOpenFile?.('/worktree/src/app.ts:8:2');
+    expect(review).toHaveBeenCalledWith('src/app.ts', 8);
+    expect(mocks.openFileInEditor).not.toHaveBeenCalled();
+    await chat.onOpenFile?.('src/other.ts:5');
+    expect(mocks.openFileInEditor).toHaveBeenCalledWith('/worktree', 'src/other.ts', {
+      line: 5,
+      editorCommand: '',
+    });
+  });
+
+  it('opens a case-mismatched Windows citation with Git’s spelling and prefers an exact match', async () => {
+    setStore('tasks', 'task-1', 'worktreePath', 'C:\\Repo');
+    const review = vi.fn();
+    mocks.invoke.mockImplementation(async (channel) =>
+      channel === IPC.GetChangedFiles
+        ? [
+            { path: 'src/App.ts', status: 'M' },
+            { path: 'src/other.ts', status: 'M' },
+            { path: 'src/Other.ts', status: 'M' },
+          ]
+        : undefined,
+    );
+    dispose = render(
+      () => <AgentChatView task={task()} agentId="agent-1" active onReview={review} />,
+      container,
+    );
+    const chat = await tick();
+    await chat.onOpenFile?.('c:/repo/SRC/app.ts:12');
+    await chat.onOpenFile?.('src/Other.ts:21');
+    expect(review.mock.calls).toEqual([
+      ['src/App.ts', 12],
+      ['src/Other.ts', 21],
+    ]);
+  });
+
+  it('routes Windows drive paths against the worktree using either separator', async () => {
+    setStore('editorCommand', 'code');
+    setStore('tasks', 'task-1', 'worktreePath', 'C:\\Repo');
+    dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
+    const chat = await tick();
+    chat.onOpenFile?.('c:/Repo/src/App.ts:12');
+    chat.onOpenFile?.('C:\\Repo\\src\\App.ts:12:3');
+    chat.onOpenFile?.('C:\\Repo2\\outside.md:9');
+    expect(mocks.openFileInEditor.mock.calls).toEqual([
+      ['C:\\Repo', 'src/App.ts', { line: 12, editorCommand: 'code' }],
+      ['C:\\Repo', 'src/App.ts', { line: 12, editorCommand: 'code' }],
+    ]);
+    expect(mocks.revealItemInDir).toHaveBeenCalledWith('C:/Repo2/outside.md');
+    expect(mocks.openCanvasDocument).not.toHaveBeenCalled();
   });
 
   it('focuses a linked document after the enclosing pane handles the click', async () => {
@@ -504,16 +606,30 @@ describe('Codex chat view', () => {
     expect(mocks.chatProps?.active).toBe(false);
   });
 
-  it('keeps drafts on failure and clears only the accepted unchanged draft', async () => {
+  it('takes appended text into the draft without leaving it marked as being typed', async () => {
+    // Only the terminal prompt clears this flag; left set, it would hold back
+    // staged notifications and show the task as waiting on a draft forever.
+    setStore('tasks', 'task-1', { prefillPrompt: 'Terminal output', promptDraftActive: true });
+    dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
+    await tick();
+
+    expect(task().promptDraft).toBe('Terminal output');
+    expect(task().promptDraftActive).toBe(false);
+  });
+
+  it('leaves the next draft intact when a send receipt arrives, even with identical text', async () => {
     dispose = render(() => <AgentChatView task={task()} agentId="agent-1" active />, container);
     await tick();
     const images = [{ name: 'shot.png', mediaType: 'image/png' as const, data: 'AAAA' }];
     mocks.sendPrompt.mockRejectedValueOnce(new Error('Disconnected'));
     await expect(mocks.chatProps?.onSend('Fix tests', images)).rejects.toThrow('Disconnected');
     expect(task().promptDraft).toBe('Fix tests');
-    await mocks.chatProps?.onSend('Fix tests', images);
+    mocks.chatProps?.onDraft('');
+    const receipt = mocks.chatProps?.onSend('Fix tests', images);
+    mocks.chatProps?.onDraft('Fix tests');
+    await receipt;
     expect(mocks.sendPrompt).toHaveBeenCalledWith('task-1', 'agent-1', 'Fix tests', { images });
-    expect(task().promptDraft).toBe('');
+    expect(task().promptDraft).toBe('Fix tests');
     setStore('tasks', 'task-1', 'promptDraft', 'Newer typing');
     await mocks.chatProps?.onSend('Older message', []);
     expect(task().promptDraft).toBe('Newer typing');

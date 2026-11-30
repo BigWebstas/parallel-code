@@ -1,11 +1,6 @@
 import * as pty from 'node-pty';
 import { codexResumeId, isCodexUnsavedSessionExit } from '../shared/codex-resume.js';
-import {
-  hasTerminalDraftActivity,
-  hasTerminalUserActivity,
-  nextTerminalInputPending,
-  submitsTerminalDraft,
-} from '../shared/terminal-input.js';
+import { followTerminalDraft, hasTerminalUserActivity } from '../shared/terminal-input.js';
 import { stopAgentChat, stopAllAgentChats, runningAgentChatIds } from '../chat/sessions.js';
 import { execFileSync, execFile, spawn as cpSpawn } from 'child_process';
 import crypto from 'crypto';
@@ -16,10 +11,10 @@ import type { Notify } from './notify.js';
 import { RingBuffer } from '../remote/ring-buffer.js';
 import { resolveUserShell } from '../user-shell.js';
 import {
-  detectRepoRoot,
+  detectRepoGitPaths,
   ensureClaudeSandboxFiles,
-  ensureSandboxExcludes,
-  ensureWorktreeContainerExclude,
+  ensureSandboxExcludesAt,
+  ensureWorktreeContainerExcludeAt,
   refreshWorktreeNodeModules,
 } from './git.js';
 import { loadEnvFile } from './env-file.js';
@@ -31,6 +26,7 @@ import {
   type TerminalQueryResponder,
 } from './terminal-query-responder.js';
 import {
+  getAgentActivityEvidence,
   registerAgentLaunch,
   retireAgentLaunch,
   invalidateAgentActivity,
@@ -38,6 +34,13 @@ import {
 import { HOOK_PTY_ENV_KEYS } from '../agent-hooks/hook-script.js';
 import { isClaudeCommand, withClaudeHookSettings } from '../agent-hooks/launch-args.js';
 import { hasCodexHookOverride, isCodexCommand } from '../agent-hooks/codex-hooks.js';
+import { createProgramStatusReporter } from '../agent-hooks/program-status.js';
+import {
+  finishSessionRecording,
+  recordSessionInput,
+  recordSessionOutput,
+  startSessionRecording,
+} from '../agent-hooks/session-recorder.js';
 import { debug as logDebug, warn as logWarn } from '../log.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -51,6 +54,9 @@ interface PtySession {
   taskId: string;
   agentId: string;
   isShell: boolean;
+  /** This terminal exits with its program or run/setup script. */
+  runsCommand: boolean;
+  shellCommandSubmitted?: boolean;
   canvasTools?: boolean;
   flushTimer: ReturnType<typeof setTimeout> | null;
   subscribers: Set<(encoded: string) => void>;
@@ -685,6 +691,7 @@ function attachPtyOutputHandlers(
 
   session.proc.onData((data: string) => {
     session.queries.feed(data);
+    recordSessionOutput(session.launchId, data);
     const chunk = Buffer.from(data, 'utf8');
 
     tailChunks.push(chunk);
@@ -721,6 +728,7 @@ function attachPtyOutputHandlers(
   session.proc.onExit(({ exitCode, signal }) => {
     session.queries.dispose();
     retireAgentLaunch(args.agentId, session.launchId);
+    finishSessionRecording(session.launchId);
     if (sessions.get(args.agentId) !== session) return;
 
     if (containerName) {
@@ -748,7 +756,9 @@ function attachPtyOutputHandlers(
       type: 'Exit',
       data: {
         exit_code: exitCode,
-        signal: signal !== undefined ? String(signal) : null,
+        // node-pty reports signal 0 for a normal exit on Unix; only a real
+        // signal number is one, or the renderer reads a clean exit as killed.
+        signal: signal ? String(signal) : null,
         last_output: lines,
       },
     });
@@ -899,12 +909,15 @@ export async function spawnAgent(
   // Backfill sandbox placeholders for pre-existing worktrees (and anywhere
   // Claude Code may launch). See ensureClaudeSandboxFiles for the why.
   if (!args.dockerMode && fs.existsSync(cwd)) {
-    // Resolve the repo root once — each helper would otherwise spawn its own
-    // `git rev-parse` subprocess.
-    const repoRoot = detectRepoRoot(cwd);
+    // Resolve the repo root and exclude file once — each helper would
+    // otherwise spawn its own sync `git rev-parse` subprocess.
+    const gitPaths = detectRepoGitPaths(cwd);
+    const repoRoot = gitPaths?.repoRoot ?? null;
     await whilePending(args.agentId, () => ensureClaudeSandboxFiles(cwd, repoRoot));
-    ensureSandboxExcludes(cwd);
-    ensureWorktreeContainerExclude(cwd);
+    if (gitPaths) {
+      ensureSandboxExcludesAt(gitPaths.excludePath);
+      ensureWorktreeContainerExcludeAt(gitPaths.excludePath);
+    }
     // Migrate legacy whole-dir node_modules symlinks and pick up packages
     // installed in the main checkout since worktree creation.
     refreshWorktreeNodeModules(cwd, repoRoot);
@@ -919,6 +932,10 @@ export async function spawnAgent(
         applyCodexHookLaunch(codexHooks, args, { command, spawnEnv, launchId }),
       )
     : applyAgentHookLaunch(args, command, cwd, spawnEnv, launchId);
+  // Hooked Codex also reports whether a permission request actually reached the user.
+  const hasHooks = launchArgs.length !== args.args.length;
+  const codexWithHooks = !!codexHooks && hasHooks;
+  const reportsProgramStatus = !args.isShell && (!hasHooks || codexWithHooks);
   const spawnSpec = buildPtySpawnSpec({ ...args, args: launchArgs }, command, cwd, spawnEnv);
 
   logDebug('pty', `spawn command ${args.agentId}`, {
@@ -960,6 +977,7 @@ export async function spawnAgent(
     taskId: args.taskId,
     agentId: args.agentId,
     isShell: args.isShell ?? false,
+    runsCommand: !!args.command,
     canvasTools: args.canvasTools,
     flushTimer: null,
     subscribers: new Set(),
@@ -972,12 +990,20 @@ export async function spawnAgent(
       rows: args.rows,
       reply: (data) => proc.write(data),
       scrollback: mirrorScrollback,
+      programStatus: reportsProgramStatus
+        ? createProgramStatusReporter(
+            { agentId: args.agentId, taskId: args.taskId, launchId },
+            codexWithHooks,
+          )
+        : undefined,
     }),
     containerName: spawnSpec.containerName,
   };
   sessions.set(args.agentId, session);
   replayCarriedScrollback(notify, session);
   attachPtyOutputHandlers(notify, session, args, command);
+  // After the exit handler is attached, which is what writes and forgets it.
+  if (!session.isShell) startSessionRecording(launchId, command);
 
   emitPtyEvent('spawn', args.agentId);
 }
@@ -986,10 +1012,22 @@ export async function spawnAgent(
 // escape sequences like arrow keys arrive longer).
 const INTERRUPT_KEYSTROKES = new Set(['\x1b', '\x03']);
 
-export function writeToAgent(agentId: string, data: string): void {
+export function writeToAgent(
+  agentId: string,
+  data: string,
+  stopOnQuestion = false,
+): false | undefined {
   if (handingOff.has(agentId)) throw new Error('Wait for the view switch to finish.');
   const session = sessions.get(agentId);
   if (!session) throw new Error(`Agent not found: ${agentId}`);
+  if (stopOnQuestion) {
+    // Let the caller retry after the peer finishes instead of queuing an unchecked write.
+    if (session.peerInputQueue) return false;
+    if (getAgentActivityEvidence(agentId)?.activity === 'waiting')
+      throw new Error(
+        'The agent needs your input. Check its terminal before sending another prompt.',
+      );
+  }
   const at = Date.now();
   if (hasTerminalUserActivity(data)) session.lastInputAt = at;
   if (session.peerInputQueue) {
@@ -1017,15 +1055,14 @@ function writeSessionInput(session: PtySession, data: string): void {
   const userActivity = hasTerminalUserActivity(data);
   if (userActivity) session.lastInputAt = Date.now();
   session.proc.write(data);
-  if (submitsTerminalDraft(session.inputPending, data)) {
+  recordSessionInput(session.launchId, data);
+  const draft = followTerminalDraft(session.inputPending, data);
+  if (draft.submitted) {
     invalidateAgentActivity(session.agentId, session.launchId);
-    if (!session.isShell) emitPtyEvent('prompt-submitted', session.agentId);
+    if (session.isShell) session.shellCommandSubmitted = true;
+    else emitPtyEvent('prompt-submitted', session.agentId);
   }
-  // History recall can populate a draft without printable input. Cursor,
-  // editing and function keys, Escape and Backspace preserve a draft but
-  // cannot create one on an empty line.
-  const draftActivity = userActivity && hasTerminalDraftActivity(data);
-  session.inputPending = nextTerminalInputPending(session.inputPending || draftActivity, data);
+  session.inputPending = draft.pending;
   // Claude Code fires no Stop hook for a user interrupt, so consumers that
   // trust hook state (the coordinator) need to hear about the keystroke.
   if (!session.isShell && INTERRUPT_KEYSTROKES.has(data))
@@ -1230,6 +1267,49 @@ export function killAgent(agentId: string): void {
   }
 }
 
+/** Compare process groups because a pipeline can outlive its leader and a child
+ * shell can have the same executable name as the interactive shell. */
+async function sampleShellJobControl(pids: number[]): Promise<Map<number, boolean>> {
+  const busy = new Map<number, boolean>();
+  if (!pids.length || (process.platform !== 'linux' && process.platform !== 'darwin')) return busy;
+  return new Promise((resolve) => {
+    execFile(
+      '/bin/ps',
+      ['-p', pids.join(','), '-o', 'pid=,pgid=,tpgid='],
+      { timeout: 2_000 },
+      (err, stdout) => {
+        // A shell may exit during the sample. A missing row leaves screen evidence in charge.
+        if (!err) {
+          for (const line of stdout.trim().split('\n')) {
+            const [pid, group, foreground] = line.trim().split(/\s+/).map(Number);
+            if (group > 0 && foreground > 0) busy.set(pid, group !== foreground);
+          }
+        }
+        resolve(busy);
+      },
+    );
+  });
+}
+
+/** Shells occupied by a job, including those with no recent terminal output. */
+export async function listBusyShellIds(): Promise<string[]> {
+  const shells = [...sessions.values()].filter((session) => session.isShell);
+  // Docker exposes the host client here. Its process group cannot tell which
+  // program owns the terminal inside the container.
+  const localPids = shells.filter((s) => !s.runsCommand && !s.containerName).map((s) => s.proc.pid);
+  const jobControl = await sampleShellJobControl(localPids);
+  return shells
+    .filter((session) => {
+      if (sessions.get(session.agentId) !== session) return false;
+      if (session.runsCommand) return true;
+      return (
+        jobControl.get(session.proc.pid) ??
+        (session.shellCommandSubmitted && session.queries.hasCommandScreen())
+      );
+    })
+    .map((session) => session.agentId);
+}
+
 /** Every agent with a live process: PTY sessions, plus chats that run without one. */
 export function listRunningAgentIds(): string[] {
   return [...new Set([...sessions.keys(), ...runningAgentChatIds()])];
@@ -1260,6 +1340,8 @@ export function killAllAgents(): void {
       }
     }
     session.proc.kill();
+    // The app may quit before onExit runs; write the recording while we can.
+    finishSessionRecording(session.launchId);
   }
   // Let onExit handlers clean up sessions individually
 }
@@ -1356,12 +1438,22 @@ export function getPtyProcessRoots(): {
 }
 
 /** Return metadata for a specific agent, or null if not found. */
-export function getAgentMeta(
-  agentId: string,
-): { taskId: string; agentId: string; isShell: boolean; canvasTools?: boolean } | null {
+export function getAgentMeta(agentId: string): {
+  taskId: string;
+  agentId: string;
+  command: string;
+  isShell: boolean;
+  canvasTools?: boolean;
+} | null {
   const s = sessions.get(agentId);
   return s
-    ? { taskId: s.taskId, agentId: s.agentId, isShell: s.isShell, canvasTools: s.canvasTools }
+    ? {
+        taskId: s.taskId,
+        agentId: s.agentId,
+        command: s.command,
+        isShell: s.isShell,
+        canvasTools: s.canvasTools,
+      }
     : null;
 }
 

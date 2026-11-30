@@ -200,6 +200,7 @@ describe('fetchPrStatus', () => {
     const payload = {
       state: 'OPEN',
       headRefOid: 'abc123',
+      headRefName: 'feature',
       isDraft: true,
       reviewDecision: 'CHANGES_REQUESTED',
       mergeable: 'CONFLICTING',
@@ -219,10 +220,11 @@ describe('fetchPrStatus', () => {
     expect(calls[0][0]).toBe('pr');
     expect(calls[0][1]).toBe('view');
     expect(calls[0]).toContain(
-      'state,mergedAt,headRefOid,isDraft,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup',
+      'state,mergedAt,headRefOid,headRefName,isDraft,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup',
     );
     expect(out.state).toBe('OPEN');
     expect(out.headRefOid).toBe('abc123');
+    expect(out.headRefName).toBe('feature');
     expect(out.isDraft).toBe(true);
     expect(out.reviewDecision).toBe('CHANGES_REQUESTED');
     expect(out.mergeable).toBe('CONFLICTING');
@@ -307,6 +309,24 @@ describe('listOpenPrUrlsForBranch', () => {
       'https://github.com/a/b/pull/11',
     ]);
     expect(commands).toEqual(['git', 'git', 'gh']);
+  });
+
+  it('finds no PR, rather than failing, when no remote is on a GitHub host', async () => {
+    stubGh((_args, cb) => {
+      const stderr =
+        'none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`';
+      cb(Object.assign(new Error('gh failed'), { stderr }), '', stderr);
+    });
+    await expect(listOpenPrUrlsForBranch('/repo/worktree', 'task/my-branch')).resolves.toEqual([]);
+  });
+
+  it('still fails when gh fails for another reason', async () => {
+    stubGh((_args, cb) => {
+      cb(Object.assign(new Error('gh failed'), { stderr: 'HTTP 502' }), '', 'HTTP 502');
+    });
+    await expect(listOpenPrUrlsForBranch('/repo/worktree', 'task/my-branch')).rejects.toThrow(
+      'gh failed',
+    );
   });
 
   it.each(['github.com', 'code.acme.test'])('finds an open PR for a branch on %s', async (host) => {
@@ -763,6 +783,32 @@ describe('a merged PR', () => {
     __resetForTests();
   });
 
+  it('reports the head it merged, even on the first poll after a restart', async () => {
+    const send = vi.fn();
+    initPrChecks(fakeWindow(send));
+    stubGh((_args, cb) =>
+      cb(
+        null,
+        JSON.stringify({ state: 'MERGED', headRefOid: 'merged-sha', statusCheckRollup: [] }),
+        '',
+      ),
+    );
+    startPrChecksWatcher({
+      taskId: 't1',
+      watchId: 't1',
+      prUrl: 'https://github.com/a/b/pull/1',
+      taskName: 'test',
+      babysit: false,
+      branch: null,
+    });
+    await flushPromises();
+
+    expect(send.mock.calls[send.mock.calls.length - 1]?.[1]).toMatchObject({
+      merged: true,
+      headSha: 'merged-sha',
+    });
+  });
+
   it('re-checks the other open PRs of its repository at once', async () => {
     initPrChecks(fakeWindow(vi.fn()));
     const merged = new Set<string>();
@@ -807,6 +853,89 @@ describe('a merged PR', () => {
     calls.length = 0;
     await __runTickForTests();
     expect(calls.map((args) => args[2])).toEqual([prs.t2]);
+  });
+
+  it('shows a settled PR merged on GitHub once the window regains focus', async () => {
+    const send = vi.fn();
+    const window = fakeWindow(send);
+    initPrChecks(window);
+    let state = 'OPEN';
+    const calls = stubGh((_args, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          state,
+          mergedAt: '2026-11-11T10:00:00Z',
+          headRefOid: 'sha',
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        }),
+        '',
+      ),
+    );
+    startPrChecksWatcher({
+      taskId: 't1',
+      watchId: 't1',
+      prUrl: 'https://github.com/a/b/pull/1',
+      taskName: 'T',
+      babysit: false,
+      branch: null,
+    });
+    await flushPromises();
+    const on = window.on as unknown as ReturnType<typeof vi.fn>;
+    const focus = on.mock.calls.find(([event]) => event === 'focus')?.[1] as
+      | (() => void)
+      | undefined;
+    calls.length = 0;
+
+    // Checked moments ago: switching windows back and forth must not poll GitHub each time.
+    focus?.();
+    await flushPromises();
+    expect(calls).toHaveLength(0);
+
+    // Merged in the browser; a settled PR would otherwise wait for the 5-minute refresh.
+    state = 'MERGED';
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      focus?.();
+      await flushPromises();
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(calls).toHaveLength(1);
+    expect(send.mock.calls[send.mock.calls.length - 1]?.[1]).toMatchObject({
+      cleared: true,
+      merged: true,
+    });
+  });
+
+  it('polls on focus at most once per window while GitHub keeps failing', async () => {
+    const window = fakeWindow(vi.fn());
+    initPrChecks(window);
+    const calls = stubGh((_args, cb) => cb(new Error('connect ETIMEDOUT'), '', ''));
+    startPrChecksWatcher({
+      taskId: 't1',
+      watchId: 't1',
+      prUrl: 'https://github.com/a/b/pull/1',
+      taskName: 'T',
+      babysit: false,
+      branch: null,
+    });
+    await flushPromises();
+    const on = window.on as unknown as ReturnType<typeof vi.fn>;
+    const focus = on.mock.calls.find(([event]) => event === 'focus')?.[1] as
+      | (() => void)
+      | undefined;
+    calls.length = 0;
+
+    // A failed poll leaves the PR unrefreshed, so only the focus throttle stops a stampede.
+    focus?.();
+    focus?.();
+    await flushPromises();
+
+    expect(calls).toHaveLength(1);
   });
 });
 

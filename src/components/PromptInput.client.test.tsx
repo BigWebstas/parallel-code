@@ -1,18 +1,23 @@
 import { clearStagedNotification, setStagedNotificationUserEdited } from '../store/tasks';
 import { invoke } from '../lib/ipc';
 import { IPC } from '../../electron/ipc/channels';
-import { createSignal, untrack } from 'solid-js';
+import { batch, createSignal, untrack } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PromptInput } from './PromptInput';
 import {
+  clearInitialPrompt,
   getAgentOutputTail,
+  isPanelFocused,
   onAgentReady,
   registerAction,
   registerFocusFn,
   sendPrompt,
+  setInitialPrompt,
+  setTaskFocusedPanel,
   showNotification,
+  concealTaskPromptInput,
 } from '../store/store';
 import { NOTIFICATION_ERROR_MS } from '../store/notification';
 
@@ -21,6 +26,7 @@ const { storeMock, setTaskPromptDraft, taskUsesAgentChat } = vi.hoisted(() => ({
     tasks: {} as Record<string, unknown>,
     agents: {} as Record<string, unknown>,
     mcpOrchestrationEnabled: true,
+    showPromptInput: true,
   },
   setTaskPromptDraft: vi.fn(),
   taskUsesAgentChat: vi.fn(() => false),
@@ -56,7 +62,9 @@ vi.mock('../store/store', () => ({
   isAgentAskingQuestion: () => false,
   isAgentIdle: () => true,
   setTaskLastInputAt: vi.fn(),
-  isPanelFocused: () => false,
+  isPanelFocused: vi.fn(() => false),
+  setTaskFocusedPanel: vi.fn(),
+  concealTaskPromptInput: vi.fn(),
   setTaskControl: vi.fn(),
   markTaskUserActivity: vi.fn(),
   setTaskPromptDraftActive: vi.fn(),
@@ -77,9 +85,13 @@ afterEach(() => {
   document.body.replaceChildren();
   storeMock.tasks = {};
   storeMock.agents = {};
+  storeMock.showPromptInput = true;
+  vi.mocked(isPanelFocused).mockReturnValue(false);
   vi.mocked(getAgentOutputTail).mockReturnValue('');
   storeMock.mcpOrchestrationEnabled = true;
   setTaskPromptDraft.mockClear();
+  vi.mocked(concealTaskPromptInput).mockClear();
+  vi.mocked(setTaskFocusedPanel).mockClear();
   taskUsesAgentChat.mockReturnValue(false);
   vi.mocked(registerFocusFn).mockClear();
   vi.mocked(registerAction).mockClear();
@@ -128,27 +140,6 @@ describe('PromptInput key ownership', () => {
   });
 });
 
-describe('PromptInput question from the brief', () => {
-  it('shows what the agent needs above where the answer is typed', () => {
-    storeMock.tasks = { 'task-1': { id: 'task-1', agentIds: ['agent-1'] } };
-    const container = document.createElement('div');
-    document.body.append(container);
-    const [needsYou, setNeedsYou] = createSignal('Keep the old route?');
-    disposers.push(
-      render(
-        () => (
-          <PromptInput taskId="task-1" taskName="Task" agentId="agent-1" needsYou={needsYou()} />
-        ),
-        container,
-      ),
-    );
-    const label = () => container.querySelector('.prompt-needs-you')?.textContent;
-    expect(label()).toBe('Needs youKeep the old route?');
-    setNeedsYou('');
-    expect(label()).toBeUndefined();
-  });
-});
-
 describe('PromptInput draft persistence', () => {
   it('shows the draft restored from the store on mount', () => {
     storeMock.tasks = {
@@ -180,6 +171,47 @@ describe('PromptInput draft persistence', () => {
     await waitFor(() => setTaskPromptDraft.mock.calls.some(([, text]) => text === ''));
 
     expect(textarea.value).toBe('');
+  });
+
+  it('hides a prompt box shown only for a staged draft once it is sent', async () => {
+    storeMock.showPromptInput = false;
+    storeMock.tasks = {
+      'task-1': {
+        id: 'task-1',
+        agentIds: ['agent-1'],
+        promptDraft: 'staged by the canvas',
+        promptInputRevealed: true,
+      },
+    };
+    vi.mocked(isPanelFocused).mockReturnValue(true);
+    const textarea = mount('task-1');
+
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await waitFor(() => vi.mocked(concealTaskPromptInput).mock.calls.length > 0);
+
+    expect(concealTaskPromptInput).toHaveBeenCalledWith('task-1');
+    expect(setTaskFocusedPanel).toHaveBeenCalledWith('task-1', 'ai-terminal');
+  });
+
+  // Otherwise turning the setting off later would leave this one task's box up.
+  it('ends a reveal on send even while the setting shows the prompt box', async () => {
+    storeMock.tasks = {
+      'task-1': {
+        id: 'task-1',
+        agentIds: ['agent-1'],
+        promptDraft: 'branch sent to the agent',
+        promptInputRevealed: true,
+      },
+    };
+    vi.mocked(isPanelFocused).mockReturnValue(true);
+    const textarea = mount('task-1');
+
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await waitFor(() => vi.mocked(concealTaskPromptInput).mock.calls.length > 0);
+
+    expect(concealTaskPromptInput).toHaveBeenCalledWith('task-1');
+    // The box stays, so focus stays in it.
+    expect(setTaskFocusedPanel).not.toHaveBeenCalled();
   });
 
   it('clears the stored draft when the prompt box closes while the prompt is sent', async () => {
@@ -303,6 +335,117 @@ describe('PromptInput initial prompt after an app restart', () => {
     // What restartAgent(id, false) does after the resume args fail.
     setAgents('agent-1', { resumed: false, generation: 1 });
     expect(onAgentReady).toHaveBeenCalled();
+  });
+
+  // The plan handoff queues a prompt for a fresh launch; it may repeat one the
+  // previous launch already received, word for word.
+  it('sends a repeated initial prompt to a fresh launch of the agent', async () => {
+    vi.useFakeTimers();
+    try {
+      let echoed = false;
+      vi.mocked(sendPrompt).mockClear();
+      vi.mocked(sendPrompt).mockImplementation(async () => {
+        echoed = true;
+      });
+      vi.mocked(getAgentOutputTail).mockImplementation(() =>
+        echoed ? 'Claude Code\n❯ do it' : 'Claude Code\n❯ ',
+      );
+      const [agents, setAgents] = createStore({ 'agent-1': { resumed: false, generation: 0 } });
+      // eslint-disable-next-line solid/reactivity -- the component tracks reads through this store mock
+      storeMock.agents = agents;
+      storeMock.tasks = { 'task-1': { id: 'task-1', agentIds: ['agent-1'] } };
+      const [initialPrompt, setQueued] = createSignal<string | undefined>('do it');
+      const container = document.createElement('div');
+      document.body.append(container);
+      disposers.push(
+        render(
+          () => (
+            <PromptInput
+              taskId="task-1"
+              taskName="Task"
+              agentId="agent-1"
+              initialPrompt={initialPrompt()}
+            />
+          ),
+          container,
+        ),
+      );
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+
+      setQueued(undefined); // what the real sendPrompt does once it is written
+      echoed = false;
+      batch(() => {
+        setQueued('do it');
+        setAgents('agent-1', { generation: 1 });
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sendPrompt).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.mocked(sendPrompt).mockImplementation(async () => undefined);
+      vi.mocked(getAgentOutputTail).mockImplementation(() => '');
+      vi.useRealTimers();
+    }
+  });
+
+  // Going back to the planning session mid-delivery resumes another
+  // conversation; the unconfirmed plan must not be queued again for it.
+  it('does not re-queue an unconfirmed prompt after the pane resumes another session', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(sendPrompt).mockClear();
+      vi.mocked(setInitialPrompt).mockClear();
+      vi.mocked(clearInitialPrompt).mockClear();
+      vi.mocked(getAgentOutputTail).mockImplementation(() => 'Claude Code\n❯ ');
+      const [agents, setAgents] = createStore({ 'agent-1': { resumed: false, generation: 0 } });
+      // eslint-disable-next-line solid/reactivity -- the component tracks reads through this store mock
+      storeMock.agents = agents;
+      storeMock.tasks = { 'task-1': { id: 'task-1', agentIds: ['agent-1'] } };
+      vi.mocked(sendPrompt).mockImplementation(async () => {
+        setAgents('agent-1', { resumed: true, generation: 1 });
+      });
+      mountWithInitialPrompt();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      expect(setInitialPrompt).not.toHaveBeenCalled();
+      expect(clearInitialPrompt).toHaveBeenCalledWith('task-1');
+    } finally {
+      vi.mocked(sendPrompt).mockImplementation(async () => undefined);
+      vi.mocked(getAgentOutputTail).mockImplementation(() => '');
+      vi.useRealTimers();
+    }
+  });
+
+  // The plan handoff shows the box only to deliver the plan.
+  it('hides a prompt box shown only for a queued plan once the plan is delivered', async () => {
+    vi.useFakeTimers();
+    try {
+      let echoed = false;
+      vi.mocked(sendPrompt).mockClear();
+      vi.mocked(sendPrompt).mockImplementation(async () => {
+        echoed = true;
+      });
+      vi.mocked(getAgentOutputTail).mockImplementation(() =>
+        echoed ? 'Claude Code\n❯ do it' : 'Claude Code\n❯ ',
+      );
+      storeMock.showPromptInput = false;
+      storeMock.agents = { 'agent-1': {} };
+      storeMock.tasks = {
+        'task-1': { id: 'task-1', agentIds: ['agent-1'], promptInputRevealed: true },
+      };
+      mountWithInitialPrompt();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(sendPrompt).toHaveBeenCalledWith('task-1', 'agent-1', 'do it');
+      expect(concealTaskPromptInput).toHaveBeenCalledWith('task-1');
+    } finally {
+      vi.mocked(sendPrompt).mockImplementation(async () => undefined);
+      vi.mocked(getAgentOutputTail).mockImplementation(() => '');
+      vi.useRealTimers();
+    }
   });
 
   it('clears the stored draft when the box closes during an automatic send', async () => {

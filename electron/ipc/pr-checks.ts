@@ -3,7 +3,7 @@ import { promisify } from 'util';
 import { Notification, type BrowserWindow } from 'electron';
 import { stat } from 'fs/promises';
 import { IPC } from './channels.js';
-import { parseMergeable, parsePrRef } from '../github/gh.js';
+import { isGhNoGitHubRemoteError, parseMergeable, parsePrRef } from '../github/gh.js';
 import type {
   PrCheckBucket,
   PrCheckRun,
@@ -31,6 +31,8 @@ const NEW_HEAD_CHECKS_WAIT_MS = 2 * 60_000;
 /** GitHub computes mergeability lazily, e.g. after the base moved, and usually
  *  settles within seconds; a PR it leaves unsettled longer drops to the settled cadence. */
 const MERGE_STATE_WAIT_MS = 2 * 60_000;
+/** Regaining focus re-checks PRs not polled for this long, so switching windows does not poll each time. */
+const FOCUS_REFRESH_MS = 30_000;
 const GH_TIMEOUT_MS = 15_000;
 const GH_MAX_BUFFER = 4 * 1024 * 1024;
 
@@ -63,6 +65,7 @@ interface TaskEntry {
   failing: number;
   checks: PrCheckRun[];
   headRefOid: string | null;
+  headRefName?: string;
   hasFetched: boolean;
   lastRefreshedAt: number;
   /** SHA at which we last fired a settled notification. null if never notified. */
@@ -86,8 +89,11 @@ let tickHandle: ReturnType<typeof setInterval> | null = null;
 let isRefreshing = false;
 let disabled = false;
 let disabledReason: 'missing' | 'auth' | null = null;
+/** A failed poll leaves `lastRefreshedAt` alone, so this throttles focus polls while gh keeps failing. */
+let lastFocusPollAt = 0;
 
 /** Public: wire window-lifecycle listeners. Call once from registerAllHandlers.
+ *  Regaining focus re-checks PRs, since the user may have just merged one in the browser.
  *  We do NOT pause polling on `blur` — the point of OS notifications is to tell
  *  the user something finished while they were doing something else. We only
  *  pause if the window is actually hidden (minimised / cmd-H), which is the
@@ -101,6 +107,7 @@ export function initPrChecks(mainWindow: BrowserWindow): void {
       runTick().catch((err) => console.warn('[pr-checks] show tick failed:', err));
     }
   });
+  mainWindow.on('focus', refreshOnFocus);
   mainWindow.on('hide', pauseUnlessBabysitting);
   mainWindow.on('minimize', pauseUnlessBabysitting);
   mainWindow.on('restore', () => {
@@ -201,6 +208,21 @@ export function refreshPrChecksWatcher(taskId: string, pushed: boolean): void {
   // Poll now instead of up to a tick later: a merge or ready-for-review shows
   // at once, and GitHub may already report a pushed head.
   for (const watchId of due) refreshOne(watchId).catch(handleGhError);
+}
+
+/** A PR merged or reviewed in the browser is usually settled, so it would wait
+ *  for the settled refresh; coming back to the app is when its new state matters. */
+function refreshOnFocus(): void {
+  if (disabled || tasks.size === 0) return;
+  ensureInterval();
+  const now = Date.now();
+  if (now - lastFocusPollAt < FOCUS_REFRESH_MS) return;
+  for (const entry of tasks.values()) {
+    if (now - entry.lastRefreshedAt >= FOCUS_REFRESH_MS) {
+      lastFocusPollAt = now;
+      refreshOne(entry.watchId).catch(handleGhError);
+    }
+  }
 }
 
 function taskWatchIds(taskId: string): string[] {
@@ -385,6 +407,8 @@ async function refreshOne(watchId: string): Promise<void> {
   // meanwhile; a replacement polls on its own or on the next tick.
   if (tasks.get(watchId) !== entry || entry.pollSeq !== seq) return;
 
+  const branchChanged = entry.headRefName !== status.headRefName;
+  entry.headRefName = status.headRefName;
   if (status.state === 'MERGED' || status.state === 'CLOSED') {
     // Emit one final `cleared` update so the renderer drops its watcher
     // bookkeeping and can restart if the same PR later reopens or the
@@ -395,6 +419,9 @@ async function refreshOne(watchId: string): Promise<void> {
     entry.failing = 0;
     entry.checks = [];
     entry.lastRefreshedAt = Date.now();
+    // The merged head lets the board tell a finished task from one with commits
+    // made after the merge; a first poll after restart has no earlier head.
+    if (status.headRefOid) entry.headRefOid = status.headRefOid;
     sendUpdate(entry, {
       cleared: true,
       merged: status.state === 'MERGED',
@@ -439,6 +466,7 @@ async function refreshOne(watchId: string): Promise<void> {
     // Review metadata is PR-wide, so it can advance while old-head CI data
     // remains suppressed during the post-push grace period.
     if (
+      branchChanged ||
       entry.isDraft !== status.isDraft ||
       entry.reviewDecision !== status.reviewDecision ||
       entry.mergeable !== status.mergeable ||
@@ -454,6 +482,7 @@ async function refreshOne(watchId: string): Promise<void> {
   }
   const nothingChanged =
     !firstRefresh &&
+    !branchChanged &&
     entry.overall === overall &&
     entry.isDraft === status.isDraft &&
     entry.reviewDecision === status.reviewDecision &&
@@ -533,6 +562,7 @@ function sendUpdate(
     failing: entry.failing,
     checks: entry.checks,
     headSha: entry.headRefOid ?? undefined,
+    headRefName: entry.headRefName,
     checkedAt: new Date(entry.lastRefreshedAt).toISOString(),
     cleared: opts?.cleared ?? false,
     merged: opts?.merged ?? false,
@@ -622,7 +652,7 @@ export async function listOpenPrUrlsForBranch(
     maxBuffer: GH_MAX_BUFFER,
   });
   if (!remotes.trim()) return [];
-  const { stdout } = await exec(
+  const listed = await exec(
     'gh',
     [
       'pr',
@@ -637,7 +667,13 @@ export async function listOpenPrUrlsForBranch(
       '20',
     ],
     { cwd: worktreePath, timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER },
-  );
+  ).catch((err: unknown) => {
+    // Answered, not failed: Finish waits on this before offering a local merge.
+    if (isGhNoGitHubRemoteError(err)) return null;
+    throw err;
+  });
+  if (!listed) return [];
+  const { stdout } = listed;
   const parsed: unknown = JSON.parse(stdout);
   if (!Array.isArray(parsed)) return [];
   const owners = remoteOwners(remotes);
@@ -685,6 +721,24 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
+/** A PR's state and head, without the checks `fetchPrStatus` also loads. */
+export async function fetchPrHead(
+  prUrl: string,
+): Promise<{ state: string; headRefOid: string; headRefName: string }> {
+  const { stdout } = await exec(
+    'gh',
+    ['pr', 'view', prUrl, '--json', 'state,headRefOid,headRefName'],
+    { timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER },
+  );
+  const parsed: unknown = JSON.parse(stdout);
+  const r = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  return {
+    state: asString(r['state']) ?? 'UNKNOWN',
+    headRefOid: asString(r['headRefOid']) ?? '',
+    headRefName: asString(r['headRefName']) ?? '',
+  };
+}
+
 /** Single gh call: combines PR state, review metadata, head SHA, and check runs in one fork.
  *  Uses `statusCheckRollup` which bundles check-run data with a normalised
  *  conclusion, so we map that to the same `bucket` taxonomy `gh pr checks`
@@ -694,6 +748,7 @@ export async function fetchPrStatus(prUrl: string): Promise<{
   state: string;
   mergedAt?: string;
   headRefOid: string;
+  headRefName?: string;
   isDraft: boolean;
   reviewDecision: PrReviewDecision | null;
   mergeable: PrMergeable;
@@ -707,7 +762,7 @@ export async function fetchPrStatus(prUrl: string): Promise<{
       'view',
       prUrl,
       '--json',
-      'state,mergedAt,headRefOid,isDraft,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup',
+      'state,mergedAt,headRefOid,headRefName,isDraft,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup',
     ],
     { timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER },
   );
@@ -744,6 +799,7 @@ export async function fetchPrStatus(prUrl: string): Promise<{
     state: asString(r['state']) ?? 'UNKNOWN',
     mergedAt: asString(r['mergedAt']),
     headRefOid: asString(r['headRefOid']) ?? '',
+    headRefName: asString(r['headRefName']),
     isDraft: r['isDraft'] === true,
     reviewDecision: parseReviewDecision(r['reviewDecision']),
     mergeable: parseMergeable(r['mergeable']),
@@ -842,6 +898,7 @@ export function __resetForTests(): void {
   isRefreshing = false;
   disabled = false;
   disabledReason = null;
+  lastFocusPollAt = 0;
 }
 
 /** Read module state for assertions in tests. */

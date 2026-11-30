@@ -126,14 +126,50 @@ the user sends it. Reopening the tour keeps the reader's place.
 | Markdown file and chat format | `src/lib/tour-file.ts`                                                               |
 | Writing into the worktree     | `electron/ipc/tour-files.ts` (`SaveTourFile`)                                        |
 | Viewer                        | `src/components/UnderstandingTourDialog.tsx`, `src/components/understanding/`        |
+| Tour played on a document     | `src/documents/tour/` (see below)                                                    |
 
 `SaveTourFile` only writes `.tour.md` files, only into folders whose real path is
 inside the worktree, never through a symlink, and never into `.git` or the app's
 folders.
 
+## On the document itself
+
+A tour of a document or a plan plays on the rendered text instead of in the
+dialog (`docs/document-workspaces.md`, **Take a tour**): in a document workspace
+on the page itself, in a task in a read-only view of the text that **Take Tour**
+opens (`TaskTourDialog`). The dialog keeps the tours with no page to play on: a
+code file's, an agent's, and a saved `.tour.md`. Nothing about the
+card format changes: a stop is anchored by the card's `source` quote, which the
+tour request asks for on every card, and the request for an answer on every card
+the document backs, so an answer without one is shown as not backed by the document. `quote-locator.ts` finds the quote in the
+text the reader sees, across Markdown markers and an ellipsis, and takes words
+the document repeats where the reading has got to; a card whose quote is not
+found falls back to its block, then to the nearest stop above it. The spotlight
+covers the quote's whole block while that is a short read, else only its lines.
+An answer that quotes nothing stays on the passage its question was asked
+about. `placement.ts` is the geometry (which side the balloon takes, the leader
+line, how far to scroll, where the pins sit), `create-tour-frame.ts` keeps it on the
+passage while the document scrolls or re-renders, and `tour-notes.ts` turns the
+reader's questions and unclear marks into the brief a rewrite starts from.
+
+The concept behind it, and what of it is still open, is in
+`docs/document-tours-concept.md`.
+
 ## Not done yet
 
 - Editing cards or the outline in the app; the saved file can be edited instead.
+- Saving, reworking or copying a tour played on a document or plan. Those live in
+  the dialog, which a task's plan or document no longer opens; a `.tour.md` saved
+  earlier still opens there.
+- Keeping the notes of a tour played on a document. They go with the tour, when the
+  document changes or its view closes; the unclear marks go already when another
+  document is toured in between.
+- On a document, notes the guide raises itself by checking the document against the
+  code (out of date), and with them a line on each note saying who raised it. Today
+  every note comes from the reader's own question or mark.
+- On a document, answers that cite a file and line in the code. An answer is backed by
+  a passage of the document or says that none backs it.
+- On a document, showing the route before a tour is started, to start at a chosen stop.
 - Letting the agent add answers under a given card through MCP.
 - Showing two cards side by side.
 - Reloading an open tour when its file changes on disk; reopening it reads the

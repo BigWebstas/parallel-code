@@ -112,7 +112,7 @@ it('keeps the setting enabled and reports a rejected backend change', async () =
 it('toggles the global UI mode preference in Agents settings', () => {
   selectTab('Agents');
   const label = [...document.querySelectorAll('label')].find((element) =>
-    element.textContent?.includes('Always prefer UI mode'),
+    element.textContent?.includes('Start supported tasks in Chat'),
   );
   const checkbox = label?.querySelector('input');
   expect(checkbox).toBeDefined();
@@ -190,7 +190,7 @@ it('moves selection and focus between tabs with arrow, Home and End keys', () =>
   const press = (key: string) =>
     document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
   tabs()[0].focus();
-  expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, -1, -1, -1, -1]);
+  expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
 
   press('ArrowLeft');
   expect(document.activeElement?.textContent).toBe('Experimental');

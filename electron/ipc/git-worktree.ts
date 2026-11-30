@@ -8,10 +8,11 @@ import path from 'path';
 import { exec, execFileSync, MAX_BUFFER } from './git-exec.js';
 import { detectRepoLockKey, findLocalBranchPrefixConflict } from './git-diff-base.js';
 import {
-  appendGitInfoExcludeBlock,
   appendGitInfoExcludeBlockAtPath,
+  gitInfoExcludePath,
   normalizeExcludeLine,
   resolveGitInfoExcludePath,
+  syncGitInfoExcludeEntriesAtPath,
 } from './git-exclude.js';
 import {
   findForeignOwnedEntries,
@@ -78,6 +79,12 @@ const CLAUDE_DIR_EXCLUDE = new Set(['plans', 'steps.json', 'worktrees']);
  * exist at the worktree path or the sandbox fails before Claude launches.
  */
 const CLAUDE_REQUIRED_FILES = ['settings.json', 'settings.local.json'];
+
+/** Content written for a missing sandbox settings file — and the "still a placeholder" check. */
+const CLAUDE_SETTINGS_PLACEHOLDER = '{}\n';
+
+const CLAUDE_SETTINGS_EXCLUDE_MARKER = '# parallel-code: claude settings placeholders';
+const CLAUDE_SETTINGS_EXCLUDE_PATTERNS = CLAUDE_REQUIRED_FILES.map((file) => `/.claude/${file}`);
 
 /**
  * Worktree-root filenames bwrap leaves behind as character-device placeholders
@@ -508,11 +515,103 @@ async function seedClaudeSandboxFiles(
     const p = path.join(claudeDir, file);
     if (fs.existsSync(p)) continue;
     try {
-      fs.writeFileSync(p, '{}\n');
+      fs.writeFileSync(p, CLAUDE_SETTINGS_PLACEHOLDER);
     } catch (err) {
       console.warn(`Failed to create placeholder ${p}:`, err);
     }
   }
+
+  syncClaudeSettingsExcludes(worktreePath, root);
+}
+
+/**
+ * Keep the seeded `.claude/` settings placeholders out of `git status` and
+ * `git add -A`, but only while they still hold the placeholder `{}`. A
+ * settings file with real content — written by the user, the agent, or
+ * seeded from the source checkout — gets its exclude entry removed so it
+ * surfaces like any other change instead of needing `git add -f` for no
+ * visible reason. The exclude file is shared by every checkout of the repo,
+ * so a pattern stays desired only while NO checkout sharing it holds
+ * non-placeholder content — otherwise a spawn in a checkout still holding
+ * the placeholder would re-hide real files elsewhere. `repoRoot === null`
+ * means the caller already determined the path is not in a repo.
+ */
+function syncClaudeSettingsExcludes(worktreePath: string, repoRoot: string | null): void {
+  // Not in a repo at all (caller already probed): no exclude file exists.
+  if (repoRoot === null) return;
+
+  // Resolve the shared exclude file without a subprocess when the main
+  // checkout root is known (`.git` is a real directory there); a linked
+  // worktree root holds a gitfile instead, so fall back to `git rev-parse`.
+  let excludePath: string | null = null;
+  if (repoRoot) {
+    try {
+      const gitDir = path.join(repoRoot, '.git');
+      if (fs.statSync(gitDir).isDirectory()) excludePath = gitInfoExcludePath(gitDir);
+    } catch {
+      /* fall through to rev-parse */
+    }
+  }
+  excludePath ??= resolveGitInfoExcludePath(worktreePath);
+  if (!excludePath) return;
+
+  // Every checkout sharing this exclude file: the main checkout, this
+  // worktree, and each linked worktree registered at
+  // <commonDir>/worktrees/<id>/gitdir — that file holds the worktree's own
+  // .git path, so enumeration needs no `git` subprocess.
+  const commonDir = path.dirname(path.dirname(excludePath));
+  const checkoutRoots = new Set<string>();
+  const addRoot = (root: string): void => {
+    checkoutRoots.add(realpathOrNull(root) ?? path.resolve(root));
+  };
+  addRoot(worktreePath);
+  addRoot(path.dirname(commonDir));
+  try {
+    const worktreesDir = path.join(commonDir, 'worktrees');
+    for (const entry of fs.readdirSync(worktreesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const raw = fs.readFileSync(path.join(worktreesDir, entry.name, 'gitdir'), 'utf8').trim();
+        const gitfile = path.isAbsolute(raw)
+          ? raw
+          : path.resolve(path.join(worktreesDir, entry.name), raw);
+        addRoot(path.dirname(gitfile));
+      } catch {
+        /* unreadable entry — nothing verifiable to add */
+      }
+    }
+  } catch {
+    /* no linked worktrees registered */
+  }
+
+  const desired: string[] = [];
+  for (const [i, file] of CLAUDE_REQUIRED_FILES.entries()) {
+    let allPlaceholder = true;
+    for (const root of checkoutRoots) {
+      try {
+        if (
+          fs.readFileSync(path.join(root, '.claude', file), 'utf8') !== CLAUDE_SETTINGS_PLACEHOLDER
+        ) {
+          allPlaceholder = false;
+          break;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        // Present but unreadable — can't prove it's a placeholder.
+        allPlaceholder = false;
+        break;
+      }
+    }
+    if (allPlaceholder) desired.push(CLAUDE_SETTINGS_EXCLUDE_PATTERNS[i]);
+  }
+
+  syncGitInfoExcludeEntriesAtPath(
+    excludePath,
+    CLAUDE_SETTINGS_EXCLUDE_MARKER,
+    CLAUDE_SETTINGS_EXCLUDE_PATTERNS,
+    desired,
+    (err) => console.warn(`Failed to update ${excludePath}:`, err),
+  );
 }
 
 /**
@@ -526,8 +625,14 @@ async function seedClaudeSandboxFiles(
  * the repo root or any worktree — both resolve to the shared exclude file.
  */
 export function ensureWorktreeContainerExclude(pathInRepo: string): void {
-  appendGitInfoExcludeBlock(
-    pathInRepo,
+  const excludePath = resolveGitInfoExcludePath(pathInRepo);
+  if (excludePath) ensureWorktreeContainerExcludeAt(excludePath);
+}
+
+/** `ensureWorktreeContainerExclude` for a caller that already resolved the exclude file. */
+export function ensureWorktreeContainerExcludeAt(excludePath: string): void {
+  appendGitInfoExcludeBlockAtPath(
+    excludePath,
     WORKTREE_CONTAINER_EXCLUDE,
     `${WORKTREE_CONTAINER_EXCLUDE_HEADER}\n${WORKTREE_CONTAINER_EXCLUDE}\n`,
     (err) => console.warn(`Failed to git-exclude ${WORKTREE_CONTAINER_EXCLUDE}:`, err),
@@ -544,7 +649,12 @@ export function ensureWorktreeContainerExclude(pathInRepo: string): void {
  */
 export function ensureSandboxExcludes(worktreePath: string): void {
   const excludePath = resolveGitInfoExcludePath(worktreePath, execFileSync);
-  if (!excludePath || seededSandboxExcludes.has(excludePath)) return;
+  if (excludePath) ensureSandboxExcludesAt(excludePath);
+}
+
+/** `ensureSandboxExcludes` for a caller that already resolved the exclude file. */
+export function ensureSandboxExcludesAt(excludePath: string): void {
+  if (seededSandboxExcludes.has(excludePath)) return;
   const result = appendGitInfoExcludeBlockAtPath(
     excludePath,
     SANDBOX_EXCLUDE_HEADER,
@@ -618,14 +728,26 @@ export function ensureSymlinkExcludes(worktreePath: string, symlinkNames: string
  * --git-common-dir`. Returns null when the cwd isn't inside a git repo.
  */
 export function detectRepoRoot(worktreePath: string): string | null {
+  return detectRepoGitPaths(worktreePath)?.repoRoot ?? null;
+}
+
+/**
+ * The main repository root and the shared `.git/info/exclude` file from one
+ * `git rev-parse --git-common-dir`. Agent spawn needs both, and each sync
+ * subprocess blocks the main thread that pumps every PTY.
+ */
+export function detectRepoGitPaths(
+  worktreePath: string,
+): { repoRoot: string; excludePath: string } | null {
   try {
     const out = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd: worktreePath,
       encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
     }).trim();
-    const abs = path.isAbsolute(out) ? out : path.join(worktreePath, out);
-    return path.dirname(abs);
+    const commonDir = path.isAbsolute(out) ? out : path.join(worktreePath, out);
+    return { repoRoot: path.dirname(commonDir), excludePath: gitInfoExcludePath(commonDir) };
   } catch {
     return null;
   }

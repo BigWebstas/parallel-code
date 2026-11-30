@@ -23,6 +23,7 @@ import {
   ClockIcon,
   CloseIcon,
   CollapseAltIcon,
+  GitPullRequestIcon,
   ImageIcon,
   PanelRightIcon,
   ReviewIcon,
@@ -39,9 +40,13 @@ import { withViewTransition } from '../lib/viewTransition';
 import { handleDragReorder } from '../lib/dragReorder';
 import { computeTileOrder } from '../store/sidebar-order';
 import { displayTaskNameFromPrompt, shouldUsePromptDerivedTaskName } from '../lib/clean-task-name';
+import { taskConfidence } from '../store/confidence';
 import type { Task } from '../store/types';
 import { isLandedTaskState } from '../store/landing';
 import { laterMenuItems } from './task-later-menu';
+import { taskPrs } from '../store/task-prs';
+import { shortcutHint } from '../store/keybindings';
+import { oneClickPrStep } from './one-click-pr';
 
 interface TaskTitleBarProps {
   task: Task;
@@ -49,6 +54,8 @@ interface TaskTitleBarProps {
   onClose: () => void;
   /** Opens the finish dialog: evidence, tour, then merge or push. */
   onFinish: () => void;
+  /** Creates a draft PR in one click. */
+  onCreatePr: () => void;
   pushing: boolean;
   pushSuccess: boolean;
   /** The ready change tour, if one was generated for the whole task. */
@@ -61,6 +68,22 @@ export function TaskTitleBar(props: TaskTitleBarProps) {
   const focusShown = () => store.focusMode && !store.boardView;
   const isLandedTask = () => isLandedTaskState(props.task.landingState);
   const canFinish = () => props.task.gitIsolation === 'worktree' && !isLandedTask();
+  // Only in the header once there are commits to propose: uncommitted work
+  // alone would open an empty PR, though the menu and shortcut still offer it.
+  // Any open PR, including one in a nested repository, takes its place; the
+  // branch bar links it. It stays put during a push so the header never jumps.
+  const canCreatePr = () =>
+    canFinish() &&
+    taskPrs(props.task).length === 0 &&
+    !!store.taskGitStatus[props.task.id]?.has_committed_changes;
+  const prStep = () => oneClickPrStep(props.task.id);
+  const createPrTitle = () => {
+    const step = prStep();
+    if (step === 'pushing') return 'Pushing the branch and drafting the description…';
+    if (step === 'creating') return 'Creating the pull request…';
+    if (step) return 'Checking GitHub…';
+    return `Push, draft a description and open a draft pull request into ${props.task.baseBranch ?? 'base'}${shortcutHint('app.task.createPr')}`;
+  };
   const titleLabel = () => {
     const initialPrompt = props.task.savedInitialPrompt?.trim();
     if (
@@ -79,10 +102,9 @@ export function TaskTitleBar(props: TaskTitleBarProps) {
   const reports = () => {
     const screens = taskScreens(props.task.id);
     return finishReports({
-      confidence: props.task.confidence,
+      confidence: taskConfidence(props.task),
       tour: props.tour,
       codeFingerprint: props.task.codeFingerprint,
-      brief: props.task.brief,
       ...(screens?.state === 'done' && {
         screens: {
           headSha: screens.headSha,
@@ -167,6 +189,32 @@ export function TaskTitleBar(props: TaskTitleBarProps) {
       />
       <div ref={actionsRef} class="task-title-actions">
         <div class="task-action-group" role="group" aria-label="Task actions">
+          <Show when={canCreatePr()}>
+            <button
+              type="button"
+              class="task-finish-btn task-create-pr-btn"
+              title={createPrTitle()}
+              // Narrow columns drop the visible label; the name stays.
+              aria-label="Create PR"
+              aria-busy={!!prStep()}
+              // Not `disabled`: that would drop keyboard focus from the button just pressed.
+              aria-disabled={!!prStep()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!prStep()) props.onCreatePr();
+              }}
+            >
+              {/* Sized like the icon, so the button keeps its width while it works. */}
+              <Show when={prStep()} fallback={<GitPullRequestIcon size={14} />}>
+                <span
+                  class="inline-spinner"
+                  aria-hidden="true"
+                  style={{ width: '14px', height: '14px' }}
+                />
+              </Show>
+              <span class="task-create-pr-label">Create PR</span>
+            </button>
+          </Show>
           <Show when={canFinish()}>
             <button
               type="button"
