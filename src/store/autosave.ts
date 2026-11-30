@@ -23,7 +23,6 @@ function structuralSnapshot(): string {
     taskOrder: store.taskOrder,
     collapsedTaskOrder: store.collapsedTaskOrder,
     sidebarVisible: store.sidebarVisible,
-    panelUserSize: store.panelUserSize,
     globalScale: store.globalScale,
     completedTaskDate: store.completedTaskDate,
     completedTaskCount: store.completedTaskCount,
@@ -47,9 +46,10 @@ function structuralSnapshot(): string {
     reviewModel: store.reviewModel,
     modelTaskNames: store.modelTaskNames,
     taskNameModel: store.taskNameModel,
-    taskBriefs: store.taskBriefs,
-    briefBarFields: { ...store.briefBarFields },
     briefModel: store.briefModel,
+    showCards: store.showCards,
+    cardDefinitions: store.cardDefinitions,
+    cardsOfferPending: store.cardsOfferPending,
     reviewGuidance: store.reviewGuidance,
     showSidebarTips: store.showSidebarTips,
     showSidebarProgress: store.showSidebarProgress,
@@ -67,12 +67,16 @@ function structuralSnapshot(): string {
     coordinatorNotificationDelayMs: store.coordinatorNotificationDelayMs,
     maxIndependentTasksPerCreator: store.maxIndependentTasksPerCreator,
     mcpOrchestrationEnabled: store.mcpOrchestrationEnabled,
+    allowCrossProjectReads: store.allowCrossProjectReads,
     documentWorkspacesEnabled: store.documentWorkspacesEnabled,
-    taskContext: store.taskContext,
     coordinatorControlHintDismissed: store.coordinatorControlHintDismissed,
     featureHintsEnabled: store.featureHintsEnabled,
     seenFeatureHints: store.seenFeatureHints,
+    superProductivityGroupTasks: store.superProductivityGroupTasks,
     taskIdeas: store.taskIdeas,
+    // A page's text never changes under its id (saveVisualization), so the id stands in for it.
+    visualizations: store.visualizations.map((page) => [page.id, page.name, page.grantedDigest]),
+    activeVisualizationId: store.activeVisualizationId,
     lastIdeaProjectId: store.lastIdeaProjectId,
     autoStartRemoteAccess: store.autoStartRemoteAccess,
     shareDockerAgentAuth: store.shareDockerAgentAuth,
@@ -88,6 +92,7 @@ function structuralSnapshot(): string {
           id,
           {
             browserUrl: t.browserUrl,
+            portBase: t.portBase,
             mindMap: t.mindMap,
             agentTour: t.agentTour?.payload,
             reasoningWorkspaces: t.reasoningWorkspaces,
@@ -128,9 +133,11 @@ function structuralSnapshot(): string {
             verification: t.verification,
             verificationRun: t.verificationRun,
             evidence: t.evidence,
-            brief: t.brief,
+            cards: t.cards,
             agentPlan: t.agentPlan,
-            confidence: t.confidence,
+            lastVisit: t.lastVisit,
+            finishItems: t.finishItems,
+            taskSuggestions: t.taskSuggestions,
             reviewDismissed: t.reviewDismissed,
             reviewModel: t.reviewModel,
             landingState: t.landingState,
@@ -166,9 +173,15 @@ function activeTaskSnapshot(): string {
   return JSON.stringify(store.activeTaskId);
 }
 
+/** Divider drags write a size on every mousemove; tracked apart from the
+ *  structural snapshot so a drag doesn't re-serialize every task. */
+function panelSizeSnapshot(): string {
+  return JSON.stringify(store.panelUserSize);
+}
+
 /** Snapshot string of all persisted fields; changes whenever a save is due. */
 export function persistedSnapshot(): string {
-  return structuralSnapshot() + typedTextSnapshot() + activeTaskSnapshot();
+  return structuralSnapshot() + typedTextSnapshot() + activeTaskSnapshot() + panelSizeSnapshot();
 }
 
 /** Quiet period after the last change before a save is written. */
@@ -215,4 +228,5 @@ export function setupAutosave(): void {
   watch(structuralSnapshot);
   watch(typedTextSnapshot);
   watch(activeTaskSnapshot);
+  watch(panelSizeSnapshot);
 }

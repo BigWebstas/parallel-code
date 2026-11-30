@@ -30,7 +30,8 @@ export interface FileLinkMenu {
 /** The task's changed files; worktree-relative paths, as the changes list shows them. */
 export interface ChangesLink {
   has: (relativePath: string) => boolean;
-  open: (relativePath: string) => void;
+  /** Opens the file's diff, scrolled to `line` when given. */
+  open: (relativePath: string, line?: number) => void;
 }
 
 export interface FileLinkContext {
@@ -49,7 +50,12 @@ export type FileLinkKind = 'folder' | 'markdown' | 'html' | 'binary' | 'executab
 
 // shortcut: known extensions only — unknown binaries count as text and go to the editor
 const BINARY_RE =
-  /\.(png|jpe?g|gif|webp|bmp|ico|svg|pdf|zip|tar|gz|tgz|7z|mp3|mp4|mov|wav|webm|woff2?|ttf|otf|sqlite|db)$/i;
+  /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg|pdf|zip|tar|gz|tgz|7z|mp3|mp4|m4v|mov|avi|mkv|wav|webm|woff2?|ttf|otf|sqlite|db)$/i;
+
+/** True for media, archives, fonts and other files that can't be read as source. */
+export function isBinaryPath(filePath: string): boolean {
+  return BINARY_RE.test(filePath);
+}
 
 // shortcut: only a trailing slash marks a folder — a stat over IPC would catch the rest
 export function fileLinkKind(filePath: string): FileLinkKind {
@@ -58,7 +64,7 @@ export function fileLinkKind(filePath: string): FileLinkKind {
   if (/\.html?$/i.test(filePath)) return 'html';
   // The default app would run these, so they only open in the editor.
   if (isExecutablePath(filePath)) return 'executable';
-  return BINARY_RE.test(filePath) ? 'binary' : 'text';
+  return isBinaryPath(filePath) ? 'binary' : 'text';
 }
 
 /** The worktree-relative path the side panel and line jumps need, or undefined outside it. */
@@ -68,13 +74,13 @@ export function worktreeRelativePath(worktreePath: string, filePath: string): st
   return relative && !relative.split('/').includes('..') ? relative : undefined;
 }
 
-function notifyOnFailure(filePath: string, opening: Promise<unknown>): void {
+export function notifyOnFailure(filePath: string, opening: Promise<unknown>): void {
   opening.catch((err: unknown) =>
     showNotification(`Could not open ${filePath}: ${errMessage(err)}`),
   );
 }
 
-function openWithDefaultApp(filePath: string): void {
+export function openWithDefaultApp(filePath: string): void {
   // shell.openPath reports failure as a returned message, not a rejection.
   const opening = invoke<string>(IPC.OpenPath, { filePath }).then((message) => {
     if (message) throw new Error(message);
@@ -97,7 +103,7 @@ function openWithEditor(
   else notifyOnFailure(filePath, openInEditor(editorCommand, filePath));
 }
 
-function copyPath(filePath: string): void {
+export function copyPath(filePath: string): void {
   navigator.clipboard
     .writeText(filePath)
     .then(() => showNotification('Path copied to clipboard'))
@@ -192,8 +198,10 @@ export function fileLinkMenu(
         ? undefined
         : defaultApp;
   const openChanges = kind === 'folder' ? undefined : changesOpener(filePath, ctx);
+  // Images, videos and other binaries open in their viewer even when changed: a diff can't show them.
+  const changesLeads = openChanges && kind !== 'binary';
   const open =
-    openChanges ??
+    (changesLeads ? openChanges : undefined) ??
     {
       folder: defaultApp,
       markdown: () => (ctx.openMarkdown ?? ctx.openDialog)(filePath),
@@ -237,7 +245,9 @@ export function fileLinkMenu(
     ? [
         {
           label: 'Open in changes',
-          title: `What ${shortcut} does: this file's diff in the changes dialog`,
+          title: changesLeads
+            ? `What ${shortcut} does: this file's diff in the changes dialog`
+            : undefined,
           icon: () => <DiffIcon size={14} />,
           run: openChanges,
         },
@@ -245,8 +255,9 @@ export function fileLinkMenu(
     : [];
   return {
     actions: [
-      ...changesItems,
+      ...(changesLeads ? changesItems : []),
       ...primary,
+      ...(changesLeads ? [] : changesItems),
       ...revealItems,
       ...(kind === 'markdown'
         ? [

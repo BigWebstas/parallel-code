@@ -5,6 +5,8 @@ import type { Terminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IPC } from '../../electron/ipc/channels';
 import { TerminalView } from './TerminalView';
+import { setStore } from '../store/core';
+import type { Task } from '../store/types';
 
 const { terminals } = vi.hoisted(() => ({ terminals: [] as Terminal[] }));
 
@@ -108,6 +110,15 @@ function writesToAgent(): unknown[] {
 }
 
 describe('TerminalView', () => {
+  it('reads soft-wrapped output back as whole lines, keeping a space at the wrap', async () => {
+    let read: (() => string) | undefined;
+    const term = mountTerminal(undefined, undefined, { onBufferReady: (r) => (read = r) });
+    term.resize(10, 5);
+    await new Promise<void>((resolve) => term.write('123456789 abc\r\nnext\r\n\r\n', resolve));
+
+    expect(read?.()).toBe('123456789 abc\nnext');
+  });
+
   it.each([
     'https://example.com/',
     '\x1b]8;;https://example.com/\x07https://example.com/\x1b]8;;\x07',
@@ -177,6 +188,21 @@ describe('TerminalView', () => {
     expect(scrollToLine).toHaveBeenCalledTimes(2);
     disposers.pop()?.();
     expect(onTranscriptMarksReady).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("hands the task's port to the terminal, under any env the caller passes", async () => {
+    setStore('tasks', 'task-1', { id: 'task-1', portBase: 20050 } as Task);
+    try {
+      mountTerminal(undefined, undefined, { env: { FOO: '1' } });
+      await vi.waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          IPC.SpawnAgent,
+          expect.objectContaining({ env: { PARALLEL_CODE_PORT: '20050', FOO: '1' } }),
+        ),
+      );
+    } finally {
+      setStore('tasks', 'task-1', undefined as unknown as Task);
+    }
   });
 
   it('holds input until the agent has spawned', async () => {

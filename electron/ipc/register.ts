@@ -1,4 +1,4 @@
-import { ipcMain, dialog, shell, app, clipboard, BrowserWindow, Notification } from 'electron';
+import { ipcMain, dialog, shell, app, BrowserWindow, Notification } from 'electron';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -22,8 +22,11 @@ import {
   handoffCodexTerminal,
   handoffClaudeTerminal,
 } from './pty.js';
+import { resolveClipboardPaste } from './clipboard-paste.js';
 import { loadEnvFile } from './env-file.js';
+import { registerAttentionHandlers } from './register-attention.js';
 import { projectAgentEnv, setProjectAgentEnv } from './project-env.js';
+import { setProjectWorktreeSettings } from './project-worktree.js';
 import { getResourceSnapshot } from './resources.js';
 import { editorLineArgs, spawnDetached, validateEditorCommand } from './open-file.js';
 import { isExecutablePath } from '../shared/executable-path.js';
@@ -37,6 +40,7 @@ import {
   killAgent,
   countRunningAgents,
   listRunningAgentIds,
+  listBusyShellIds,
   killAllAgents,
   getAgentMeta,
   notifyAgentListChanged,
@@ -78,12 +82,16 @@ import { readCoverageSummary } from './coverage.js';
 import { loadEslintQualityFindings } from './eslint-quality-findings.js';
 import { buildVerifyEnv, validateVerifyCommand, verificationRunner } from './verify.js';
 import { createProjectFolder } from '../remote/project-create.js';
+import { cardRunKey, cardRunKeyPrefix, runCardCheck } from './card-check.js';
+import { CARD_ID_PATTERN, CARD_PUBLISH_MAX_BYTES } from '../shared/card-publish.js';
 import {
   buildScriptInvocation,
   buildWorktreeScriptEnv,
-  describeTeardownFailure,
+  describeWorktreeScriptFailure,
   optionalWorktreeScript,
-  runTeardownScript,
+  runWorktreeScript,
+  validateWorktreeScript,
+  waitForWorktreeScripts,
 } from './worktree-scripts.js';
 import { scanChange } from './change-scan.js';
 import {
@@ -100,6 +108,7 @@ import type {
   RemoteBoardLane,
   RemoteCiStatus,
   RemoteCloseResult,
+  RemoteCloudHandoff,
   RemoteMergeReadiness,
   RemoteTaskContext,
   RemoteTaskDiff,
@@ -116,8 +125,11 @@ import type { MindMapDocument, MindMapUpdate } from '../shared/mindmap.js';
 import type { CanvasRequest } from '../shared/canvas-view.js';
 import type { AgentTourPayload } from '../shared/agent-tour.js';
 import type { ConfidencePayload } from '../shared/task-confidence.js';
+import type { CardPublishRequest } from '../shared/card-publish.js';
+import type { CardConfigChange } from '../shared/card-config.js';
 import type { PrDraft } from '../shared/pr-draft.js';
 import type { GitHubCustomList } from '../shared/github-list.js';
+import type { TaskSuggestionRequest, TaskSuggestionResult } from '../shared/task-suggestion.js';
 import {
   buildMcpLaunchArgs,
   isAntigravityCommand,
@@ -131,6 +143,7 @@ import {
   getCurrentBranch,
   getChangedFilesFromBranch,
   getAllFileDiffsFromBranch,
+  readDiffSource,
   getFileDiffFromBranch,
   getWorktreeStatus,
   listImportableWorktrees,
@@ -165,6 +178,7 @@ import {
   getUncommittedFileDiffsWithNested,
 } from './nested-repos.js';
 import { createPrTask, createTask, deleteTask } from './tasks.js';
+import { taskStartPoint } from './git-start-point.js';
 import { settleWorktreeIntents } from './worktree-intents.js';
 import { windowNotifier } from './window-notifier.js';
 import { createMcpRuntime } from './mcp-runtime.js';
@@ -461,49 +475,6 @@ function getOptionalImageTag(value: unknown): string | undefined {
   return imageTag;
 }
 
-/** First file URL on the clipboard, or null if none.
- *  macOS uses `public.file-url` (one URL per call).
- *  Linux file managers vary:
- *    - Files (Nautilus), Nemo, etc. publish `x-special/gnome-copied-files`
- *      as `<verb>\nfile:///path1\nfile:///path2`, where <verb> is `copy`
- *      or `cut`. This is the dominant Linux desktop format and MUST be
- *      checked before `text/uri-list` because some apps publish both
- *      flavours and the GNOME flavour is the authoritative one.
- *    - Falls back to `text/uri-list` (newline-separated) for KDE, Xfce,
- *      and any cross-desktop publisher that follows RFC 2483. */
-function readClipboardFileUrl(formats: string[]): string | null {
-  if (formats.includes('public.file-url')) {
-    const url = clipboard.read('public.file-url').trim();
-    if (url) return url;
-  }
-  if (formats.includes('x-special/gnome-copied-files')) {
-    const payload = clipboard.read('x-special/gnome-copied-files');
-    // First line is the verb (copy/cut); subsequent lines are file URLs.
-    const lines = payload.split('\n');
-    for (let i = 1; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith('file://')) return trimmed;
-    }
-  }
-  if (formats.includes('text/uri-list')) {
-    const list = clipboard.read('text/uri-list');
-    for (const line of list.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith('#') && trimmed.startsWith('file://')) return trimmed;
-    }
-  }
-  return null;
-}
-
-/** Convert a file:// URL to an absolute path, returning '' on failure. */
-function fileUrlToPath(url: string): string {
-  try {
-    return fileURLToPath(url);
-  } catch {
-    return '';
-  }
-}
-
 /** Strip path separators and clamp to a sane length so a renderer-supplied
  *  filename can't escape the temp dir. Falls back to a generic name when empty.
  *  Always appends a 6-char random suffix so two same-name drops landing in the
@@ -700,6 +671,26 @@ export function registerAllHandlers(win: BrowserWindow): void {
     onCoordinatorLoaded: () => registerCoordinatorHandlers(),
     createIndependentTask: (request) =>
       callRenderer<{ taskId: string }>(IPC.MCP_CreateIndependentTaskRequest, { ...request }),
+    importWorktree: (request) =>
+      callRenderer<{ taskId: string; resumedSessionId: string | null }>(
+        IPC.MCP_ImportWorktreeRequest,
+        { ...request },
+      ),
+    confirmCrossProjectRead: async (request) => {
+      if (win.isDestroyed()) throw new Error('Desktop app is not available');
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'Allow reading another project?',
+        message: `An agent in project "${request.projectName}" wants to read tasks in project "${request.targetProjectName}".`,
+        // Task names can come from agents, so the name stays out of the headline the user acts on.
+        detail: `Asking task: ${request.taskName.slice(0, 80)}\n\nIf you allow it, this agent session can read the output and diffs of that project’s top-level tasks until the session ends. It cannot send them prompts or change anything there.`,
+        buttons: ['Allow', 'Deny'],
+        // Deny is the default: Enter or Escape on an unexpected dialog must not grant access.
+        defaultId: 1,
+        cancelId: 1,
+      });
+      return response === 0;
+    },
   });
   const { transport, delegation, pendingSpawns, canvasOwners, wideBindAgents, needsWideBind } = mcp;
   const taskNames = new Map<string, string>();
@@ -969,8 +960,12 @@ export function registerAllHandlers(win: BrowserWindow): void {
       assertString(args.taskId, 'taskId');
       if (mcp.coordinator()?.isAutomationWriteInFlight(args.taskId)) return false;
     }
-    return writeToAgent(args.agentId, args.data);
+    return writeToAgent(args.agentId, args.data, args.stopOnQuestion === true);
   });
+  registerAttentionHandlers(
+    win,
+    (taskId) => mcp.coordinator()?.isAutomationWriteInFlight(taskId) ?? false,
+  );
   ipcMain.handle(IPC.ResizeAgent, (_e, args) => {
     assertString(args.agentId, 'agentId');
     assertInt(args.cols, 'cols');
@@ -991,6 +986,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
     return killAgent(args.agentId);
   });
   ipcMain.handle(IPC.CountRunningAgents, () => countRunningAgents());
+  ipcMain.handle(IPC.ListBusyShellIds, () => listBusyShellIds());
   ipcMain.handle(IPC.ListRunningAgentIds, () => listRunningAgentIds());
   ipcMain.handle(IPC.KillAllAgents, () => {
     pendingSpawns.clear();
@@ -1034,22 +1030,28 @@ export function registerAllHandlers(win: BrowserWindow): void {
   });
 
   // --- Task commands ---
-  ipcMain.handle(IPC.CreateTask, (_e, args) => {
+  ipcMain.handle(IPC.CreateTask, async (_e, args) => {
     assertString(args.name, 'name');
     validatePath(args.projectRoot, 'projectRoot');
     assertStringArray(args.symlinkDirs, 'symlinkDirs');
     if (args.copyDirs !== undefined) assertStringArray(args.copyDirs, 'copyDirs');
     assertOptionalString(args.branchPrefix, 'branchPrefix');
     assertOptionalString(args.baseBranch, 'baseBranch');
+    assertOptionalBoolean(args.startFromLocalBase, 'startFromLocalBase');
     const baseBranch = args.baseBranch || undefined;
     if (baseBranch) validateBranchName(baseBranch, 'baseBranch');
+    const startPoint = await taskStartPoint(
+      args.projectRoot,
+      baseBranch,
+      args.startFromLocalBase === true,
+    );
     const result = createTask(
       args.name,
       args.projectRoot,
       args.symlinkDirs,
       args.branchPrefix ?? 'task',
       baseBranch,
-      undefined,
+      startPoint,
       args.copyDirs ?? [],
     );
     result
@@ -1094,6 +1096,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
     if (args.taskId) {
       verificationRunner.cancel(args.taskId);
       verificationRunner.cancelPrefix(suiteKeyPrefix(args.taskId));
+      verificationRunner.cancelPrefix(cardRunKeyPrefix(args.taskId));
     }
     const authority = args.taskId ? delegation.getTask(args.taskId) : undefined;
     if (authority?.delegationParent || authority?.coordinatorMode)
@@ -1134,6 +1137,11 @@ export function registerAllHandlers(win: BrowserWindow): void {
     const branchName = branchNameArg(args);
     return getAllFileDiffsFromBranch(projectRoot, branchName, optionalBaseBranch(args));
   });
+  ipcMain.handle(IPC.ReadDiffSource, (_e, args) => {
+    const worktreePath = worktreePathArg(args);
+    assertString(args.filePath, 'filePath');
+    return readDiffSource(worktreePath, args.filePath);
+  });
   ipcMain.handle(IPC.GetFileDiff, (_e, args) => {
     const worktreePath = worktreePathArg(args);
     validateRelativePath(args.filePath, 'filePath');
@@ -1156,7 +1164,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
   });
   ipcMain.handle(IPC.GetWorktreeStatus, (_e, args) => {
     const worktreePath = worktreePathArg(args);
-    return getWorktreeStatus(worktreePath, optionalBaseBranch(args));
+    return getWorktreeStatus(worktreePath, optionalBaseBranch(args), args.forTaskClose === true);
   });
   ipcMain.handle(IPC.CommitAll, (_e, args) => {
     const worktreePath = worktreePathArg(args);
@@ -1189,6 +1197,10 @@ export function registerAllHandlers(win: BrowserWindow): void {
     // outside the repo lock, and the worktree is removed afterwards, so a
     // failed merge never tears anything down.
     const deferCleanup = cleanup && teardownScript !== undefined;
+    const target = worktreePath ?? worktreePathFor(projectRoot, branchName);
+    // Without a teardown, the merge removes the worktree itself: let a suspend
+    // or resume script still running there end first (teardown queues behind it).
+    if (cleanup && !deferCleanup) await waitForWorktreeScripts(target);
     let result = await mergeTask(
       projectRoot,
       branchName,
@@ -1211,8 +1223,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
           /* already gone */
         }
       }
-      const target = worktreePath ?? worktreePathFor(projectRoot, branchName);
-      const teardown = await runTeardownScript({
+      const teardown = await runWorktreeScript({
         worktreePath: target,
         projectRoot,
         script: teardownScript,
@@ -1222,7 +1233,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
         },
       });
       await removeWorktreeLocked(projectRoot, branchName, true, worktreePath);
-      const teardownWarning = describeTeardownFailure(teardown);
+      const teardownWarning = describeWorktreeScriptFailure('Teardown', teardown);
       if (teardownWarning) {
         result = {
           ...result,
@@ -1266,12 +1277,14 @@ export function registerAllHandlers(win: BrowserWindow): void {
   ipcMain.handle(IPC.GetNestedRepos, (_e, args) => {
     return findNestedRepos(worktreePathArg(args));
   });
-  ipcMain.handle(IPC.GetCoverageSummary, (_e, args) => {
+  ipcMain.handle(IPC.GetCoverageSummary, async (_e, args) => {
     validatePath(args.repoRoot, 'repoRoot');
     assertOptionalString(args.reportPath, 'reportPath');
     const reportPath = args.reportPath?.trim() || undefined;
     if (reportPath) validateRelativePath(reportPath, 'reportPath');
-    return readCoverageSummary(args.repoRoot, reportPath);
+    assertOptionalString(args.knownRevision, 'knownRevision');
+    const summary = await readCoverageSummary(args.repoRoot, reportPath);
+    return summary?.revision && summary.revision === args.knownRevision ? 'unchanged' : summary;
   });
   ipcMain.handle(IPC.ListSessions, (_e, args) => {
     validatePath(args.cwd, 'cwd');
@@ -1473,7 +1486,13 @@ export function registerAllHandlers(win: BrowserWindow): void {
   ipcMain.handle(IPC.DetectPrForBranch, (_e, args) => {
     validatePath(args.worktreePath, 'worktreePath');
     validateBranchName(args.branchName, 'branchName');
-    return detectTaskPrs(args.worktreePath, args.branchName).catch((err: unknown) => {
+    assertOptionalString(args.printedPrUrl, 'printedPrUrl');
+    // Only compared to the PR's head name, never passed to git.
+    assertOptionalString(args.baseBranch, 'baseBranch');
+    const printed = args.printedPrUrl
+      ? { url: args.printedPrUrl, baseBranch: args.baseBranch }
+      : undefined;
+    return detectTaskPrs(args.worktreePath, args.branchName, printed).catch((err: unknown) => {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (isGhMissingError(err)) {
         return { url: null, unavailable: 'missing' };
@@ -1483,7 +1502,8 @@ export function registerAllHandlers(win: BrowserWindow): void {
         return { url: null, unavailable: 'auth' };
       }
       console.warn('[pr-checks] branch PR detection failed:', (err as Error)?.message ?? err);
-      return { url: null };
+      // Unlisted, not PR-less: Finish then asks before merging locally.
+      return { url: null, failedRepos: ['.'] };
     });
   });
   ipcMain.handle(IPC.RefreshPrChecksWatcher, (_e, args) => {
@@ -1523,6 +1543,40 @@ export function registerAllHandlers(win: BrowserWindow): void {
       onOutput: (chunk) => {
         if (!win.isDestroyed()) win.webContents.send(channel, chunk);
       },
+    });
+  });
+  ipcMain.handle(IPC.RunCardCheck, (_e, args) => {
+    assertString(args.taskId, 'taskId');
+    if (
+      typeof args.cardId !== 'string' ||
+      args.cardId.length > 40 ||
+      !CARD_ID_PATTERN.test(args.cardId)
+    )
+      throw new Error('cardId must be a card id');
+    const worktreePath = worktreePathArg(args);
+    validateVerifyCommand(args.command);
+    if (args.mode !== 'exit-code' && args.mode !== 'json')
+      throw new Error('mode must be exit-code or json');
+    assertOptionalString(args.branchName, 'branchName');
+    const baseBranch = optionalBaseBranch(args);
+    assertString(args.diff, 'diff');
+    assertOptionalString(args.taskName, 'taskName');
+    assertOptionalString(args.previous, 'previous');
+    if ((args.taskName?.length ?? 0) > 500) throw new Error('taskName too long');
+    if ((args.previous?.length ?? 0) > CARD_PUBLISH_MAX_BYTES)
+      throw new Error('previous too large');
+    return runCardCheck(verificationRunner, {
+      key: cardRunKey(args.taskId, args.cardId),
+      worktreePath,
+      command: args.command,
+      mode: args.mode,
+      env: {
+        ...buildVerifyEnv({ taskId: args.taskId, branchName: args.branchName, worktreePath }),
+        PC_TASK_NAME: args.taskName ?? '',
+        PC_BASE_BRANCH: baseBranch ?? '',
+      },
+      previous: args.previous,
+      diff: args.diff,
     });
   });
   ipcMain.handle(IPC.CancelTaskVerification, (_e, args) => {
@@ -1574,6 +1628,38 @@ export function registerAllHandlers(win: BrowserWindow): void {
     setProjectAgentEnv(args.projectId, args.env);
   });
 
+  ipcMain.handle(IPC.SetProjectWorktreeSettings, (_e, args) => {
+    assertString(args.projectId, 'projectId');
+    setProjectWorktreeSettings(args.projectId, args);
+  });
+
+  // A project's suspend or resume script, run headless in the worktree of a
+  // task being minimized or restored. The renderer does not wait on it to
+  // change the layout; a failure comes back as a warning to show.
+  ipcMain.handle(IPC.RunWorktreeLifecycleScript, async (_e, args) => {
+    if (args.kind !== 'suspend' && args.kind !== 'resume')
+      throw new Error('kind must be "suspend" or "resume"');
+    const projectRoot = projectRootArg(args);
+    const worktreePath = worktreePathArg(args);
+    const branchName = args.branchName ? branchNameArg(args) : undefined;
+    assertOptionalString(args.projectId, 'projectId');
+    validateWorktreeScript(args.script, 'script');
+    const result = await runWorktreeScript({
+      worktreePath,
+      projectRoot,
+      script: args.script,
+      env: {
+        ...projectAgentEnv(args.projectId),
+        ...buildWorktreeScriptEnv({ projectRoot, worktreePath, branchName }),
+      },
+    });
+    const warning = describeWorktreeScriptFailure(
+      args.kind === 'suspend' ? 'Suspend' : 'Resume',
+      result,
+    );
+    return warning ? { warning } : {};
+  });
+
   ipcMain.handle(IPC.SetMinimaxApiKey, (_e, args) => {
     assertString(args.key, 'key');
     setMinimaxApiKey(args.key);
@@ -1585,7 +1671,9 @@ export function registerAllHandlers(win: BrowserWindow): void {
     assertString(args.requestId, 'requestId');
     assertString(args.prompt, 'prompt');
     assertString(args.onOutput?.__CHANNEL_ID__, 'channelId');
-    validatePath(args.cwd, 'cwd');
+    // Resource samples are app-wide and need no repository context.
+    const cwd = args.purpose === 'resources' ? path.dirname(process.execPath) : args.cwd;
+    validatePath(cwd, 'cwd');
     const provider = askCodeProvider(args.provider);
     // Only a model the provider offers may become a CLI argument.
     if (args.model !== undefined && !isAskCodeModel(provider, args.model))
@@ -1599,7 +1687,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
       requestId: args.requestId,
       channelId: args.onOutput.__CHANNEL_ID__,
       prompt: args.prompt,
-      cwd: args.cwd,
+      cwd,
       provider,
       model: args.model,
       effort: args.effort,
@@ -1697,35 +1785,9 @@ export function registerAllHandlers(win: BrowserWindow): void {
   );
 
   // --- Clipboard ---
-  const clipboardImagePath = path.join(os.tmpdir(), 'parallel-code-clipboard.png');
-
-  // Resolve the most useful representation of the current clipboard contents
-  // for pasting into a terminal. Order of preference:
-  //   1. file references (Finder copy, Nautilus copy, etc.) → return absolute path
-  //   2. raster image (screenshot, image-app copy)         → save PNG to tmp + return path
-  //   3. plain text                                        → return as-is
-  //
-  // Without (1), copying an image file from Finder gives only the basename via
-  // navigator.clipboard.readText(), which is useless to a CLI agent that needs a
-  // path it can stat. macOS exposes file copies via the 'public.file-url' format,
-  // Linux via 'text/uri-list'. Windows is not a published target.
   ipcMain.handle(IPC.ResolveClipboardPaste, async () => {
     try {
-      const formats = clipboard.availableFormats();
-      const fileUrl = readClipboardFileUrl(formats);
-      if (fileUrl) {
-        const filePath = fileUrlToPath(fileUrl);
-        if (filePath) return { kind: 'file', path: filePath };
-      }
-      const img = clipboard.readImage();
-      if (!img.isEmpty()) {
-        const buf = img.toPNG();
-        await fs.promises.writeFile(clipboardImagePath, buf);
-        return { kind: 'image', path: clipboardImagePath };
-      }
-      const text = clipboard.readText();
-      if (text) return { kind: 'text', text };
-      return { kind: 'empty' };
+      return await resolveClipboardPaste();
     } catch (e) {
       console.error('[clipboard] resolveClipboardPaste failed:', e);
       return { kind: 'empty' };
@@ -1877,13 +1939,18 @@ export function registerAllHandlers(win: BrowserWindow): void {
     return result.response;
   });
 
+  // Since Electron 43 a dialog without defaultPath always opens in Downloads, so the
+  // OS no longer restores the last-used folder; remember it ourselves.
+  // shortcut: per-session only — persist it if users miss it across restarts.
+  let lastDialogDir: string | undefined;
   ipcMain.handle(IPC.DialogOpen, async (_e, args) => {
     const properties: Array<'openDirectory' | 'openFile' | 'multiSelections'> = [];
     if (args?.directory) properties.push('openDirectory');
     else properties.push('openFile');
     if (args?.multiple) properties.push('multiSelections');
-    const result = await dialog.showOpenDialog(win, { properties });
+    const result = await dialog.showOpenDialog(win, { properties, defaultPath: lastDialogDir });
     if (result.canceled) return null;
+    if (result.filePaths[0]) lastDialogDir = path.dirname(result.filePaths[0]);
     return args?.multiple ? result.filePaths : (result.filePaths[0] ?? null);
   });
 
@@ -1988,8 +2055,19 @@ export function registerAllHandlers(win: BrowserWindow): void {
       callRenderer<{ ok: boolean }>(IPC.MCP_PublishTourRequest, { taskId, payload }),
     publishConfidence: (taskId: string, payload: ConfidencePayload) =>
       callRenderer<{ ok: boolean }>(IPC.MCP_PublishConfidenceRequest, { taskId, payload }),
+    listCards: (taskId: string) => callRenderer<unknown>(IPC.MCP_ListCardsRequest, { taskId }),
+    publishCard: (taskId: string, request: CardPublishRequest) =>
+      callRenderer<{ ok: boolean }>(IPC.MCP_PublishCardRequest, { taskId, ...request }),
+    readCardConfig: (taskId: string) =>
+      callRenderer<unknown>(IPC.MCP_ReadCardConfigRequest, { taskId }),
+    changeCardConfig: (taskId: string, change: CardConfigChange) =>
+      callRenderer<unknown>(IPC.MCP_ChangeCardConfigRequest, { taskId, change }),
     publishPrDraft: (taskId: string, draft: PrDraft) =>
       callRenderer<{ ok: boolean }>(IPC.MCP_PublishPrDraftRequest, { taskId, draft }),
+    publishFinishItems: (taskId: string, items: string[]) =>
+      callRenderer<{ ok: boolean }>(IPC.MCP_PublishFinishItemsRequest, { taskId, items }),
+    changeTaskSuggestions: (taskId: string, request: TaskSuggestionRequest) =>
+      callRenderer<TaskSuggestionResult>(IPC.MCP_TaskSuggestionRequest, { taskId, request }),
     publishGitHubList: (taskId: string, list: GitHubCustomList) =>
       callRenderer<{ ok: boolean }>(IPC.MCP_PublishGitHubListRequest, { taskId, list }),
     getProjects: () => callRenderer<RemoteProject[]>(IPC.Remote_GetProjectsRequest, {}),
@@ -2022,6 +2100,10 @@ export function registerAllHandlers(win: BrowserWindow): void {
       callRenderer<{ ok: boolean }>(IPC.Remote_SendFixCiPromptRequest, { taskId, prompt }).then(
         () => {},
       ),
+    getCloudHandoff: (taskId: string) =>
+      callRenderer<RemoteCloudHandoff>(IPC.Remote_GetCloudHandoffRequest, { taskId }),
+    startCloudHandoff: (req: { taskId: string; prompt: string; push: boolean }) =>
+      callRenderer<{ ok: boolean }>(IPC.Remote_StartCloudHandoffRequest, req).then(() => {}),
     mergeTaskFromMobile: (req: { taskId: string; squash: boolean; cleanup: boolean }) =>
       callRenderer<{ ok: boolean }>(IPC.Remote_MergeTaskRequest, req).then(() => {}),
     getTaskAttention: (taskId: string): RemoteAttentionState => taskAttention.get(taskId) ?? 'idle',
@@ -2376,10 +2458,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
           preambleFileExistedBefore: args.preambleFileExistedBefore,
           initialPrompt: args.initialPrompt,
         });
-        // Signal to renderer that MCP hydration is complete — gates TerminalView auto-spawn.
-        if (!win.isDestroyed()) {
-          win.webContents.send(IPC.MCP_TaskHydrated, { taskId: args.id });
-        }
+        // The renderer marks the child ready from this result, after storing its launch args.
         return result;
       },
     );

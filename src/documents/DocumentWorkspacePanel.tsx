@@ -62,6 +62,8 @@ import { DocumentViewer, releasesSelection, selectionFromRange } from './Documen
 import { HistoryView } from './HistoryView';
 import { RunComposer } from './RunComposer';
 import { RightPanel } from './RightPanel';
+import { createDocTour } from './tour/create-doc-tour';
+import { DocTourLayer } from './tour/DocTourLayer';
 import { AttentionLine } from './AttentionLine';
 import { InlineReview } from './InlineReview';
 import { FilesPopover } from './FilesPopover';
@@ -87,6 +89,7 @@ import {
   GitGraphIcon,
   MinimizeBarIcon,
   PanelRightIcon,
+  TourIcon,
   UndoIcon,
 } from '../components/icons';
 import {
@@ -95,6 +98,7 @@ import {
   workspaceViewTransitionTypes,
 } from '../store/ui';
 import { isTerminalPaneOnScreen } from '../lib/terminalPaneVisibility';
+import { topDialog } from '../lib/dialog-stack';
 import { errMessage } from '../lib/log';
 import { withViewTransition } from '../lib/viewTransition';
 import { isMarkdownPath } from '../lib/canvas-tabs';
@@ -133,6 +137,7 @@ function DocumentPane(props: { project: Project; toolbarSlot: HTMLElement | unde
   let scrollRef: HTMLDivElement | undefined;
   let layerRef: HTMLDivElement | undefined;
   let reviseRef: HTMLButtonElement | undefined;
+  let tourRef: HTMLButtonElement | undefined;
   // Where the composer sits when a passage is picked; null puts it at the foot.
   const [anchorTop, setAnchorTop] = createSignal<number | null>(null);
   const [composerSpace, setComposerSpace] = createSignal(560);
@@ -440,6 +445,42 @@ function DocumentPane(props: { project: Project; toolbarSlot: HTMLElement | unde
   // Switching while a comment saves would post its text a second time.
   const noteSaving = () => documentStore.composerDraft?.noteSaveStatus === 'saving';
 
+  // The tour plays on the document itself, so it yields to anything that
+  // takes the document over: the editor, the composer, a review.
+  const tour = createDocTour({
+    projectName: () => props.project.name,
+    projectPath: () => props.project.path,
+    documentPath,
+    source: () => {
+      const snapshot = documentStore.snapshot;
+      return snapshot && !snapshot.missing ? snapshot.content : null;
+    },
+    blocks: blocks.blocks,
+    isHtml,
+    blocked: () => editingMarkdown() || composerOpen() || !!inlineReview() || !!currentEdit(),
+  });
+  /** Hands what the tour turned up to a rewrite of the whole document, reviewed before it lands. */
+  function improveFromTour(brief: string) {
+    tour.stop();
+    batch(() => {
+      setDocumentSelection(null);
+      setDocumentComposerDraft({ text: brief, mode: 'proposals' });
+    });
+  }
+  // The balloon takes the focus with it when the tour ends; its button is the
+  // nearest place for the focus to land.
+  createEffect(
+    on(
+      tour.active,
+      (active, was) => {
+        if (!was || active) return;
+        const focused = document.activeElement;
+        if (!focused || focused === document.body) tourRef?.focus({ preventScroll: true });
+      },
+      { defer: true },
+    ),
+  );
+
   // Keyboard routes to what a click or the block toolbar does on a selected
   // passage: C comments, A asks, E edits its block.
   function passageKey(e: KeyboardEvent) {
@@ -529,6 +570,23 @@ function DocumentPane(props: { project: Project; toolbarSlot: HTMLElement | unde
             >
               <ActionIcon kind="proposals" />
               Rewrite
+            </button>
+            <button
+              type="button"
+              ref={tourRef}
+              class="docws-btn docws-btn-sm docws-toolbar-task"
+              style={{ visibility: editingMarkdown() ? 'hidden' : 'visible' }}
+              aria-pressed={tour.active()}
+              disabled={!tour.active() && tour.unavailable() !== ''}
+              title={
+                tour.active()
+                  ? 'End the tour'
+                  : tour.unavailable() || 'Walk through this document, one passage at a time'
+              }
+              onClick={() => (tour.active() ? tour.stop() : tour.start())}
+            >
+              <TourIcon size={13} />
+              Tour
             </button>
             {/* Comment and Ask live beside the passage, where a click or the
                 block toolbar opens them; the bar keeps to the whole document. */}
@@ -683,7 +741,7 @@ function DocumentPane(props: { project: Project; toolbarSlot: HTMLElement | unde
             <DocumentViewer
               blocks={blocks.blocks()}
               floatingUiVisible={floatingUiVisible()}
-              selectable
+              selectable={!tour.active()}
               composerOpen={composerOpen()}
               selection={range()}
               onSelect={setDocumentSelection}
@@ -810,6 +868,16 @@ function DocumentPane(props: { project: Project; toolbarSlot: HTMLElement | unde
             }}
           />
         </div>
+      </Show>
+      {/* The layer floats above the app's dialogs, so it waits while one is open
+          and is back on its stop when that closes. */}
+      <Show when={tour.active() && floatingUiVisible() && topDialog() === null}>
+        <DocTourLayer
+          tour={tour}
+          scroller={() => scrollRef}
+          blockElement={blockElement}
+          onImprove={improveFromTour}
+        />
       </Show>
       <Show keyed when={blocks.page() || editHasNoBlock() ? currentEdit() : null}>
         {(target) => (

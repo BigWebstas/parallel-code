@@ -4,10 +4,12 @@
 // and reply with the resulting task id. See electron/ipc/register.ts for the
 // main-side bridge.
 
-import { resolveIncludeSelection, splitIncludeSelection } from '../lib/worktree-includes';
 import { publishAgentTour } from './agent-tour';
-import { publishTaskConfidence } from './task-brief';
+import { publishTaskConfidence } from './confidence';
+import { changeCardConfig, readCardConfig } from './card-config';
+import { listAgentCards, publishCardValues } from './card-publish';
 import { publishAgentPrDraft } from './pr-draft';
+import { publishFinishItems } from './finish-items';
 import { publishGitHubList } from './github-lists';
 import { linkTaskToIssueReference } from './github-issue-link';
 import { getTaskMindMap, updateTaskMindMapFromAgent } from './canvas';
@@ -16,16 +18,19 @@ import { getTaskReasoning, updateTaskReasoningFromAgent } from './reasoning';
 import { unwrap } from 'solid-js/store';
 import { store } from './core';
 import { delegationRequest } from './delegation';
+import { importWorktreeForAgent } from './agent-import-worktree';
+import { newTaskGitDefaults } from './task-git-defaults';
+import { changeTaskSuggestions } from './task-suggestions';
 import { addProject, codeProjects, getProject, getProjectPath } from './projects';
 import {
   closeTask,
   createTask,
-  type CreateTaskOptions,
   getCoordinatorCloseWarning,
   mergeTask,
   sendPrompt,
   updateTaskNotes,
 } from './tasks';
+import { cloudHandoffForMobile, startCloudHandoffFromMobile } from './claude-cloud';
 import { getVerifyCommand } from './verification';
 import { getPrChecks } from './pr-checks-state';
 import { loadFailedChecksPrompt } from './github';
@@ -43,8 +48,9 @@ import {
   type CodexModelChoice,
 } from '../../electron/shared/ask-code-models';
 import { reviewerWithModel } from '../lib/agent-handoff';
-import type { AgentDef, GitIgnoredEntry, MergeStatus, WorktreeStatus } from '../ipc/types';
-import type { Project, Task } from './types';
+import type { AgentDef, MergeStatus, WorktreeStatus } from '../ipc/types';
+import type { Task } from './types';
+import type { ImportWorktreeRequest as ImportWorktreeInput } from '../../electron/shared/delegation-types';
 import type {
   RemoteAgentChoice,
   RemoteCloseResult,
@@ -70,6 +76,8 @@ interface CreateIndependentTaskRequest extends RendererRequest {
   launchId: string;
 }
 
+interface ImportWorktreeRequest extends RendererRequest, ImportWorktreeInput {}
+
 interface GetNotesRequest extends RendererRequest {
   taskId: string;
 }
@@ -90,6 +98,12 @@ interface GetTaskDiffRequest extends RendererRequest {
 interface SendFixCiPromptRequest extends RendererRequest {
   taskId: string;
   prompt: string;
+}
+
+interface StartCloudHandoffRequest extends RendererRequest {
+  taskId: string;
+  prompt: string;
+  push: boolean;
 }
 
 function reply(reqId: string, ok: boolean, data?: unknown, error?: string): void {
@@ -124,7 +138,7 @@ function handleGetProjects(req: RendererRequest): void {
 }
 
 /** The agent the desktop New Task dialog preselects: the last one used, else the first. */
-function defaultAgent(): AgentDef | undefined {
+export function defaultAgent(): AgentDef | undefined {
   return store.availableAgents.find((a) => a.id === store.lastAgentId) ?? store.availableAgents[0];
 }
 
@@ -195,27 +209,6 @@ export function remoteSkipPermissions(
   return defaultSkipPermissions && resolveSkipPermissionsArgs(agentDef).length > 0;
 }
 
-/** The Git settings the New Task dialog defaults to, for tasks created without it. */
-async function newTaskGitDefaults(
-  project: Project,
-): Promise<Pick<CreateTaskOptions, 'gitIsolation' | 'baseBranch' | 'symlinkDirs' | 'copyDirs'>> {
-  // Non-git projects can't use worktree isolation; fall back to working
-  // directly in the project folder.
-  if (project.isGitRepo === false) return { gitIsolation: 'none', baseBranch: '', symlinkDirs: [] };
-  const baseBranch =
-    project.defaultBaseBranch ??
-    (await invoke<string>(IPC.GetMainBranch, { projectRoot: project.path }));
-  // Match the desktop New Task default without opting remote users into
-  // newly discovered entries that have no confirmation UI. A saved project
-  // include list is that confirmation, so it applies here too.
-  const ignoredEntries = await invoke<GitIgnoredEntry[]>(IPC.GetGitignoredDirs, {
-    projectRoot: project.path,
-  });
-  const initial = resolveIncludeSelection(ignoredEntries, project.worktreeIncludes);
-  const { symlinkDirs, copyDirs } = splitIncludeSelection(initial.selected, initial.copy);
-  return { gitIsolation: 'worktree', baseBranch, symlinkDirs, copyDirs };
-}
-
 async function handleCreateTask(req: CreateTaskRequest): Promise<void> {
   try {
     const project = store.projects.find((p) => p.id === req.projectId);
@@ -274,6 +267,14 @@ async function handleCreateIndependentTask(req: CreateIndependentTaskRequest): P
     });
     void linkTaskToIssueReference(taskId, project.path, req.prompt);
     reply(req.reqId, true, { taskId });
+  } catch (err) {
+    reply(req.reqId, false, undefined, errMessage(err));
+  }
+}
+
+async function handleImportWorktree(req: ImportWorktreeRequest): Promise<void> {
+  try {
+    reply(req.reqId, true, await importWorktreeForAgent(req));
   } catch (err) {
     reply(req.reqId, false, undefined, errMessage(err));
   }
@@ -522,6 +523,15 @@ async function handleSendFixCiPrompt(req: SendFixCiPromptRequest): Promise<void>
   }
 }
 
+async function handleStartCloudHandoff(req: StartCloudHandoffRequest): Promise<void> {
+  try {
+    await startCloudHandoffFromMobile(req.taskId, { prompt: req.prompt, push: req.push === true });
+    reply(req.reqId, true, { ok: true });
+  } catch (err) {
+    reply(req.reqId, false, undefined, errMessage(err));
+  }
+}
+
 /** Subscribe to mobile task-creation requests. Returns an unsubscribe fn. */
 export function startRemoteTaskHandlers(): () => void {
   const offReadReasoning = window.electron.ipcRenderer.on(
@@ -574,6 +584,13 @@ export function startRemoteTaskHandlers(): () => void {
         void handleCreateIndependentTask(data as CreateIndependentTaskRequest);
     },
   );
+  const offImportWorktree = window.electron.ipcRenderer.on(
+    IPC.MCP_ImportWorktreeRequest,
+    (data: unknown) => {
+      if (data && typeof data === 'object')
+        void handleImportWorktree(data as ImportWorktreeRequest);
+    },
+  );
   const offGetNotes = window.electron.ipcRenderer.on(
     IPC.Remote_GetNotesRequest,
     (data: unknown) => {
@@ -614,6 +631,25 @@ export function startRemoteTaskHandlers(): () => void {
     (data: unknown) => {
       if (data && typeof data === 'object')
         void handleSendFixCiPrompt(data as SendFixCiPromptRequest);
+    },
+  );
+  const offGetCloud = window.electron.ipcRenderer.on(
+    IPC.Remote_GetCloudHandoffRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetTaskDiffRequest;
+      try {
+        reply(req.reqId, true, cloudHandoffForMobile(req.taskId));
+      } catch (err) {
+        reply(req.reqId, false, undefined, errMessage(err));
+      }
+    },
+  );
+  const offStartCloud = window.electron.ipcRenderer.on(
+    IPC.Remote_StartCloudHandoffRequest,
+    (data: unknown) => {
+      if (data && typeof data === 'object')
+        void handleStartCloudHandoff(data as StartCloudHandoffRequest);
     },
   );
   const offMerge = window.electron.ipcRenderer.on(IPC.Remote_MergeTaskRequest, (data: unknown) => {
@@ -679,6 +715,53 @@ export function startRemoteTaskHandlers(): () => void {
       }
     },
   );
+  const offListCards = window.electron.ipcRenderer.on(IPC.MCP_ListCardsRequest, (data: unknown) => {
+    if (!data || typeof data !== 'object') return;
+    const req = data as GetNotesRequest;
+    try {
+      reply(req.reqId, true, listAgentCards(req.taskId));
+    } catch (error) {
+      reply(req.reqId, false, undefined, errMessage(error));
+    }
+  });
+  const offPublishCard = window.electron.ipcRenderer.on(
+    IPC.MCP_PublishCardRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest & { card: unknown; values: unknown };
+      try {
+        if (typeof req.card !== 'string') throw new Error('"card" must be a card id.');
+        publishCardValues(req.taskId, req.card, req.values);
+        reply(req.reqId, true, { ok: true });
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
+  const offReadCardConfig = window.electron.ipcRenderer.on(
+    IPC.MCP_ReadCardConfigRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest;
+      try {
+        reply(req.reqId, true, readCardConfig(req.taskId));
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
+  const offChangeCardConfig = window.electron.ipcRenderer.on(
+    IPC.MCP_ChangeCardConfigRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest & { change: unknown };
+      try {
+        reply(req.reqId, true, changeCardConfig(req.taskId, req.change));
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
   const offPublishPrDraft = window.electron.ipcRenderer.on(
     IPC.MCP_PublishPrDraftRequest,
     (data: unknown) => {
@@ -687,6 +770,31 @@ export function startRemoteTaskHandlers(): () => void {
       try {
         publishAgentPrDraft(req.taskId, req.draft);
         reply(req.reqId, true, { ok: true });
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
+  const offPublishFinishItems = window.electron.ipcRenderer.on(
+    IPC.MCP_PublishFinishItemsRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest & { items: unknown };
+      try {
+        publishFinishItems(req.taskId, req.items);
+        reply(req.reqId, true, { ok: true });
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
+  const offTaskSuggestion = window.electron.ipcRenderer.on(
+    IPC.MCP_TaskSuggestionRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest & { request: unknown };
+      try {
+        reply(req.reqId, true, changeTaskSuggestions(req.taskId, req.request));
       } catch (error) {
         reply(req.reqId, false, undefined, errMessage(error));
       }
@@ -712,12 +820,19 @@ export function startRemoteTaskHandlers(): () => void {
     offOpenCanvas();
     offPublishTour();
     offPublishConfidence();
+    offListCards();
+    offPublishCard();
+    offReadCardConfig();
+    offChangeCardConfig();
     offPublishPrDraft();
+    offPublishFinishItems();
+    offTaskSuggestion();
     offPublishGitHubList();
     offProjects();
     offAddProject();
     offCreate();
     offCreateIndependent();
+    offImportWorktree();
     offAgents();
     offGetNotes();
     offSetNotes();
@@ -726,6 +841,8 @@ export function startRemoteTaskHandlers(): () => void {
     offReadiness();
     offFixCiPrompt();
     offSendFixCi();
+    offGetCloud();
+    offStartCloud();
     offMerge();
     offGetUsage();
   };

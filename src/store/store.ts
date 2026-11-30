@@ -5,6 +5,7 @@ export {
   addProject,
   removeProject,
   updateProject,
+  getProjectBaseBranch,
   getProjectPath,
   getProjectBranchPrefix,
   pickAndAddProject,
@@ -35,6 +36,8 @@ export { publishAgentTour, referenceTourCard } from './agent-tour';
 export {
   openCanvasDocument,
   openCanvasBrowser,
+  openCanvasBrowserAt,
+  browserNavigateRequest,
   setTaskBrowserUrl,
   appendBrowserReference,
   markBrowserFocused,
@@ -69,6 +72,8 @@ export {
   reorderTaskInTileOrder,
   spawnShellForTask,
   runBookmarkInTask,
+  startRunInTask,
+  stopRunInTask,
   closeShell,
   hasDirectTask,
   collapseTask,
@@ -131,6 +136,8 @@ export {
   clearPendingAction,
   toggleHelpDialog,
   toggleSettingsDialog,
+  openSettingsTab,
+  clearSettingsTabRequest,
   sendActivePrompt,
   scrollTaskElementIntoView,
 } from './focus';
@@ -147,7 +154,6 @@ export {
   toggleSidebar,
   toggleArena,
   openThinkingSpace,
-  setTaskContext,
   setDocumentWorkspacesEnabled,
   toggleFocusMode,
   toggleTaskFocusMode,
@@ -171,8 +177,6 @@ export {
   setShowPromptInput,
   setModelTaskNames,
   setTaskNameModel,
-  setTaskBriefs,
-  setBriefBarField,
   setBriefModel,
   setReviewGuidance,
   setShowSidebarTips,
@@ -205,6 +209,7 @@ export {
   setReviewModel,
   setDefaultPropagateSkipPermissions,
 } from './ui';
+export { concealTaskPromptInput, isTaskPromptInputShown } from './prompt-input-visibility';
 export {
   getTaskDotStatus,
   getTaskAttentionState,
@@ -235,7 +240,13 @@ export { setShellLayoutOverride, setTaskShellAutoLayout, getTaskShellLayout } fr
 export { isTaskUnread, noteAgentTerminalInput } from './agentHookStatus';
 export type { TaskAgentHookStatus } from './agentHookStatus';
 export { showNotification, clearNotification, notificationAction } from './notification';
-export { startPrChecksSubscription, getPrChecks, type PrChecksState } from './pr-checks';
+export {
+  startPrChecksSubscription,
+  getPrChecks,
+  searchTaskPrs,
+  type PrChecksState,
+  type TaskPrSearch,
+} from './pr-checks';
 export {
   backgroundVerifyEnabled,
   cancelTaskVerification,
@@ -249,7 +260,12 @@ export {
 } from './verification';
 export type { BackgroundVerifyHold } from './verification';
 export { stageCheckFailurePrompt } from './check-suite';
-export { getCheckSuiteUiState, getTaskChecks, isCheckSuiteBusy } from './check-suite-state';
+export {
+  getCheckSuiteUiState,
+  getProjectChecks,
+  getTaskChecks,
+  isCheckSuiteBusy,
+} from './check-suite-state';
 export { getMergedTasksTodayCount } from './completion';
 export {
   createTerminal,
@@ -289,7 +305,7 @@ export {
 } from './mcpStatus';
 export { refreshUsage, startUsagePolling, stopUsagePolling, USAGE_PROVIDERS } from './usage';
 
-export { setMcpOrchestrationEnabled } from './delegation';
+export { setMcpOrchestrationEnabled, setAllowCrossProjectReads } from './delegation';
 export {
   spConnection,
   spBanner,
@@ -298,9 +314,36 @@ export {
   disconnectSuperProductivity,
   listSpProjects,
   setProjectSpMapping,
+  setSpGroupTasks,
   trackTaskInSp,
   dismissSpBanner,
   armSpCompletion,
   startSuperProductivitySync,
 } from './superProductivity';
 export { startSpOpenListener } from './superProductivityOpen';
+export {
+  remoteControlAgent,
+  remoteControlBlocker,
+  remoteControlStarted,
+  runRemoteControl,
+  cloudHandoffCommand,
+  startCloudSession,
+} from './claude-cloud';
+export { answerCardChange, waitingCardChanges } from './card-config';
+export {
+  answerCardsOffer,
+  enabledCards,
+  modelCallsPerTurn,
+  moveCard,
+  setCardEnabled,
+  setCardMini,
+  setShowCards,
+  setSlotPinned,
+  addCard,
+  removeCard,
+  saveCard,
+} from './cards';
+export { allProjectChecks, draftCard } from './card-layout';
+export { cardTaskState, refreshBranchFacts } from './app-facts';
+export { cardCheck, getCheckCardRun, runCheckCard, runFinishCheckCards } from './card-checks';
+export { getModelCardRun, runFinishCards, runModelCard, updateModelCards } from './card-models';
