@@ -104,6 +104,24 @@ describe('UsageStatusBar', () => {
     expect(popover()).toBeNull();
   });
 
+  it('lines the popover windows up as rows of one grid', () => {
+    // happy-dom does no layout. Check the structure that aligns the columns:
+    // each window is a subgrid row of the same grid, with bars of one width.
+    mount()
+      .querySelector<HTMLElement>('[role="status"]')
+      ?.dispatchEvent(new MouseEvent('mouseenter'));
+    const bars = [...(popover()?.querySelectorAll<HTMLElement>('[role="progressbar"]') ?? [])];
+    // The 5h and 7d windows, then the credits meter.
+    expect(bars).toHaveLength(3);
+    const rows = bars.map((bar) => bar.parentElement);
+    for (const row of rows) {
+      expect(row?.parentElement).toBe(rows[0]?.parentElement);
+      expect(row?.style.gridTemplateColumns).toBe('subgrid');
+    }
+    expect(bars[1].style.width).toBe(bars[0].style.width);
+    expect(bars[2].style.width).toBe(bars[0].style.width);
+  });
+
   it('refreshes just the clicked provider', () => {
     const container = mount();
     container.querySelector<HTMLElement>('[role="status"]')?.click();

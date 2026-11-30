@@ -17,6 +17,7 @@ import { buildTaskMcpConfig, buildTaskMcpLaunchArgs } from './mcp-config.js';
 import type { CoordinatorInternals } from './internals.js';
 import { INITIAL_PROMPT_READY_DELAY_MS } from './prompts.js';
 import { createTask as createBackendTask, deleteTask } from '../../ipc/tasks.js';
+import { projectWorktreeDirs } from '../../ipc/project-worktree.js';
 import {
   getSkipPermissionsArgs,
   stripPermissionBypassArgs,
@@ -27,6 +28,7 @@ import {
   DEFAULT_COORDINATOR_CONCURRENT_TASKS,
 } from '../../shared/coordinator-limits.js';
 import { getMainBranch } from '../../ipc/git.js';
+import { resolveFreshStartPoint } from '../../ipc/git-start-point.js';
 import { buildSubTaskPreamble } from '../sub-task-preamble.js';
 import { warn as logWarn } from '../../log.js';
 import type { CoordinatedTask, IntegrationPolicy, CoordinatorState } from '../types.js';
@@ -182,16 +184,20 @@ async function createTaskUnchecked(
       throw new Error('The parent branch or commit changed. Refresh the assignment snapshot.');
     }
   }
+  // A snapshot pins the exact parent commit; otherwise start from fresh upstream.
+  const startPoint = opts.snapshotCommit ?? (await resolveFreshStartPoint(root, baseBranch));
   await assertLaunch();
   // Keep the integration branch separate from the immutable creation snapshot.
   // Create worktree + branch via existing backend
+  const { symlinkDirs, copyDirs } = projectWorktreeDirs(projId);
   const result = await createBackendTask(
     opts.name,
     root,
-    ['.claude', 'node_modules'],
+    symlinkDirs,
     'task',
     baseBranch,
-    ...(opts.snapshotCommit ? [opts.snapshotCommit] : []),
+    startPoint,
+    copyDirs,
   );
 
   // Re-check after async gap — deregisterCoordinator may have run while we awaited.

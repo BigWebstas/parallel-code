@@ -5,6 +5,7 @@ import {
   setDockerImage,
   setShareDockerAgentAuth,
   setMcpOrchestrationEnabled,
+  setAllowCrossProjectReads,
   setCoordinatorNotificationDelayMs,
   setMaxIndependentTasksPerCreator,
   setPreferUiMode,
@@ -43,20 +44,35 @@ export function AgentSettings() {
       setSavingMcpSetting(false);
     }
   }
+
+  const [savingCrossProject, setSavingCrossProject] = createSignal(false);
+  const [crossProjectError, setCrossProjectError] = createSignal<string | null>(null);
+
+  async function changeCrossProjectReads(enabled: boolean) {
+    setSavingCrossProject(true);
+    setCrossProjectError(null);
+    try {
+      await setAllowCrossProjectReads(enabled);
+    } catch (error) {
+      setCrossProjectError(`Could not change cross-project reads: ${String(error)}`);
+    } finally {
+      setSavingCrossProject(false);
+    }
+  }
   return (
     <>
       <SettingsSection title="New task defaults">
         <SettingsCheckboxRow
-          label="Always prefer UI mode"
+          label="Start supported tasks in Chat"
           checked={store.preferUiMode}
           onChange={setPreferUiMode}
-          description="Start new Claude and Codex tasks in Chat when supported. You can still switch each task to Terminal. Existing tasks keep their current view."
+          description="Applies to new Claude Code and Codex tasks. Switch views in the task header."
         />
         <SettingsCheckboxRow
-          label="Turn off UI mode for Claude Code"
+          label="Turn off Chat for Claude Code"
           checked={store.disableClaudeUiMode}
           onChange={setDisableClaudeUiMode}
-          description="Run Claude Code in the terminal only. Tasks can no longer switch to Chat, and tasks saved in Chat reopen in the terminal on the same conversation. A chat open now keeps running until you switch it to Terminal."
+          description="Claude conversations reopen in Terminal. An active Chat continues until you switch views."
         />
         <SettingsCheckboxRow
           label="Dangerously skip all confirms by default"
@@ -96,6 +112,16 @@ export function AgentSettings() {
           onChange={setDefaultPropagateSkipPermissions}
           description="Pre-tick Propagate to sub-tasks when skip-permissions are enabled for an eligible worktree task. Needs agent orchestration"
         />
+        <SettingsCheckboxRow
+          label="Allow agents to read tasks in other projects"
+          checked={store.allowCrossProjectReads}
+          disabled={!store.mcpOrchestrationEnabled || savingCrossProject()}
+          onChange={(enabled) => void changeCrossProjectReads(enabled)}
+          description="Top-level worktree agents can find top-level worktree tasks in your other projects and read their output and diffs. They cannot send them prompts or change them. The first read of each project asks you to allow or deny it for that agent session. Turning this off revokes every approval at once. Needs agent orchestration"
+        />
+        <span role="alert" style={{ 'font-size': '12px', color: theme.error, 'min-height': '1lh' }}>
+          {crossProjectError()}
+        </span>
         <SettingsCard>
           <label
             style={{

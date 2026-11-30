@@ -48,6 +48,8 @@ export interface TaskAuthorityInput {
 
 export interface ProjectDelegationPolicy {
   projectId: string;
+  /** Shown to agents on peer results and to the user in cross-project read confirmations. */
+  projectName: string;
   allowPeerAccess: boolean;
 }
 
@@ -65,6 +67,16 @@ export interface IndependentTaskRequest {
   prompt: string;
   /** Pass to `assertIndependentLaunch` right before the agent starts. */
   launchId: string;
+}
+
+/** An agent's request to bring an existing worktree of its project back as a top-level
+ *  task; the renderer imports it like the Import Worktrees dialog does. */
+export interface ImportWorktreeRequest {
+  creatorTaskId: string;
+  path: string;
+  /** Resume this recorded session; without it the newest one in the worktree. */
+  sessionId?: string;
+  cleanupOnClose: boolean;
 }
 
 export interface DelegateAssignment {
@@ -96,6 +108,8 @@ export interface PeerSession {
   agentId: string;
   sessionInstanceId: string;
   taskId: string;
+  projectId: string;
+  projectName: string;
   name: string;
   agentLabel: string;
   branchName: string;
@@ -121,6 +135,7 @@ export type DelegationRequest =
   | { action: 'unregister'; taskId: string }
   | { action: 'projectPolicy'; policy: ProjectDelegationPolicy }
   | { action: 'orchestrationSetting'; enabled: boolean }
+  | { action: 'crossProjectReadSetting'; enabled: boolean }
   | { action: 'pause'; taskId: string; paused: boolean }
   | { action: 'childLimit'; taskId: string; limit: number }
   | { action: 'inbox'; taskId: string }

@@ -713,6 +713,77 @@ describe('mind map tools', () => {
     expect(client.publishConfidence).toHaveBeenCalledTimes(1);
   });
 
+  it('publishes a card for the session task, the Confidence card included', async () => {
+    const client = {
+      publishCard: vi.fn().mockResolvedValue({ ok: true, card: 'notes' }),
+      publishConfidence: vi.fn(),
+    } as unknown as MCPClient;
+    const context = { client, taskId: 'own-task', coordinatorId: '', canvasOnly: true };
+    const notes = { card: 'notes', values: { note: 'Ready' } };
+    expect(
+      await handleMCPToolCall(context, 'card_publish', { ...notes, taskId: 'other' }),
+    ).not.toHaveProperty('isError');
+    expect(client.publishCard).toHaveBeenCalledWith('own-task', notes);
+
+    // The app checks the classic payload against the editable card; it arrives as sent.
+    const rating = {
+      card: 'confidence',
+      values: { scores: [{ label: 'C', score: 90, why: 'x' }] },
+    };
+    await handleMCPToolCall(context, 'card_publish', rating);
+    expect(client.publishCard).toHaveBeenLastCalledWith('own-task', rating);
+    expect(
+      await handleMCPToolCall(context, 'card_publish', { card: 'Notes!', values: {} }),
+    ).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('card id') }] });
+    expect(client.publishCard).toHaveBeenCalledTimes(2);
+    expect(client.publishConfidence).not.toHaveBeenCalled();
+  });
+
+  it('lets a coordinator session list and publish cards for itself', async () => {
+    const client = {
+      listCards: vi.fn().mockResolvedValue({ cards: [] }),
+      publishCard: vi.fn().mockResolvedValue({ ok: true, card: 'notes' }),
+    } as unknown as MCPClient;
+    const context = { client, taskId: '', coordinatorId: 'coord-1', canvasOnly: false };
+    expect(await handleMCPToolCall(context, 'card_list', {})).not.toHaveProperty('isError');
+    expect(client.listCards).toHaveBeenCalledWith('coord-1');
+    const notes = { card: 'notes', values: { note: 'Ready' } };
+    expect(await handleMCPToolCall(context, 'card_publish', notes)).not.toHaveProperty('isError');
+    expect(client.publishCard).toHaveBeenCalledWith('coord-1', notes);
+  });
+
+  it('reads and changes card definitions for the session task', async () => {
+    const client = {
+      readCardConfig: vi.fn().mockResolvedValue({ cards: [] }),
+      changeCardConfig: vi.fn().mockResolvedValue({ status: 'saved' }),
+    } as unknown as MCPClient;
+    const context = { client, taskId: 'own-task', coordinatorId: '', canvasOnly: true };
+    expect(await handleMCPToolCall(context, 'card_config_read', {})).not.toHaveProperty('isError');
+    expect(client.readCardConfig).toHaveBeenCalledWith('own-task');
+
+    const card = { id: 'risks', name: 'Risks' };
+    expect(
+      await handleMCPToolCall(context, 'card_config_save', { card, position: 0, taskId: 'other' }),
+    ).toMatchObject({ content: [{ text: expect.stringContaining('saved') }] });
+    expect(client.changeCardConfig).toHaveBeenCalledWith('own-task', {
+      action: 'save',
+      card,
+      position: 0,
+    });
+    await handleMCPToolCall(context, 'card_config_remove', { card: 'risks' });
+    expect(client.changeCardConfig).toHaveBeenLastCalledWith('own-task', {
+      action: 'remove',
+      card: 'risks',
+    });
+    expect(
+      await handleMCPToolCall(context, 'card_config_remove', { card: 'My Risks' }),
+    ).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('card id') }] });
+    expect(
+      await handleMCPToolCall({ ...context, taskId: '' }, 'card_config_read', {}),
+    ).toMatchObject({ isError: true });
+    expect(client.changeCardConfig).toHaveBeenCalledTimes(2);
+  });
+
   it('publishes a pull request draft only for a task session and rejects one without a title', async () => {
     const client = {
       publishPrDraft: vi.fn().mockResolvedValue({ ok: true, title: 'Fix' }),
@@ -737,6 +808,75 @@ describe('mind map tools', () => {
       await handleMCPToolCall(coordinator, 'pr_draft_publish', { title: 'Fix', body: '' }),
     ).toMatchObject({ isError: true });
     expect(client.publishPrDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes finish items only for a task session and rejects too many before transport', async () => {
+    const client = {
+      publishFinishItems: vi.fn().mockResolvedValue({ ok: true, items: 1 }),
+    } as unknown as MCPClient;
+    const context = { client, taskId: 'own-task', coordinatorId: '', canvasOnly: true };
+    expect(
+      await handleMCPToolCall(context, 'finish_items_publish', {
+        items: ['  Drop the\n flag ', 'drop the flag'],
+        taskId: 'other',
+      }),
+    ).not.toHaveProperty('isError');
+    expect(client.publishFinishItems).toHaveBeenCalledWith('own-task', ['Drop the flag']);
+    const nine = Array.from({ length: 9 }, (_, i) => `Item ${i}`);
+    expect(await handleMCPToolCall(context, 'finish_items_publish', { items: nine })).toMatchObject(
+      { isError: true, content: [{ text: expect.stringContaining('At most 8') }] },
+    );
+    const coordinator = { ...context, taskId: '', coordinatorId: 'coord-1', canvasOnly: false };
+    expect(
+      await handleMCPToolCall(coordinator, 'finish_items_publish', { items: [] }),
+    ).toMatchObject({ isError: true });
+    expect(client.publishFinishItems).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues and withdraws task suggestions only for a task session, validated before transport', async () => {
+    const client = {
+      changeTaskSuggestions: vi
+        .fn()
+        .mockResolvedValue({ action: 'suggest', suggestionId: 'suggestion_ab12cd34' }),
+    } as unknown as MCPClient;
+    const context = { client, taskId: 'own-task', coordinatorId: '', canvasOnly: true };
+    const suggestion = {
+      title: '  Fix stale\n README badge ',
+      tldr: 'The badge points at a removed workflow.',
+      prompt: 'Update README.md.',
+      taskId: 'other',
+    };
+    expect(await handleMCPToolCall(context, 'suggest_task', suggestion)).not.toHaveProperty(
+      'isError',
+    );
+    expect(client.changeTaskSuggestions).toHaveBeenCalledWith('own-task', {
+      action: 'suggest',
+      title: 'Fix stale README badge',
+      tldr: 'The badge points at a removed workflow.',
+      prompt: 'Update README.md.',
+    });
+    expect(
+      await handleMCPToolCall(context, 'withdraw_task_suggestion', {
+        suggestionId: 'suggestion_ab12cd34',
+        reason: 'Fixed here',
+      }),
+    ).not.toHaveProperty('isError');
+    expect(client.changeTaskSuggestions).toHaveBeenLastCalledWith('own-task', {
+      action: 'withdraw',
+      suggestionId: 'suggestion_ab12cd34',
+      reason: 'Fixed here',
+    });
+    expect(
+      await handleMCPToolCall(context, 'suggest_task', { ...suggestion, title: 'x'.repeat(81) }),
+    ).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('at most 80') }] });
+    expect(
+      await handleMCPToolCall(context, 'withdraw_task_suggestion', { suggestionId: 'task-1' }),
+    ).toMatchObject({ isError: true });
+    const coordinator = { ...context, taskId: '', coordinatorId: 'coord-1', canvasOnly: false };
+    expect(await handleMCPToolCall(coordinator, 'suggest_task', suggestion)).toMatchObject({
+      isError: true,
+    });
+    expect(client.changeTaskSuggestions).toHaveBeenCalledTimes(2);
   });
 
   it('publishes a GitHub list for the session task and rejects a malformed one before transport', async () => {

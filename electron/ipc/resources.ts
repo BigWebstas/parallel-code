@@ -46,13 +46,15 @@ async function takeSnapshot(): Promise<ResourceSnapshot> {
           return appMetricRows(metrics);
         })
       : await readProcessTable();
+  const { cpu, exitedCpu } = sampleCpu(rows, sampledAt);
   const appProcesses = new Map(
     metrics.map((metric) => [metric.pid, metric.name ?? metric.type] as const),
   );
   return {
     groups: groupProcesses({
       rows,
-      cpu: sampleCpu(rows, sampledAt),
+      cpu,
+      exitedCpu,
       ptys: getPtyProcessRoots(),
       appProcesses,
       mainPid: process.pid,

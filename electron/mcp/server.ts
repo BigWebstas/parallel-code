@@ -12,7 +12,11 @@ import { parseReasoningUpdate } from '../shared/reasoning-feed.js';
 import { parseCanvasRequest } from '../shared/canvas-view.js';
 import { parseAgentTourPayload } from '../shared/agent-tour.js';
 import { parseConfidencePayload } from '../shared/task-confidence.js';
+import { parseCardPublishRequest } from '../shared/card-publish.js';
+import { parseCardConfigChange } from '../shared/card-config.js';
 import { parsePrDraft } from '../shared/pr-draft.js';
+import { parseFinishItems } from '../shared/finish-items.js';
+import { parseTaskSuggestionRequest } from '../shared/task-suggestion.js';
 import { isGitHubAgentTaskId, parseGitHubList } from '../shared/github-list.js';
 import {
   LEGACY_WAIT_DEFAULT_MS,
@@ -109,8 +113,16 @@ export async function handleMCPToolCall(
     'canvas_open',
     'tour_publish',
     'confidence_publish',
+    'card_list',
+    'card_publish',
+    'card_config_read',
+    'card_config_save',
+    'card_config_remove',
     'pr_draft_publish',
+    'finish_items_publish',
     'github_list_publish',
+    'suggest_task',
+    'withdraw_task_suggestion',
   ].includes(name);
   if (
     sessionCapabilities &&
@@ -192,15 +204,58 @@ export async function handleMCPToolCall(
         const result = await client.publishConfidence(id, parseConfidencePayload(params));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       }
+      case 'card_list': {
+        const id = taskId || coordinatorId;
+        if (!id) throw new Error('A task-scoped MCP session is required.');
+        const result = await client.listCards(id);
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
+      case 'card_config_read': {
+        const id = taskId || coordinatorId;
+        if (!id) throw new Error('A task-scoped MCP session is required.');
+        const result = await client.readCardConfig(id);
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
+      case 'card_config_save':
+      case 'card_config_remove': {
+        const id = taskId || coordinatorId;
+        if (!id) throw new Error('A task-scoped MCP session is required.');
+        const action = name === 'card_config_save' ? 'save' : 'remove';
+        const result = await client.changeCardConfig(id, parseCardConfigChange({ ...p, action }));
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
+      case 'card_publish': {
+        const id = taskId || coordinatorId;
+        if (!id) throw new Error('A task-scoped MCP session is required.');
+        const request = parseCardPublishRequest(params);
+        // The app checks the values against the card, the Confidence card's classic payload included.
+        const result = await client.publishCard(id, request);
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
       case 'pr_draft_publish': {
         if (!taskId) throw new Error('A task-scoped MCP session is required.');
         const result = await client.publishPrDraft(taskId, parsePrDraft(params));
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
+      case 'finish_items_publish': {
+        if (!taskId) throw new Error('A task-scoped MCP session is required.');
+        const result = await client.publishFinishItems(taskId, parseFinishItems(params));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       }
       case 'github_list_publish': {
         const id = taskId || coordinatorId;
         if (!id) throw new Error('A task-scoped MCP session is required.');
         const result = await client.publishGitHubList(id, parseGitHubList(params).list);
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
+      case 'suggest_task':
+      case 'withdraw_task_suggestion': {
+        if (!taskId) throw new Error('A task-scoped MCP session is required.');
+        const request = parseTaskSuggestionRequest({
+          ...p,
+          action: name === 'suggest_task' ? 'suggest' : 'withdraw',
+        });
+        const result = await client.changeTaskSuggestions(taskId, request);
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       }
       case 'mindmap_read':

@@ -1,11 +1,17 @@
 import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Coordinator } from './coordinator.js';
 import type { CoordinatedTask } from './types.js';
 import { parseSignalDoneInput } from '../shared/completion-report.js';
 import { CLOSE_SUGGESTION_REASON_MAX } from '../shared/close-suggestion.js';
 import { parseLandSelfInput } from './land-self-input.js';
+import { getWorktreeDiff } from './worktree-diff.js';
+import {
+  createCrossProjectReads,
+  type CrossProjectReadAccess,
+  type CrossProjectReadRequest,
+} from './cross-project-reads.js';
 import { isProjectPageAgentTaskId } from '../shared/project-page-agents.js';
 import {
   getAgentPromptReadiness,
@@ -14,6 +20,7 @@ import {
 } from './prompt-detect.js';
 import { canConfigureCanvasMcp } from './canvas-config.js';
 import { validateBranchName } from './validation.js';
+import { isSessionId } from '../shared/session-record.js';
 import {
   clampIndependentTasksPerCreator,
   DEFAULT_INDEPENDENT_TASKS_PER_CREATOR,
@@ -30,6 +37,7 @@ import {
   killAgent,
 } from '../ipc/pty.js';
 import { deleteTask } from '../ipc/tasks.js';
+import { projectTeardownOptions } from '../ipc/project-worktree.js';
 import type {
   DelegateAssignment,
   DelegationAttempt,
@@ -37,6 +45,7 @@ import type {
   DelegationRequest,
   DelegationSnapshot,
   DelegationState,
+  ImportWorktreeRequest,
   IndependentTaskRequest,
   IntegrationPolicy,
   PeerMessage,
@@ -60,6 +69,13 @@ const MAX_REQUESTS_PER_SENDER = 2000;
 const MAX_TOTAL_MESSAGES = 2000;
 const MAX_TOTAL_REQUESTS = 20000;
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const CROSS_PROJECT_REFUSALS: Record<Exclude<CrossProjectReadAccess, 'allowed'>, string> = {
+  off: 'Reading tasks in other projects is off. Only the user can turn on "Allow agents to read tasks in other projects" in Settings > Agents.',
+  pending:
+    'The user has not yet allowed this session to read project "{project}"; Parallel Code is asking now. Continue with other work and retry later; do not wait or retry in a loop.',
+  denied:
+    'The user denied this session access to project "{project}". Do not retry; ask the user if you need it.',
+};
 // Shown on a queued message, so a delivery that cannot happen yet says why.
 const WAITING_FOR_PROMPT: Record<AgentPromptReadinessReason, string | undefined> = {
   ready: undefined,
@@ -101,6 +117,11 @@ interface CreatedIndependentTask {
   relation: 'independent';
 }
 
+/** A failed or timed-out teardown script still removes the worktree; the warning says so. */
+interface CloseParentResult {
+  detachedChildIds: string[];
+  teardownWarning?: string;
+}
 type Authority = TaskAuthorityInput & { closing?: boolean; closed?: boolean };
 
 /** A project page's hidden agent, working in the checkout rather than a worktree of its own. */
@@ -209,6 +230,7 @@ export class DelegationService {
   private readonly delivering = new Set<string>();
   private readonly readyMessages = new Map<string, number>();
   private readonly closes = new Map<string, Promise<{ detachedChildIds: string[] }>>();
+  private readonly crossProject: ReturnType<typeof createCrossProjectReads>;
 
   constructor(
     private readonly options: {
@@ -221,9 +243,15 @@ export class DelegationService {
       persist: () => void;
       parentCreated?: (taskId: string) => void;
       createIndependent: (request: IndependentTaskRequest) => Promise<{ taskId: string }>;
+      importWorktree: (
+        request: ImportWorktreeRequest,
+      ) => Promise<{ taskId: string; resumedSessionId: string | null }>;
+      /** Asks the user; resolves true to allow. Agents never wait on it. */
+      confirmCrossProjectRead: (request: CrossProjectReadRequest) => Promise<boolean>;
     },
   ) {
     this.orchestrationEnabled = options.orchestrationEnabled ?? true;
+    this.crossProject = createCrossProjectReads(options.confirmCrossProjectRead);
   }
 
   /** Applies the saved per-creator cap; tasks already open past a lowered cap stay open. */
@@ -377,9 +405,13 @@ export class DelegationService {
 
   updatePolicy(policy: ProjectDelegationPolicy): void {
     id(policy.projectId, 'projectId');
-    if (typeof policy.allowPeerAccess !== 'boolean')
+    if (typeof policy.allowPeerAccess !== 'boolean' || typeof policy.projectName !== 'string')
       throw new DelegationError('Invalid project policy');
-    this.policies.set(policy.projectId, { ...policy });
+    // Display only, and project names have no length limit: clip rather than refuse the policy.
+    this.policies.set(policy.projectId, {
+      ...policy,
+      projectName: policy.projectName.slice(0, 200),
+    });
     for (const message of this.messages.values()) {
       if (message.state === 'waiting' && !this.canDeliverMessage(message)) {
         message.state = 'closed';
@@ -593,6 +625,31 @@ export class DelegationService {
     return promise;
   }
 
+  /** Brings a worktree back as a top-level task the user reviews, open to the same sessions
+   *  as independent tasks. The renderer checks the path is one of the creator's project's
+   *  worktrees, since only it knows which ones are already tracked. */
+  // shortcut: no per-creator cap or launch guard like createIndependent — the project's
+  // untracked worktrees bound the count and no slow worktree build is in flight; add
+  // maxIndependentPerCreator accounting if agents start importing in bulk.
+  private importWorktree(
+    creatorTaskId: string,
+    params: Record<string, unknown>,
+    caller: SessionCaller,
+  ): Promise<{ taskId: string; resumedSessionId: string | null }> {
+    this.creationGuard(creatorTaskId, caller, true);
+    const path = text(params.path, 'path', 4096);
+    if (!isAbsolute(path)) throw new DelegationError('path must be an absolute worktree path');
+    const sessionId = params.sessionId;
+    if (sessionId !== undefined && !isSessionId(sessionId))
+      throw new DelegationError('sessionId must be a session id recorded in the worktree');
+    return this.options.importWorktree({
+      creatorTaskId,
+      path,
+      ...(sessionId !== undefined && { sessionId }),
+      cleanupOnClose: params.cleanupOnClose === true,
+    });
+  }
+
   private requireCaller(caller: SessionCaller): Authority {
     if (
       !this.options
@@ -645,6 +702,8 @@ export class DelegationService {
       }
       throw new DelegationError('Tool unavailable to this child session', 403);
     }
+    if (name === 'import_worktree' && ['page', 'ordinary'].includes(caller.capabilities.profile))
+      return this.importWorktree(task.taskId, params, caller);
     if (caller.capabilities.profile === 'page') {
       if (name === 'create_task' && params.relation === 'independent')
         return this.createIndependent(task.taskId, params, caller);
@@ -710,6 +769,32 @@ export class DelegationService {
       });
     }
     const childId = id(params.taskId, 'taskId');
+    const peer = name === 'get_task_diff' ? this.peerTask(task, childId) : undefined;
+    if (peer) {
+      const across = peer.projectId !== task.projectId;
+      if (
+        !caller.capabilities.peers ||
+        !(across
+          ? this.crossProjectTarget(task.taskId, childId)
+          : this.canContact(task.taskId, childId))
+      )
+        throw new DelegationError(
+          across
+            ? 'This task is outside your read scope: only open top-level worktree tasks of other projects can be read.'
+            : 'Peer access to this task is unavailable: it must be open and its project must allow peer access between tasks (a setting only the user can change).',
+          403,
+        );
+      // A checkout-mode task's path is the project root, whose diff isn't that task's work.
+      if (peer.gitIsolation !== 'worktree')
+        throw new DelegationError(
+          'This task works in the project checkout, so it has no diff of its own.',
+          403,
+        );
+      if (across) this.assertCrossProjectRead(caller, peer);
+      // shortcut: diffs against the detected main branch, since registered top-level tasks
+      // don't record their base — pass the renderer's base branch through if peers stack.
+      return { ...(await getWorktreeDiff(peer.worktreePath)), ...this.projectOf(peer) };
+    }
     const child = coordinator?.getTaskStatus(childId);
     // Closed, merged and self-landed children leave the coordinator entirely.
     if (!child)
@@ -766,12 +851,68 @@ export class DelegationService {
     return !target.parentTaskId && this.policies.get(sender.projectId)?.allowPeerAccess === true;
   }
 
+  /** Another top-level task: its diff is readable once peer access or cross-project reads allow. */
+  private peerTask(caller: Authority, targetId: string): Authority | undefined {
+    const target = this.tasks.get(targetId);
+    if (!target || targetId === caller.taskId || target.parentTaskId) return undefined;
+    return target;
+  }
+
+  /**
+   * A top-level worktree task of another project, as seen from a top-level worktree task:
+   * readable (never writable) once the global setting and the user's confirmation allow.
+   * Children, page agents and checkout-mode tasks stay out on both sides.
+   */
+  private crossProjectTarget(callerId: string, targetId: string): Authority | undefined {
+    const caller = this.tasks.get(callerId),
+      target = this.tasks.get(targetId);
+    const eligible = (task: Authority | undefined): task is Authority =>
+      !!task &&
+      !task.closed &&
+      !task.closing &&
+      !task.parentTaskId &&
+      task.gitIsolation === 'worktree';
+    return this.orchestrationEnabled &&
+      eligible(caller) &&
+      eligible(target) &&
+      caller.projectId !== target.projectId
+      ? target
+      : undefined;
+  }
+
+  /** Never blocks: the first read of a project asks the user and fails until they allow it. */
+  private assertCrossProjectRead(caller: SessionCaller, target: Authority): void {
+    const task = this.requireTask(caller.taskId);
+    const targetProjectName = this.projectOf(target).projectName;
+    const access = this.crossProject.access({
+      sessionInstanceId: caller.sessionInstanceId,
+      taskName: task.name,
+      projectName: this.projectOf(task).projectName,
+      targetProjectId: target.projectId,
+      targetProjectName,
+    });
+    if (access !== 'allowed')
+      throw new DelegationError(
+        CROSS_PROJECT_REFUSALS[access].replace('{project}', targetProjectName),
+        403,
+      );
+  }
+
+  /** Projects without a saved policy yet (new this session) fall back to their folder name. */
+  private projectOf(task: Authority): { projectId: string; projectName: string } {
+    return {
+      projectId: task.projectId,
+      projectName: this.policies.get(task.projectId)?.projectName ?? basename(task.projectRoot),
+    };
+  }
+
   private peer(session: SessionCaller): PeerSession {
     const task = this.requireTask(session.taskId);
     return {
       agentId: session.agentId,
       sessionInstanceId: session.sessionInstanceId,
       taskId: session.taskId,
+      ...this.projectOf(task),
       name: task.name,
       agentLabel: task.agentCommand,
       branchName: task.branchName,
@@ -779,23 +920,44 @@ export class DelegationService {
     };
   }
 
-  private target(caller: SessionCaller, params: Record<string, unknown>): SessionCaller {
+  /** Sessions of other projects are reachable for reads only, after the user's confirmation. */
+  private target(
+    caller: SessionCaller,
+    params: Record<string, unknown>,
+    access: 'read' | 'write',
+  ): SessionCaller {
     const agentId = id(params.agentId, 'agentId'),
       instance = id(params.sessionInstanceId, 'sessionInstanceId');
     const target = this.options
       .sessions()
       .find((s) => s.agentId === agentId && s.sessionInstanceId === instance);
+    const across =
+      target && !this.canContact(caller.taskId, target.taskId)
+        ? this.crossProjectTarget(caller.taskId, target.taskId)
+        : undefined;
     if (
       !target ||
       target.agentId === caller.agentId ||
-      !this.canContact(caller.taskId, target.taskId) ||
-      getAgentMeta(agentId)?.isShell
+      getAgentMeta(agentId)?.isShell ||
+      (!across && !this.canContact(caller.taskId, target.taskId))
     )
       throw new DelegationError(
         'Recipient unavailable or outside your scope. For your own child tasks, use send_prompt with their taskId.',
         403,
       );
+    if (across && access === 'write')
+      throw new DelegationError(
+        'Sessions in other projects are read-only: send_agent_prompt reaches only sessions in your own project.',
+        403,
+      );
+    if (across) this.assertCrossProjectRead(caller, across);
     return target;
+  }
+
+  /** Listing asks nothing: the global setting covers discovery; reads confirm per project. */
+  private listableAcross(caller: SessionCaller, targetId: string): boolean {
+    const target = this.crossProjectTarget(caller.taskId, targetId);
+    return !!target && this.crossProject.visible(caller.sessionInstanceId, target.projectId);
   }
 
   private async peerTool(
@@ -811,9 +973,9 @@ export class DelegationService {
           (s) =>
             s.agentId !== caller.agentId &&
             !getAgentMeta(s.agentId)?.isShell &&
-            this.canContact(caller.taskId, s.taskId),
+            (this.canContact(caller.taskId, s.taskId) || this.listableAcross(caller, s.taskId)),
         )
-        .map((s) => this.peer(s));
+        .map((s) => ({ ...this.peer(s), readOnly: !this.canContact(caller.taskId, s.taskId) }));
     if (name === 'wait_for_agent_prompt') {
       const deliveryId = id(params.deliveryId, 'deliveryId');
       const message = this.messages.get(deliveryId);
@@ -845,7 +1007,7 @@ export class DelegationService {
       this.requireCaller(caller);
       return this.receipt(message);
     }
-    const target = this.target(caller, params);
+    const target = this.target(caller, params, name === 'get_agent_output' ? 'read' : 'write');
     if (name === 'get_agent_output') {
       const maxBytes = params.maxBytes ?? 16_384;
       if (
@@ -859,6 +1021,7 @@ export class DelegationService {
       if (raw === null) throw new DelegationError('Recipient exited', 404);
       const decoded = Buffer.from(stripAnsi(Buffer.from(raw, 'base64').toString('utf8')));
       return {
+        ...this.projectOf(this.requireTask(target.taskId)),
         output: decoded.subarray(Math.max(0, decoded.length - maxBytes)).toString('utf8'),
         truncated: decoded.length > maxBytes,
         observedAt: new Date().toISOString(),
@@ -955,6 +1118,7 @@ export class DelegationService {
       this.messageRequestCount -= requests.size;
       this.messageRequests.delete(instance);
     }
+    this.crossProject.forget(liveInstances);
     for (const message of this.messages.values()) {
       if (
         message.state === 'waiting' &&
@@ -1137,6 +1301,11 @@ export class DelegationService {
       case 'orchestrationSetting':
         this.setOrchestrationEnabled(request.enabled);
         return { enabled: this.orchestrationEnabled };
+      case 'crossProjectReadSetting':
+        if (typeof request.enabled !== 'boolean')
+          throw new DelegationError('Invalid cross-project read setting');
+        this.crossProject.setEnabled(request.enabled);
+        return { enabled: request.enabled };
       case 'unregister': {
         const taskId = id(request.taskId);
         if (this.tasks.get(taskId)?.delegationParent || this.tasks.get(taskId)?.coordinatorMode)
@@ -1253,7 +1422,7 @@ export class DelegationService {
     }
   }
 
-  closeParent(taskId: string, deleteBranch: boolean): Promise<{ detachedChildIds: string[] }> {
+  closeParent(taskId: string, deleteBranch: boolean): Promise<CloseParentResult> {
     const existing = this.closes.get(taskId);
     if (existing) return existing;
     const promise = this.closeParentOnce(taskId, deleteBranch).finally(() =>
@@ -1262,10 +1431,7 @@ export class DelegationService {
     this.closes.set(taskId, promise);
     return promise;
   }
-  private async closeParentOnce(
-    taskId: string,
-    deleteBranch: boolean,
-  ): Promise<{ detachedChildIds: string[] }> {
+  private async closeParentOnce(taskId: string, deleteBranch: boolean): Promise<CloseParentResult> {
     const task = this.requireTask(taskId);
     if (
       [...this.attempts.values()].some(
@@ -1295,20 +1461,24 @@ export class DelegationService {
         (agentId) => getAgentMeta(agentId)?.taskId === taskId,
       );
       for (const agentId of agentIds) killAgent(agentId);
-      if (!task.externalWorktree && task.gitIsolation === 'worktree')
-        await deleteTask({
-          taskId,
-          agentIds: [],
-          branchName: task.branchName,
-          deleteBranch,
-          projectRoot: task.projectRoot,
-          worktreePath: task.worktreePath,
-        });
+      const deleted =
+        !task.externalWorktree && task.gitIsolation === 'worktree'
+          ? await deleteTask({
+              taskId,
+              agentIds: [],
+              branchName: task.branchName,
+              deleteBranch,
+              projectRoot: task.projectRoot,
+              worktreePath: task.worktreePath,
+              ...projectTeardownOptions(task.projectId),
+            })
+          : undefined;
       coordinator.deregisterCoordinator(taskId);
       task.closed = true;
       this.forgetLaunches(taskId);
       this.options.persist();
-      return { detachedChildIds };
+      const teardownWarning = deleted?.teardownWarning;
+      return { detachedChildIds, ...(teardownWarning && { teardownWarning }) };
     } finally {
       task.closing = false;
     }

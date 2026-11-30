@@ -40,11 +40,11 @@ export function validateEditorCommand(editorCommand: unknown): string {
   if (typeof editorCommand !== 'string' || !editorCommand.trim()) {
     throw new Error('editorCommand must be a non-empty string');
   }
-  const cmd = editorCommand.trim();
-  // Backslashes and drive-letter colons are legitimate Windows path
-  // characters (`C:\tools\code.cmd`); spawn runs without a shell, so they
-  // are passed literally and cannot escape into shell syntax.
-  if (/[;&|`$(){}[\]<>'"*?!#~]/.test(cmd)) {
+  const trimmed = editorCommand.trim();
+  // A Windows drive path (`C:\tools\code.cmd`) is passed with forward slashes, which
+  // Windows accepts, so a backslash stays banned as shell syntax everywhere else.
+  const cmd = /^[a-z]:[\\/]/i.test(trimmed) ? trimmed.replace(/\\/g, '/') : trimmed;
+  if (/[;&|`$(){}[\]<>\\'"*?!#~]/.test(cmd)) {
     throw new Error('editorCommand must not contain shell metacharacters');
   }
   return cmd;
