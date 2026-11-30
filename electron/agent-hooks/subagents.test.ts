@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { mapClaudeHookPayload } from './status.js';
 import { createSubagentGate } from './subagents.js';
+import { createToolCallMatcher } from './tool-calls.js';
 
-/** Replays raw hook payloads for one launch; returns the updates that pass the gate. */
+/** Replays raw hook payloads for one launch as the hook server does; returns
+ *  the updates that pass the gate. */
 function replay(payloads: Record<string, unknown>[], launchId = 'launch-1') {
   const gate = createSubagentGate();
-  return payloads.map((payload) => gate(launchId, payload, mapClaudeHookPayload(payload)));
+  const match = createToolCallMatcher();
+  return payloads.map((payload) =>
+    gate(launchId, payload, match(launchId, payload, mapClaudeHookPayload(payload))),
+  );
 }
 
 const start = (id: string) => ({ hook_event_name: 'SubagentStart', agent_id: id });
@@ -52,6 +57,25 @@ describe('createSubagentGate', () => {
     expect(out[2]).toMatchObject({ event: 'SubagentRunning', lastAssistantMessage: 'started' });
   });
 
+  it("ends a background sub-agent's dialog when it stops, still flagged while the lead idles", () => {
+    // A denied call sends no result, so the sub-agent's stop is all that ends its dialog.
+    const call = { ...bash('a1'), tool_use_id: 't1', tool_input: { command: 'curl x' } };
+    const ask = {
+      hook_event_name: 'PermissionRequest',
+      agent_id: 'a1',
+      tool_name: 'Bash',
+      tool_input: { command: 'curl x' },
+    };
+    const out = replay([start('a1'), turnEnd, call, ask, stop('a1')]);
+    expect(out[3]).toMatchObject({ state: 'waiting', toolUseId: 't1', background: true });
+    // Esc at the idle lead's prompt must not read as an interrupt here either.
+    expect(out[4]).toMatchObject({ state: 'working', event: 'SubagentStop', background: true });
+    // While the lead still works, Esc must still interrupt it.
+    const live = replay([start('a1'), call, ask, stop('a1')]);
+    expect(live[3]).toMatchObject({ state: 'working', event: 'SubagentStop' });
+    expect(live[3]?.background).toBeUndefined();
+  });
+
   it('keeps sub-agents of one launch from holding another open', () => {
     const gate = createSubagentGate();
     gate('launch-1', start('a1'), null);
@@ -81,6 +105,49 @@ describe('createSubagentGate', () => {
     expect(unseen[1]?.state).toBe('working');
     const own = replay([start('a1'), { ...stop('a1'), background_tasks: running('a1') }, turnEnd]);
     expect(own[2]?.state).toBe('done');
+  });
+
+  it('releases a handed-back sub-agent that Claude keeps listing as running', () => {
+    // Recorded from Claude Code 2.1.326: after its hand-back and stop, the
+    // sub-agent stays in every later `background_tasks` list as running.
+    const listed = [{ id: 'a1', type: 'subagent', status: 'running' }];
+    const handback = { ...bash('a1'), tool_name: 'SubagentHandback' };
+    const reply = { hook_event_name: 'PreToolUse', tool_name: 'Read' };
+    const out = replay([
+      start('a1'),
+      { ...turnEnd, background_tasks: listed },
+      handback,
+      { ...stop('a1'), background_tasks: listed },
+      reply,
+      { ...turnEnd, background_tasks: listed },
+      { hook_event_name: 'UserPromptSubmit', prompt: 'commit' },
+      { ...turnEnd, background_tasks: listed },
+    ]);
+    expect(out[5]?.state).toBe('done');
+    expect(out[7]?.state).toBe('done');
+  });
+
+  it('holds a stopped sub-agent again once it restarts or works on', () => {
+    // Captured from Claude Code 2.1.326: the hand-back can also come between two stops.
+    const listed = [{ id: 'a1', type: 'subagent', status: 'running' }];
+    const handback = { ...bash('a1'), tool_name: 'SubagentHandback' };
+    const prompt = { hook_event_name: 'UserPromptSubmit', prompt: 'result' };
+    const listedStop = { ...stop('a1'), background_tasks: listed };
+    const listedEnd = { ...turnEnd, background_tasks: listed };
+    const live = replay([
+      start('a1'),
+      listedEnd,
+      listedStop,
+      handback,
+      prompt,
+      listedStop,
+      listedEnd,
+    ]);
+    expect(live[6]?.state).toBe('done');
+    const restarted = replay([start('a1'), listedStop, start('a1'), listedEnd]);
+    const resumed = replay([start('a1'), listedEnd, listedStop, bash('a1'), listedEnd]);
+    expect(restarted[3]).toMatchObject({ state: 'working', event: 'SubagentRunning' });
+    expect(resumed[4]).toMatchObject({ state: 'working', event: 'SubagentRunning' });
   });
 
   it('flags only a lead that ended its turn, so Esc can still interrupt a live one', () => {
@@ -230,24 +297,46 @@ describe('createSubagentGate', () => {
       { ...start('a1'), ...agent },
       { ...start('a2'), ...agent },
       { ...turnEnd, background_tasks: workflow },
+      { ...bash('a1'), tool_use_id: 't1', tool_input: { command: 'rm -rf dist' } },
+      // As Claude Code sends it: no tool_use_id.
       {
         hook_event_name: 'PermissionRequest',
         agent_id: 'a1',
         tool_name: 'Bash',
-        tool_use_id: 't1',
+        tool_input: { command: 'rm -rf dist' },
       },
       { ...stop('a2'), ...agent, background_tasks: workflow },
       result('a3', 't2'),
       { ...start('a3'), ...agent },
       result('a1', 't1'),
     ]);
-    expect(out[3]).toMatchObject({ state: 'waiting', background: true });
+    expect(out[4]).toMatchObject({ state: 'waiting', toolUseId: 't1', background: true });
     // Sibling progress says nothing; a sibling's result is left to the reducer to ignore.
-    expect(out[4]).toBeNull();
-    expect(out[5]).toMatchObject({ event: 'PostToolUse', toolUseId: 't2' });
-    expect(out[6]).toBeNull();
+    expect(out[5]).toBeNull();
+    expect(out[6]).toMatchObject({ event: 'PostToolUse', toolUseId: 't2' });
+    expect(out[7]).toBeNull();
     // The prompt's own result ends it, and progress resumes.
-    expect(out[7]).toMatchObject({ toolName: 'Workflow', detail: 'tiny · 2 running · 1 done' });
+    expect(out[8]).toMatchObject({ toolName: 'Workflow', detail: 'tiny · 2 running · 1 done' });
+  });
+
+  it("keeps one workflow agent's prompt through a sibling's tool call", () => {
+    const workflow = [{ id: 'w1', type: 'workflow', status: 'running', name: 'tiny' }];
+    const agent = { agent_type: 'workflow-subagent' };
+    const out = replay([
+      { ...start('a1'), ...agent },
+      { ...start('a2'), ...agent },
+      { ...turnEnd, background_tasks: workflow },
+      { ...bash('a1'), tool_use_id: 't1', tool_input: { command: 'rm -rf dist' } },
+      {
+        hook_event_name: 'PermissionRequest',
+        agent_id: 'a1',
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf dist' },
+      },
+      { hook_event_name: 'PreToolUse', agent_id: 'a2', tool_name: 'Read', tool_use_id: 't2' },
+    ]);
+    // Passed on for the reducer to ignore, not replaced by progress that would end the prompt.
+    expect(out[5]).toMatchObject({ event: 'PreToolUse', subagentId: 'a2', background: true });
   });
 
   it('holds the turn open while a background shell command runs', () => {

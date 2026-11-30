@@ -12,6 +12,15 @@ describe('editorGotoArgs', () => {
     expect(editorGotoArgs('subl', '/w/a.ts', 7)).toEqual(['/w/a.ts:7']);
   });
 
+  it('opens a cited line with a configured Windows editor executable', () => {
+    const command = validateEditorCommand('C:\\Program Files\\Microsoft VS Code\\Code.exe');
+    expect(command).toBe('C:/Program Files/Microsoft VS Code/Code.exe');
+    expect(editorGotoArgs(command, 'C:\\repo\\src\\app.ts', 12)).toEqual([
+      '--goto',
+      'C:\\repo\\src\\app.ts:12',
+    ]);
+  });
+
   it('returns null for editors whose line syntax is unknown', () => {
     expect(editorGotoArgs('vim', '/w/a.ts', 7)).toBeNull();
   });
@@ -36,8 +45,8 @@ describe('validateEditorCommand', () => {
     expect(() => validateEditorCommand('code; rm -rf /')).toThrow('metacharacters');
   });
 
-  it('accepts Windows paths with backslashes and drive letters', () => {
-    expect(validateEditorCommand('C:\\tools\\code.cmd')).toBe('C:\\tools\\code.cmd');
+  it('accepts Windows drive paths, passing them with forward slashes', () => {
+    expect(validateEditorCommand('C:\\tools\\code.cmd')).toBe('C:/tools/code.cmd');
     expect(() => validateEditorCommand('C:\\tools\\a & evil')).toThrow('metacharacters');
   });
 });

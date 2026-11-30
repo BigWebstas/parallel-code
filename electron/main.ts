@@ -37,6 +37,7 @@ import {
   handleProtocolUrl,
   registerParallelCodeProtocol,
 } from './super-productivity/protocol.js';
+import { guardFrameNavigation, registerVizFrameProtocol } from './viz-frame.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -273,6 +274,7 @@ function createWindow() {
         .catch((e: unknown) => console.warn('[main] Failed to open external URL:', e));
     }
   });
+  guardFrameNavigation(mainWindow.webContents);
 
   // Inject CSS to make data-tauri-drag-region work in Electron
   mainWindow.webContents.on('did-finish-load', () => {
@@ -332,6 +334,7 @@ if (shouldStartApp) {
     if (process.platform === 'win32') {
       app.setAppUserModelId('com.parallel-code.app');
     }
+    registerVizFrameProtocol();
 
     // Grant microphone and clipboard access (deny camera/video)
     session.defaultSession.setPermissionRequestHandler(

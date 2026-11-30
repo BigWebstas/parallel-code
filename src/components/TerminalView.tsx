@@ -44,6 +44,7 @@ import {
 import { setAgentCanvasTools } from '../store/agents';
 import { clearTerminalInputPendingFromQuestion } from '../store/tasks';
 import { isLandedTaskState } from '../store/landing';
+import { taskPortEnv } from '../store/task-ports';
 import { boardCoversWorkspace, boardSidePanelOpen } from '../store/project-pages';
 import { warn as logWarn } from '../lib/log';
 import {
@@ -54,6 +55,7 @@ import {
 } from '../lib/terminalFitManager';
 import { dataTransferToShellArgs, escapePath } from '../lib/terminalDrop';
 import { cleanCopiedTerminalText } from '../lib/copy-text';
+import { terminalBufferText } from '../remote/terminalText';
 import { hasTerminalUserActivity, nextTerminalInputPending } from '../lib/terminalInputPending';
 import { isEditableDocumentPath } from '../lib/document-path';
 import {
@@ -779,18 +781,7 @@ export function TerminalView(props: TerminalViewProps) {
       if (term?.hasSelection()) setOverviewTick((t) => t + 1); // refresh the button's position
     });
 
-    props.onBufferReady?.(() => {
-      if (!term) return '';
-      const buf = term.buffer.active;
-      const lines: string[] = [];
-      for (let i = 0; i <= buf.length - 1; i++) {
-        const line = buf.getLine(i);
-        if (line) lines.push(line.translateToString(true));
-      }
-      // Trim trailing empty lines
-      while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      return lines.join('\n');
-    });
+    props.onBufferReady?.(() => (term ? terminalBufferText(term.buffer.active) : ''));
 
     function pasteFromClipboard() {
       (async () => {
@@ -1398,7 +1389,8 @@ export function TerminalView(props: TerminalViewProps) {
         args: props.args,
         managedMcpLaunchArgs: store.tasks[taskId]?.mcpLaunchArgs,
         cwd: props.cwd,
-        env: props.env ?? {},
+        // Every task terminal, agents included, learns its task's port block.
+        env: { ...taskPortEnv(taskId), ...props.env },
         envFile: props.envFile,
         // The main process looks up the project's env vars; values stay out of this call.
         projectId: store.tasks[taskId]?.projectId,
@@ -1597,7 +1589,7 @@ export function TerminalView(props: TerminalViewProps) {
           <TerminalSelectionMenu
             {...selection}
             recipients={props.handoffRecipients ?? []}
-            onSend={(text, id) => props.onSendSelection?.(text, id)}
+            onSend={props.onSendSelection}
             onOpinion={selection.actions ? undefined : props.onSecondOpinion}
             paneActions={selection.actions ? undefined : props.paneActions}
             onDoubleClick={selection.linkRange && selectLinkInstead(selection.linkRange)}

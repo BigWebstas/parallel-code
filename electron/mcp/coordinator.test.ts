@@ -6,6 +6,7 @@ import {
   READY_AGENT_FRAME_FIXTURES,
 } from './agent-frame-fixtures.js';
 import { handleMCPToolCall } from './server.js';
+import { setProjectWorktreeSettings } from '../ipc/project-worktree.js';
 import type { MCPClient } from './client.js';
 import {
   getAgentActivitySnapshot,
@@ -51,6 +52,7 @@ import {
   encodeAgentOutput as encode,
   encodeAgentBytes as encodeBytes,
   emitWorkThenIdle,
+  FRESH_UPSTREAM_SHA,
 } from './coordinator-test-harness.js';
 
 const mockWriteAntigravityMcpConfig = vi.hoisted(() => vi.fn());
@@ -1087,6 +1089,30 @@ describe('Coordinator registerCoordinator — idempotency', () => {
     );
   });
 
+  it("brings in the project's saved ignored entries, so a copied node_modules stays isolated", async () => {
+    setProjectWorktreeSettings('proj-1', {
+      includes: [
+        { name: 'node_modules', mode: 'copy' },
+        { name: '.env', mode: 'symlink' },
+      ],
+    });
+    try {
+      coordinator.registerCoordinator('coord-1', 'proj-1');
+      await coordinator.createTask({ name: 'child', prompt: 'do', coordinatorTaskId: 'coord-1' });
+      expect(mockCreateBackendTask).toHaveBeenCalledWith(
+        'child',
+        '/tmp/project',
+        ['.env'],
+        'task',
+        'main',
+        FRESH_UPSTREAM_SHA,
+        ['node_modules'],
+      );
+    } finally {
+      setProjectWorktreeSettings('proj-1', {});
+    }
+  });
+
   it('defaults sub-task baseBranch to the main branch, not the coordinator branch', async () => {
     coordinator.registerCoordinator('coord-1', 'proj-1', {
       branchName: 'task/coordinator-work',
@@ -1098,9 +1124,11 @@ describe('Coordinator registerCoordinator — idempotency', () => {
     expect(mockCreateBackendTask).toHaveBeenCalledWith(
       'child',
       '/tmp/project',
-      ['.claude', 'node_modules'],
+      ['node_modules'],
       'task',
       'main',
+      FRESH_UPSTREAM_SHA,
+      [],
     );
     expect(coordinator.getTask('task-1')?.baseBranch).toBe('main');
 
@@ -1610,6 +1638,27 @@ describe('Coordinator land_self', () => {
     expect(mockNotifyRenderer).toHaveBeenCalledWith('mcp_task_closed', {
       taskId: 'task-1',
       merged: { linesAdded: expect.any(Number), linesRemoved: expect.any(Number) },
+    });
+  });
+
+  it("runs the project's teardown script and passes its warning on with the landing", async () => {
+    const { deleteTask: mockDeleteTask } = await import('../ipc/tasks.js');
+    vi.mocked(mockDeleteTask).mockResolvedValueOnce({ teardownWarning: 'Teardown timed out.' });
+    const projectId = coordinator.getTask('task-1')?.projectId ?? '';
+    expect(projectId).not.toBe('');
+    setProjectWorktreeSettings(projectId, { teardownScript: 'docker compose down' });
+    try {
+      await coordinator.landSelf('task-1', { verification, summary: 'done' });
+    } finally {
+      setProjectWorktreeSettings(projectId, {});
+    }
+    expect(vi.mocked(mockDeleteTask)).toHaveBeenCalledWith(
+      expect.objectContaining({ teardownScript: 'docker compose down' }),
+    );
+    expect(mockNotifyRenderer).toHaveBeenCalledWith('mcp_task_closed', {
+      taskId: 'task-1',
+      merged: { linesAdded: expect.any(Number), linesRemoved: expect.any(Number) },
+      teardownWarning: 'Teardown timed out.',
     });
   });
 
@@ -6773,6 +6822,17 @@ describe('Coordinator hook-driven task state', () => {
     expect(task.status).toBe('running');
     emitWorkThenIdle(getOutputCb());
     expect(task.status).toBe('running');
+  });
+
+  it('ignores tool hooks after a hook-reported interrupt', async () => {
+    const task = await coordinator.createTask({ name: 'a', coordinatorTaskId: 'coord-1' });
+    getHookEventHandler()(hookEvent(task.agentId, { event: 'PreToolUse', toolName: 'Bash' }));
+    getHookEventHandler()(hookEvent(task.agentId, { event: 'Interrupt', state: 'done' }));
+    expect(task.status).toBe('idle');
+
+    // A parallel sibling's result from the dead turn; no Stop will follow it.
+    getHookEventHandler()(hookEvent(task.agentId, { event: 'PostToolUse', toolName: 'Read' }));
+    expect(task.status).toBe('idle');
   });
 
   it('does not treat a hook done as ❯-ready for the initial prompt', async () => {

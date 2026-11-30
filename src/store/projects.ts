@@ -1,4 +1,5 @@
 import { sanitizeWorktreeIncludes, sanitizeWorktreeScript } from '../lib/worktree-includes';
+import { sanitizeRunCommands } from '../lib/run-commands';
 import { produce } from 'solid-js/store';
 import { openDialog } from '../lib/dialog';
 import { invoke } from '../lib/ipc';
@@ -57,6 +58,11 @@ export function addProject(name: string, path: string, isGitRepo?: boolean): str
       s.lastProjectId = id;
     }),
   );
+  // Agents and cross-project read confirmations show this name instead of the folder name.
+  void delegationRequest({
+    action: 'projectPolicy',
+    policy: { projectId: id, projectName: name, allowPeerAccess: false },
+  }).catch((error: unknown) => console.warn('Could not send the new project name:', error));
   return id;
 }
 
@@ -156,6 +162,7 @@ export function removeProject(projectId: string): void {
   forgetGitHubLists(projectId);
   // The main process would otherwise keep a removed project's secrets until restart.
   void syncProjectAgentEnv(projectId, undefined);
+  void syncProjectWorktreeSettings(projectId, undefined);
 }
 
 export function updateProject(
@@ -171,6 +178,7 @@ export function updateProject(
       | 'deleteBranchOnClose'
       | 'defaultGitIsolation'
       | 'defaultBaseBranch'
+      | 'startFromLocalBase'
       | 'coverageReportPath'
       | 'verifyCommand'
       | 'agentEnv'
@@ -178,8 +186,11 @@ export function updateProject(
       | 'verifyAutoRun'
       | 'reviewChecks'
       | 'terminalBookmarks'
+      | 'runCommands'
       | 'worktreeSetupScript'
       | 'worktreeTeardownScript'
+      | 'worktreeSuspendScript'
+      | 'worktreeResumeScript'
       | 'worktreeIncludes'
       | 'isGitRepo'
       | 'documentMainAgentId'
@@ -212,6 +223,8 @@ export function updateProject(
         s.projects[idx].defaultGitIsolation = updates.defaultGitIsolation;
       if (Object.prototype.hasOwnProperty.call(updates, 'defaultBaseBranch'))
         s.projects[idx].defaultBaseBranch = updates.defaultBaseBranch;
+      if (updates.startFromLocalBase !== undefined)
+        s.projects[idx].startFromLocalBase = updates.startFromLocalBase || undefined;
       if (Object.prototype.hasOwnProperty.call(updates, 'coverageReportPath'))
         s.projects[idx].coverageReportPath = updates.coverageReportPath;
       if (Object.prototype.hasOwnProperty.call(updates, 'verifyCommand'))
@@ -227,12 +240,20 @@ export function updateProject(
         s.projects[idx].reviewChecks = [...updates.reviewChecks];
       if (updates.terminalBookmarks !== undefined)
         s.projects[idx].terminalBookmarks = updates.terminalBookmarks;
+      if (Object.prototype.hasOwnProperty.call(updates, 'runCommands'))
+        s.projects[idx].runCommands = sanitizeRunCommands(updates.runCommands);
       if (Object.prototype.hasOwnProperty.call(updates, 'worktreeSetupScript'))
         s.projects[idx].worktreeSetupScript = sanitizeWorktreeScript(updates.worktreeSetupScript);
       if (Object.prototype.hasOwnProperty.call(updates, 'worktreeTeardownScript'))
         s.projects[idx].worktreeTeardownScript = sanitizeWorktreeScript(
           updates.worktreeTeardownScript,
         );
+      if (Object.prototype.hasOwnProperty.call(updates, 'worktreeSuspendScript'))
+        s.projects[idx].worktreeSuspendScript = sanitizeWorktreeScript(
+          updates.worktreeSuspendScript,
+        );
+      if (Object.prototype.hasOwnProperty.call(updates, 'worktreeResumeScript'))
+        s.projects[idx].worktreeResumeScript = sanitizeWorktreeScript(updates.worktreeResumeScript);
       if (Object.prototype.hasOwnProperty.call(updates, 'worktreeIncludes'))
         s.projects[idx].worktreeIncludes = sanitizeWorktreeIncludes(updates.worktreeIncludes);
       if (updates.isGitRepo !== undefined) s.projects[idx].isGitRepo = updates.isGitRepo;
@@ -263,6 +284,12 @@ export function updateProject(
   if (Object.prototype.hasOwnProperty.call(updates, 'agentEnv')) {
     void syncProjectAgentEnv(projectId, updates.agentEnv);
   }
+  if (
+    Object.prototype.hasOwnProperty.call(updates, 'worktreeTeardownScript') ||
+    Object.prototype.hasOwnProperty.call(updates, 'worktreeIncludes')
+  ) {
+    void syncProjectWorktreeSettings(projectId, getProject(projectId));
+  }
 }
 
 /** Hands the project's agent env vars to the main process, which applies them
@@ -275,6 +302,24 @@ export async function syncProjectAgentEnv(
     await invoke(IPC.SetProjectAgentEnv, { projectId, env: env ?? {} });
   } catch (error) {
     console.warn('Could not apply project environment variables:', String(error));
+  }
+}
+
+/** Hands the project's teardown script and saved worktree includes to the
+ *  main process, which creates and closes coordinator sub-tasks without asking
+ *  the renderer. A missing project clears them. Never rejects. */
+export async function syncProjectWorktreeSettings(
+  projectId: string,
+  project: Pick<Project, 'worktreeTeardownScript' | 'worktreeIncludes'> | undefined,
+): Promise<void> {
+  try {
+    await invoke(IPC.SetProjectWorktreeSettings, {
+      projectId,
+      teardownScript: project?.worktreeTeardownScript,
+      includes: project?.worktreeIncludes,
+    });
+  } catch (error) {
+    console.warn('Could not apply project worktree settings:', String(error));
   }
 }
 
@@ -313,6 +358,14 @@ export function getProjectBranchPrefix(projectId: string): string {
 
 export function getProjectPath(projectId: string): string | undefined {
   return store.projects.find((p) => p.id === projectId)?.path;
+}
+
+/** The branch new tasks start from: the project setting, else the repository's main branch. */
+export async function getProjectBaseBranch(project: Project): Promise<string> {
+  return (
+    project.defaultBaseBranch ??
+    (await invoke<string>(IPC.GetMainBranch, { projectRoot: project.path }))
+  );
 }
 
 export function projectIsGitRepo(projectId: string): boolean {
@@ -444,9 +497,10 @@ export async function updateProjectCoordination(
   projectId: string,
   allowPeerAccess: boolean,
 ): Promise<void> {
+  const projectName = store.projects.find((p) => p.id === projectId)?.name ?? projectId;
   await delegationRequest({
     action: 'projectPolicy',
-    policy: { projectId, allowPeerAccess },
+    policy: { projectId, projectName, allowPeerAccess },
   });
   updateProject(projectId, { allowPeerAccess });
 }

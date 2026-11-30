@@ -17,10 +17,9 @@ import {
   showNotification,
   toggleFocusMode,
   setTaskFocusedPanel,
-  setTaskBriefs,
-  setTaskContext,
-  setShowPromptInput,
+  setShowCards,
   setActiveTask,
+  referenceTourCard,
 } from '../store/store';
 import { GIST_LABEL } from '../lib/understanding-tour';
 import type { Task } from '../store/types';
@@ -29,6 +28,7 @@ import { UNCOMMITTED_SELECTION } from './CommitNavBar';
 import type { DiffViewerDialog } from './DiffViewerDialog';
 import type { TaskNotesBody } from './TaskNotesBody';
 import type { UnderstandingTourDialog } from './UnderstandingTourDialog';
+import type { TaskTourDialog } from '../documents/tour/TaskTourDialog';
 
 // Understanding tours stream through Channel, so the panel's ipc mock provides one.
 const fileInventory = vi.hoisted(() => ({
@@ -42,6 +42,8 @@ const parentNavigation = vi.hoisted(() => ({ setCollapsed: (_value: boolean) => 
 const pending = vi.hoisted(() => ({ set: (_action: unknown) => {} }));
 const projectStub = vi.hoisted(() => ({ value: undefined as unknown }));
 const viewport = vi.hoisted(() => ({ set: (_taskId: string, _visibility: string) => {} }));
+// How long the canvas document says it is; the canvas offers a tour of a long one only.
+const canvasDoc = vi.hoisted(() => ({ chars: 0 }));
 
 const channels = vi.hoisted(
   () =>
@@ -65,8 +67,7 @@ vi.mock('../store/store', () => {
     taskViewportVisibility: {} as Record<string, string>,
     askCodeProvider: 'minimax',
     agentEnvFiles: {},
-    taskBriefs: true,
-    taskContext: false,
+    showCards: true,
     pendingAction: null as unknown,
   });
   pending.set = (action: unknown) => setStore('pendingAction', action);
@@ -82,6 +83,7 @@ vi.mock('../store/store', () => {
     openCanvasMindMap: vi.fn(),
     openCanvasBrowser: vi.fn(),
     openCanvasDocument: vi.fn(),
+    referenceTourCard: vi.fn(),
     showNotification: vi.fn(),
     registerAction: vi.fn(),
     unregisterAction: vi.fn(),
@@ -103,9 +105,11 @@ vi.mock('../store/store', () => {
     uncollapseTask: vi.fn(),
     clearPendingAction: () => setStore('pendingAction', null),
     toggleFocusMode: (on?: boolean) => setStore('focusMode', on ?? !store.focusMode),
-    setTaskBriefs: (on: boolean) => setStore('taskBriefs', on),
-    setTaskContext: (on: boolean) => setStore('taskContext', on),
-    setShowPromptInput: (on: boolean) => setStore('showPromptInput', on),
+    setShowCards: (on: boolean) => setStore('showCards', on),
+    // One card stands in for all of them, so cards follow the master switch.
+    enabledCards: () => (store.showCards ? [{ id: 'notes', slots: [] }] : []),
+    isTaskPromptInputShown: (task?: { promptInputRevealed?: boolean }) =>
+      store.showPromptInput || task?.promptInputRevealed === true,
     showCanvasContext: vi.fn(),
   };
 });
@@ -122,7 +126,7 @@ vi.mock('../lib/ipc', () => ({
 }));
 vi.mock('./TaskAITerminal', () => ({
   TaskAITerminal: (props: {
-    onReview?: (path?: string) => void;
+    onReview?: (path?: string, line?: number) => void;
     onOpenInSidePanel?: (path: string) => void;
   }) => (
     <div class="test-terminal">
@@ -135,21 +139,16 @@ vi.mock('./TaskAITerminal', () => ({
       >
         Review
       </button>
-      <button class="test-chat-review-file" onClick={() => props.onReview?.('src/app.ts')}>
+      <button class="test-chat-review-file" onClick={() => props.onReview?.('src/app.ts', 20)}>
         Review file
       </button>
     </div>
   ),
 }));
-vi.mock('./TaskBrief', () => ({
-  TaskBriefBar: () => <div class="test-brief-bar" />,
-  // The brief's question, without the working-state check behind it.
-  needsYouNow: (task: Task) => task.brief?.brief.needsYou ?? '',
+vi.mock('./cards/CardLine', () => ({
+  CardLine: () => <div class="test-card-line" />,
 }));
-vi.mock('./TaskContext', () => ({ TaskContext: () => <div class="test-context" /> }));
-vi.mock('./TaskContextStrip', () => ({
-  TaskContextStrip: () => <div class="test-context-strip" />,
-}));
+vi.mock('./cards/CardsPane', () => ({ CardsPane: () => <div class="test-cards-pane" /> }));
 vi.mock('./PromptInput', () => ({
   PromptInput: () => <textarea class="test-prompt" value="Draft" />,
 }));
@@ -182,6 +181,7 @@ vi.mock('./DiffViewerDialog', () => ({
       class="test-diff"
       data-open={props.scrollToFile !== null}
       data-file={props.scrollToFile}
+      data-line={props.scrollToLine ?? ''}
       data-commit={props.selectedCommit ?? 'all'}
     >
       <button class="test-diff-select" onClick={() => props.onCommitNavigate?.('old-commit')}>
@@ -199,7 +199,11 @@ vi.mock('./DiffViewerDialog', () => ({
     </div>
   ),
 }));
-vi.mock('./PlanViewerDialog', () => ({ PlanViewerDialog: () => null }));
+vi.mock('./PlanViewerDialog', () => ({
+  PlanViewerDialog: (props: { open: boolean }) => (
+    <div class="test-plan-viewer" data-open={props.open} />
+  ),
+}));
 vi.mock('./EditProjectDialog', () => ({ EditProjectDialog: () => null }));
 vi.mock('./TaskTitleBar', () => ({
   TaskTitleBar: (props: { onFinish: () => void }) => (
@@ -218,6 +222,9 @@ vi.mock('./TaskNotesBody', async (importOriginal) => ({
       <textarea class="test-notes" />
       <button class="test-plan-tour" onClick={() => props.onPlanTour()}>
         Take Tour
+      </button>
+      <button class="test-plan-fullscreen" onClick={() => props.onPlanFullscreen()}>
+        Fullscreen
       </button>
       <Show when={props.task.agentTour}>
         <button class="test-agent-tour" onClick={() => props.onAgentTour?.()}>
@@ -238,6 +245,28 @@ vi.mock('./UnderstandingTourDialog', () => ({
     >
       <button class="test-understanding-close" onClick={() => props.onClose()}>
         Close
+      </button>
+      <button
+        class="test-understanding-ref"
+        data-in-diff={String(props.changes?.has('file-0.ts') ?? false)}
+        onClick={() => props.changes?.open('file-0.ts', 12)}
+      >
+        file-0.ts:12
+      </button>
+    </div>
+  ),
+}));
+// The tour view of a plan or document: what it shows of the tour it was handed.
+vi.mock('../documents/tour/TaskTourDialog', () => ({
+  TaskTourDialog: (props: ComponentProps<typeof TaskTourDialog>) => (
+    <div
+      class="test-page-tour"
+      data-open={props.host.tour.active()}
+      data-subject={props.host.tour.controller.subject()}
+      data-kind={props.host.tour.controller.kind() ?? ''}
+    >
+      <button class="test-page-tour-improve" onClick={() => props.onImprove('Improve the plan.')}>
+        Improve the document
       </button>
     </div>
   ),
@@ -283,7 +312,10 @@ vi.mock('./TaskShellSection', async (importOriginal) => ({
 }));
 vi.mock('./CanvasFilePicker', () => ({ CanvasFilePicker: () => null }));
 vi.mock('./TaskCanvasDocument', () => ({
-  TaskCanvasDocument: () => <textarea class="test-canvas" />,
+  TaskCanvasDocument: (props: { onLength?: (chars: number) => void }) => {
+    createEffect(() => props.onLength?.(canvasDoc.chars));
+    return <textarea class="test-canvas" />;
+  },
 }));
 vi.mock('./ConfirmDialog', () => ({ ConfirmDialog: () => null }));
 vi.mock('./TaskClosingOverlay', () => ({ TaskClosingOverlay: () => null }));
@@ -292,6 +324,9 @@ vi.mock('./TaskReasoningGraphHost', () => ({
   TaskReasoningGraphHost: () => <textarea class="test-graph" />,
 }));
 
+// A cold transform of these lazy modules exceeds the default 10s hook timeout
+// when the whole client suite runs in parallel (pre-push hook).
+const COLD_TRANSFORM_TIMEOUT_MS = 60_000;
 let dispose: (() => void) | undefined;
 // The graph canvases and document tabs are lazy-loaded; transform them before the tests poll for them.
 beforeAll(async () => {
@@ -300,7 +335,7 @@ beforeAll(async () => {
     import('./TaskReasoningGraphHost'),
     import('./TaskCanvasDocument'),
   ]);
-});
+}, COLD_TRANSFORM_TIMEOUT_MS);
 
 afterEach(() => {
   dispose?.();
@@ -308,7 +343,9 @@ afterEach(() => {
   setTaskFocusedPanel('task', 'prompt');
   document.body.replaceChildren();
   channels.length = 0;
+  canvasDoc.chars = 0;
   vi.mocked(showNotification).mockClear();
+  vi.mocked(referenceTourCard).mockClear();
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockResolvedValue(undefined);
   vi.useRealTimers();
@@ -346,7 +383,7 @@ it('opens a terminal Markdown link in the side panel and moves focus there', asy
   expect(setTaskFocusedPanel).not.toHaveBeenCalledWith('task', 'canvas');
 });
 
-it('hides the brief line while briefs are off', () => {
+it('hides the card line while cards are off', () => {
   const task: Task = {
     id: 'task',
     name: 'Task',
@@ -362,17 +399,21 @@ it('hides the brief line while briefs are off', () => {
   const container = document.createElement('div');
   document.body.append(container);
   dispose = render(() => <TaskPanel task={task} isActive />, container);
-  const bar = () => container.querySelector('.test-brief-bar');
-  expect(bar()).not.toBeNull();
-  setTaskBriefs(false);
+  const line = () => container.querySelector('.test-card-line');
+  const header = expectDefined(container.querySelector<HTMLElement>('.task-header-stack'));
+  expect(line()).not.toBeNull();
+  // Title 38px + card line 28px + branch bar 28px; only the setting changes it.
+  expect(header.style.flex).toBe('0 0 94px');
+  setShowCards(false);
   try {
-    expect(bar()).toBeNull();
+    expect(line()).toBeNull();
+    expect(header.style.flex).toBe('0 0 66px');
   } finally {
-    setTaskBriefs(true);
+    setShowCards(true);
   }
 });
 
-function briefTask(needsYou?: string): Task {
+function agentTask(): Task {
   return {
     id: 'task',
     name: 'Task',
@@ -384,82 +425,94 @@ function briefTask(needsYou?: string): Task {
     branchName: '',
     worktreePath: '/tmp/task',
     lastPrompt: '',
-    brief: { brief: { goal: 'g', now: 'n', needsYou }, generatedAt: 1, fingerprint: '' },
   };
 }
 
-it('swaps the header brief for a plan line while task context is on in the stacked view', () => {
-  const container = document.createElement('div');
-  document.body.append(container);
-  dispose = render(() => <TaskPanel task={briefTask()} isActive />, container);
-  const bar = () => container.querySelector('.test-brief-bar');
-  const strip = () => container.querySelector('.test-context-strip');
-  expect(bar()).not.toBeNull();
-  expect(strip()).toBeNull();
-  setTaskContext(true);
-  try {
-    expect(bar()).toBeNull();
-    expect(strip()).not.toBeNull();
-    expect(container.querySelector('.test-context')).toBeNull();
-    // Title 38px + plan line 28px + branch bar 28px, so the terminal never moves.
-    const header = expectDefined(container.querySelector<HTMLElement>('.task-header-stack'));
-    expect(header.style.flex).toBe('0 0 94px');
-  } finally {
-    setTaskContext(false);
-  }
-});
-
-it('puts task context on top of the split view side column instead of the header', () => {
+it('caps the cards pane lower when shell terminals share the column, so they keep room', () => {
   const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
-  setTaskContext(true);
   try {
     toggleFocusMode(true);
     const container = document.createElement('div');
     document.body.append(container);
-    dispose = render(() => <TaskPanel task={briefTask()} isActive />, container);
-    const contextCell = expectDefined(
-      container.querySelector('.test-context')?.closest<HTMLElement>('.rp-cell'),
+    dispose = render(
+      () => (
+        <TaskPanel
+          task={{ ...agentTask(), gitIsolation: 'worktree', shellAgentIds: ['shell-1'] }}
+          isActive
+        />
+      ),
+      container,
     );
-    const notesCell = expectDefined(
-      container.querySelector('.test-notes')?.closest<HTMLElement>('.rp-cell'),
+    const cardsCell = expectDefined(
+      container.querySelector('.test-cards-pane')?.closest<HTMLElement>('.rp-cell'),
     );
-    expect(contextCell.parentElement).toBe(notesCell.parentElement);
-    expect(contextCell.parentElement?.querySelector(':scope > .rp-cell')).toBe(contextCell);
-    // Sized to its content up to a cap, so the panes below keep their room.
-    expect(contextCell.style.maxHeight).toBe('45%');
-    expect(container.querySelector('.test-context-strip')).toBeNull();
-    expect(container.querySelector('.test-brief-bar')).toBeNull();
-    setTaskContext(false);
-    expect(container.querySelector('.test-context')).toBeNull();
-    expect(container.querySelector('.test-brief-bar')).not.toBeNull();
+    expect(cardsCell.style.maxHeight).toBe('min(25%, 300px)');
   } finally {
     toggleFocusMode(false);
-    setTaskContext(false);
     width.mockRestore();
   }
 });
 
-it("shows the turned-off prompt box for the agent's question only with task context on", () => {
-  const container = document.createElement('div');
-  document.body.append(container);
-  const prompt = () => container.querySelector('.test-prompt');
-  setShowPromptInput(false);
+it('puts the side panel beside the terminal from 860px wide, stacking it below that', () => {
+  const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get');
   try {
+    toggleFocusMode(true);
+    for (const [px, split] of [
+      [900, true],
+      [800, false],
+    ] as const) {
+      width.mockReturnValue(px);
+      const container = document.createElement('div');
+      document.body.append(container);
+      dispose = render(
+        () => <TaskPanel task={{ ...agentTask(), gitIsolation: 'worktree' }} isActive />,
+        container,
+      );
+      // The cards pane exists only in the split view's side column.
+      expect(container.querySelector('.test-cards-pane') !== null).toBe(split);
+      dispose();
+      dispose = undefined;
+      container.remove();
+    }
+  } finally {
+    toggleFocusMode(false);
+    width.mockRestore();
+  }
+});
+
+it('shows the cards as a pane above the changed files in the split view, not in the header', () => {
+  const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+  try {
+    toggleFocusMode(true);
+    const container = document.createElement('div');
+    document.body.append(container);
     dispose = render(
-      () => <TaskPanel task={briefTask('Keep the old route?')} isActive />,
+      () => <TaskPanel task={{ ...agentTask(), gitIsolation: 'worktree' }} isActive />,
       container,
     );
-    // Without task context, the header brief asks the question instead.
-    expect(prompt()).toBeNull();
-    setTaskContext(true);
-    expect(prompt()).not.toBeNull();
-    dispose();
-    setTaskContext(true);
-    dispose = render(() => <TaskPanel task={briefTask()} isActive />, container);
-    expect(prompt()).toBeNull();
+    const cardsCell = expectDefined(
+      container.querySelector('.test-cards-pane')?.closest<HTMLElement>('.rp-cell'),
+    );
+    const filesCell = expectDefined(
+      container.querySelector('.test-files')?.closest<HTMLElement>('.rp-cell'),
+    );
+    expect(cardsCell.parentElement).toBe(filesCell.parentElement);
+    expect(cardsCell.parentElement?.querySelector(':scope > .rp-cell')).toBe(cardsCell);
+    // Sized to its cards up to a cap, so the panes below keep their room.
+    expect(cardsCell.style.maxHeight).toBe('45%');
+    expect(
+      cardsCell.compareDocumentPosition(filesCell) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(container.querySelector('.test-card-line')).toBeNull();
+    // Title 38px + branch bar 28px: the pane took over from the card line.
+    const header = expectDefined(container.querySelector<HTMLElement>('.task-header-stack'));
+    expect(header.style.flex).toBe('0 0 66px');
+    setShowCards(false);
+    expect(container.querySelector('.test-cards-pane')).toBeNull();
   } finally {
-    setTaskContext(false);
-    setShowPromptInput(true);
+    setShowCards(true);
+    toggleFocusMode(false);
+    width.mockRestore();
   }
 });
 
@@ -516,6 +569,7 @@ it.each([undefined, 'landed_pending_review'] as const)(
     click('.test-chat-review-file');
     expect(diff().dataset.open).toBe('true');
     expect(diff().dataset.file).toBe('src/app.ts');
+    expect(diff().dataset.line).toBe('20');
     expect(diff().dataset.commit).toBe('all');
   },
 );
@@ -646,34 +700,45 @@ function mountPlanTask() {
       expectDefined(container.querySelector<HTMLButtonElement>(selector)).click(),
     tourState: () =>
       expectDefined(container.querySelector<HTMLElement>('.test-understanding')).dataset,
+    /** The plan's tour view, which loads on the first request for a tour. */
+    pageTour: async () =>
+      (
+        await vi.waitFor(() =>
+          expectDefined(container.querySelector<HTMLElement>('.test-page-tour')),
+        )
+      ).dataset,
   };
 }
 
-it('generates a plan tour in the background and opens it on the next click', async () => {
-  const { click, tourState } = mountPlanTask();
+it('generates a plan tour in the background and plays it on the plan on the next click', async () => {
+  const { click, tourState, pageTour, container } = mountPlanTask();
 
-  expect(tourState().subject).toBe('');
-  expect(tourState().open).toBe('false');
+  // Nothing of the tour view exists before a tour is asked for.
+  expect(container.querySelector('.test-page-tour')).toBeNull();
 
   click('.test-plan-tour');
+  const page = await pageTour();
   await flush();
-  // Generation runs behind the panel: the dialog stays closed.
-  expect(tourState().subject).toBe('plan.md');
-  expect(tourState().kind).toBe('plan');
-  expect(tourState().open).toBe('false');
+  // Generation runs behind the panel: the plan's tour view stays closed.
+  expect(page.subject).toBe('plan.md');
+  expect(page.kind).toBe('plan');
+  expect(page.open).toBe('false');
   expect(showNotification).not.toHaveBeenCalled();
 
   finishTourStream();
   await flush();
   expect(showNotification).toHaveBeenCalledWith('Tour ready: plan.md');
-  expect(tourState().open).toBe('false');
+  expect(page.open).toBe('false');
 
   click('.test-plan-tour');
-  expect(tourState().open).toBe('true');
+  expect(page.open).toBe('true');
+  // A plan plays on its own page; the cards are for tours that have none.
+  expect(tourState().open).toBe('false');
+  expect(tourState().subject).toBe('');
 });
 
-it('reports a failed tour without opening the dialog', async () => {
-  const { click, tourState } = mountPlanTask();
+it('reports a failed tour without opening it', async () => {
+  const { click, tourState, pageTour } = mountPlanTask();
 
   click('.test-plan-tour');
   await flush();
@@ -681,6 +746,7 @@ it('reports a failed tour without opening the dialog', async () => {
   channels[0]?.onmessage?.({ type: 'done', exitCode: 0 });
   await flush();
 
+  expect((await pageTour()).open).toBe('false');
   expect(tourState().open).toBe('false');
   expect(vi.mocked(showNotification).mock.calls[0][0]).toContain('Tour failed:');
 });
@@ -710,6 +776,27 @@ it('opens a tour the agent published and keeps it reachable after closing', () =
   click('.test-agent-tour');
   expect(tourState().open).toBe('true');
   expect(tourState().gist).toBe('Retries hide the failure');
+});
+
+it('opens a published tour reference to a changed file in the task diff at its line', () => {
+  const card = { label: 'KEY DECISION', title: 'One idea', body: 'Body text.' };
+  const { setTask, click, tourState, container } = mountPlanTask();
+  setTask('agentTour', { revision: 1, payload: { subject: 'the bug', gist: card, cards: [card] } });
+  const ref = () => expectDefined(container.querySelector<HTMLElement>('.test-understanding-ref'));
+  expect(ref().dataset.inDiff).toBe('false');
+  fileInventory.report(1);
+  expect(ref().dataset.inDiff).toBe('true');
+
+  click('.test-understanding-ref');
+  // The diff opens behind the tour, so the tour steps aside for it.
+  expect(tourState().open).toBe('false');
+  const diff = expectDefined(container.querySelector<HTMLElement>('.test-diff')).dataset;
+  expect(diff.open).toBe('true');
+  expect(diff.file).toBe('file-0.ts');
+  expect(diff.line).toBe('12');
+  // A later plain file click must not inherit the tour's line.
+  click('.test-diff-close');
+  expect(diff.line).toBe('');
 });
 
 it('does not reopen a dismissed agent tour when the panel remounts', () => {
@@ -757,18 +844,110 @@ it('reports a published tour with a card the validator rejects', () => {
 
 // A plan tour survives diff navigation: its identity is the task, not the diff.
 it('keeps a plan tour while browsing commits and drops it when the task changes', async () => {
-  const { setTask, click, tourState } = mountPlanTask();
+  const { setTask, click, pageTour, container } = mountPlanTask();
 
   click('.test-plan-tour');
   await flush();
   finishTourStream();
   await flush();
   click('.test-plan-tour');
-  expect(tourState().subject).toBe('plan.md');
+  const page = await pageTour();
+  expect(page.subject).toBe('plan.md');
+  expect(page.open).toBe('true');
+
+  click('.test-diff-select');
+  expect(page.subject).toBe('plan.md');
+  expect(page.open).toBe('true');
+
+  setTask('id', 'task-2');
+  // The view goes with the tour it showed, and the next click writes a new one.
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+  click('.test-plan-tour');
+  await flush();
+  expect(channels).toHaveLength(2);
+  expect((await pageTour()).open).toBe('false');
+});
+
+const GUIDE = `# Guide\n\n${'Every release moves through four stages. '.repeat(200)}`;
+
+/** A task with a long Markdown document on its canvas, read from disk when its tour is asked for. */
+function mountCanvasDocumentTask(read: () => Promise<unknown>) {
+  canvasDoc.chars = GUIDE.length;
+  vi.mocked(invoke).mockImplementation((cmd) =>
+    cmd === IPC.ReadDocument ? read() : Promise.resolve(undefined),
+  );
+  const mounted = mountPlanTask();
+  mounted.setTask({
+    canvasOpen: true,
+    canvasTabs: [{ kind: 'markdown', path: 'docs/guide.md' }],
+    canvasActiveTab: 'markdown:docs/guide.md',
+  });
+  return mounted;
+}
+
+it('has a canvas document toured on the page, not as cards', async () => {
+  const { click, pageTour, tourState } = mountCanvasDocumentTask(() =>
+    Promise.resolve({ content: GUIDE, missing: false }),
+  );
+
+  click('.canvas-tour-btn');
+  const page = await pageTour();
+  await flush();
+
+  expect(page.subject).toBe('docs/guide.md');
+  expect(page.kind).toBe('document');
+  expect(channels).toHaveLength(1);
+  expect(tourState().open).toBe('false');
+});
+
+it('drops a canvas document that is read only after the panel moved on to another task', async () => {
+  let arrive: (snapshot: unknown) => void = () => {};
+  const { click, setTask, container } = mountCanvasDocumentTask(
+    () => new Promise((resolve) => (arrive = resolve)),
+  );
+
+  click('.canvas-tour-btn');
+  setTask('id', 'task-2');
+  arrive({ content: GUIDE, missing: false });
+  await flush();
+
+  // No tour of the first task's document is written under the second one.
+  expect(channels).toHaveLength(0);
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+});
+
+it('steps the plan viewer aside too when a tour started in it hands its notes to the prompt', async () => {
+  const { click, pageTour, container } = mountPlanTask();
+  const planViewer = () =>
+    expectDefined(container.querySelector<HTMLElement>('.test-plan-viewer')).dataset;
+
+  click('.test-plan-fullscreen');
+  click('.test-plan-tour');
+  await flush();
+  finishTourStream();
+  await flush();
+  click('.test-plan-tour');
+  await pageTour();
+  expect(planViewer().open).toBe('true');
+
+  click('.test-page-tour-improve');
+
+  expect(referenceTourCard).toHaveBeenCalledExactlyOnceWith('task', 'Improve the plan.');
+  // The prompt the notes went to lies behind the plan viewer as well.
+  expect(planViewer().open).toBe('false');
+});
+
+// The same holds for a tour shown as cards, here the one an agent published.
+it('keeps a card tour while browsing commits and drops it when the task changes', () => {
+  const card = { label: 'KEY DECISION', title: 'One idea', body: 'Body text.' };
+  const { setTask, click, tourState } = mountPlanTask();
+
+  setTask('agentTour', { revision: 1, payload: { subject: 'the bug', gist: card, cards: [card] } });
+  expect(tourState().subject).toBe('the bug');
   expect(tourState().open).toBe('true');
 
   click('.test-diff-select');
-  expect(tourState().subject).toBe('plan.md');
+  expect(tourState().subject).toBe('the bug');
   expect(tourState().open).toBe('true');
 
   setTask('id', 'task-2');

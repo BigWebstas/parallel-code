@@ -89,7 +89,8 @@ it('opens a context menu on right-click that snoozes the task', () => {
     'Snooze · stop agents',
     'Minimize (stop agents)',
     'Finish and close',
-    'Create pull request…',
+    'Create draft pull request',
+    'Write pull request…',
     'Close',
   ]);
   menuItem('Snooze until new activity')?.click();
@@ -110,7 +111,8 @@ it('offers only restore for a minimized task', () => {
     'Open on the left',
     'Restore (start agents)',
     'Finish and close',
-    'Create pull request…',
+    'Create draft pull request',
+    'Write pull request…',
     'Close',
   ]);
   menuItem('Restore (start agents)')?.click();
@@ -147,7 +149,8 @@ it('opens the pull request in the browser from its menu', () => {
   expect(invoke).toHaveBeenCalledWith(IPC.ShellOpenExternal, {
     url: 'https://github.com/o/r/pull/7',
   });
-  expect(labels()).not.toContain('Create pull request…');
+  expect(labels()).not.toContain('Create draft pull request');
+  expect(labels()).not.toContain('Write pull request…');
 });
 
 it('shows the PR row of a task whose only PR is in a nested repository', () => {
@@ -186,10 +189,13 @@ it('still links and opens its own PR once that closed unmerged', () => {
   expect(invoke).toHaveBeenCalledWith(IPC.ShellOpenExternal, { url });
 });
 
-it('opens Finish on Create pull request from its menu', () => {
+it('asks the task panel for a one-click PR, or for the form, from its menu', () => {
   rightClick();
-  menuItem('Create pull request…')?.click();
+  menuItem('Create draft pull request')?.click();
   expect(store.pendingAction).toEqual({ type: 'create-pr', taskId: 'one' });
+  rightClick();
+  menuItem('Write pull request…')?.click();
+  expect(store.pendingAction).toEqual({ type: 'write-pr', taskId: 'one' });
   setStore('pendingAction', null);
 });
 
@@ -245,4 +251,48 @@ it('leaves a ready card with a pull request to its PR row', () => {
   setStore('tasks', 'one', { prUrl: 'https://github.com/acme/app/pull/12' });
   dispose = render(() => <TaskBoardCard task={store.tasks.one} lane="ready" />, container);
   expect(container.querySelector('.task-board-ask.quiet')).toBeNull();
+});
+
+const renderInLane = (lane: 'done' | 'stopped') => {
+  dispose();
+  dispose = render(() => <TaskBoardCard task={store.tasks.one} lane={lane} />, container);
+};
+
+const button = (label: string) =>
+  [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+    (b) => b.textContent?.trim() === label,
+  );
+
+it('offers Close on a Done card, which still asks to confirm', () => {
+  renderInLane('done');
+  expect(container.textContent).toContain('Merged, nothing left');
+  button('Close')?.click();
+  expect(store.pendingAction).toEqual({ type: 'close', taskId: 'one' });
+  setStore('pendingAction', null);
+});
+
+it('names the loose ends the agent recorded on a resting card', () => {
+  setStore('tasks', 'one', 'finishItems', {
+    items: ['Update the changelog', 'File a follow-up'],
+    publishedAt: 1,
+  });
+  renderInLane('stopped');
+  expect(container.textContent).toContain('Mostly done: 2 loose ends');
+  // The items themselves are a hover away.
+  expect(container.querySelector('[title*="Update the changelog"]')).not.toBeNull();
+  expect(button('Close')).toBeUndefined();
+  setStore('tasks', 'one', 'finishItems', undefined);
+});
+
+it('says the agent left suggested tasks waiting in the task panel', () => {
+  const suggestion = { tldr: 'Why.', prompt: 'Do it.', createdAt: 1 };
+  setStore('tasks', 'one', 'taskSuggestions', [
+    { ...suggestion, id: 'suggestion_00000001', title: 'Fix badge', status: 'pending' },
+    { ...suggestion, id: 'suggestion_00000002', title: 'Drop flag', status: 'pending' },
+    { ...suggestion, id: 'suggestion_00000003', title: 'Old one', status: 'dismissed' },
+  ]);
+  renderInLane('stopped');
+  expect(container.textContent).toContain('2 suggested tasks');
+  expect(container.querySelector('[title="Fix badge\nDrop flag"]')).not.toBeNull();
+  setStore('tasks', 'one', 'taskSuggestions', undefined);
 });

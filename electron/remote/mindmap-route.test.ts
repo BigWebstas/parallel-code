@@ -16,6 +16,7 @@ import { parseReasoningFeed } from '../shared/reasoning-feed.js';
 import type { ReasoningDocument } from '../shared/reasoning.js';
 import type { ReasoningUpdate } from '../shared/reasoning-state.js';
 import type { CanvasRequest } from '../shared/canvas-view.js';
+import type { TaskSuggestionRequest, TaskSuggestionResult } from '../shared/task-suggestion.js';
 
 vi.mock('../ipc/git-exclude.js', () => ({ appendGitInfoExcludeBlock: () => 'appended' }));
 
@@ -69,7 +70,21 @@ const updateReasoning = vi.fn(async (taskId: string, update: ReasoningUpdate) =>
 const openCanvas = vi.fn(async (_taskId: string, _request: CanvasRequest) => {});
 const publishTour = vi.fn(async (_taskId: string, _payload: AgentTourPayload) => ({ ok: true }));
 const publishConfidence = vi.fn(async (_taskId: string, _payload: unknown) => ({ ok: true }));
+const listCards = vi.fn(async (_taskId: string) => ({ cards: [{ card: 'confidence' }] }));
+const publishCard = vi.fn(async (_taskId: string, _request: unknown) => ({ ok: true }));
+const readCardConfig = vi.fn(async (_taskId: string) => ({ cards: [{ id: 'confidence' }] }));
+const changeCardConfig = vi.fn(async (_taskId: string, _change: unknown) => ({
+  status: 'saved',
+}));
 const publishPrDraft = vi.fn(async (_taskId: string, _draft: unknown) => ({ ok: true }));
+const publishFinishItems = vi.fn(async (_taskId: string, _items: string[]) => ({ ok: true }));
+const changeTaskSuggestions = vi.fn(
+  async (_taskId: string, _request: TaskSuggestionRequest): Promise<TaskSuggestionResult> => ({
+    action: 'suggest',
+    suggestionId: 'suggestion_ab12cd34',
+    status: 'pending',
+  }),
+);
 const publishGitHubList = vi.fn(async (_taskId: string, _list: unknown) => ({ ok: true }));
 const read = vi.fn(async (_taskId: string) => structuredClone(map));
 const update = vi.fn(
@@ -87,7 +102,12 @@ beforeEach(async () => {
   coordinator = null;
   vi.clearAllMocks();
   reportDirectory = mkdtempSync(join(tmpdir(), 'reasoning-route-'));
-  vi.mocked(getAgentMeta).mockReturnValue({ taskId: 'task-1', agentId: 'agent-1', isShell: false });
+  vi.mocked(getAgentMeta).mockReturnValue({
+    taskId: 'task-1',
+    agentId: 'agent-1',
+    command: 'claude',
+    isShell: false,
+  });
   server = await startRemoteServer({
     port: 0,
     host: '127.0.0.1',
@@ -102,7 +122,13 @@ beforeEach(async () => {
     openCanvas,
     publishTour,
     publishConfidence,
+    listCards,
+    publishCard,
+    readCardConfig,
+    changeCardConfig,
     publishPrDraft,
+    publishFinishItems,
+    changeTaskSuggestions,
     publishGitHubList,
   });
   token = server.registerCanvasAgent('task-1', 'agent-1');
@@ -223,6 +249,42 @@ it('publishes a confidence rating for the owning task only and validates it', as
   expect(publishConfidence).toHaveBeenCalledTimes(1);
 });
 
+it('lists and publishes cards for the owning task only and rejects an oversized payload', async () => {
+  await expect(client.listCards('task-1')).resolves.toEqual({ cards: [{ card: 'confidence' }] });
+  expect(listCards).toHaveBeenCalledWith('task-1');
+  const notes = { card: 'notes', values: { note: 'Ready' } };
+  await expect(client.publishCard('task-1', notes)).resolves.toEqual({ ok: true, card: 'notes' });
+  expect(publishCard).toHaveBeenCalledWith('task-1', notes);
+  await expect(client.publishCard('task-2', notes)).rejects.toThrow('403');
+  const oversized = await fetch(`http://127.0.0.1:${server.port}/api/cards/task-1`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ card: 'notes', values: { note: 'x'.repeat(40 * 1024) } }),
+  });
+  expect(oversized.status).toBe(413);
+  expect(publishCard).toHaveBeenCalledTimes(1);
+});
+
+it('reads and changes card definitions for the owning task only and validates the change', async () => {
+  await expect(client.readCardConfig('task-1')).resolves.toEqual({ cards: [{ id: 'confidence' }] });
+  expect(readCardConfig).toHaveBeenCalledWith('task-1');
+  const save = { action: 'save' as const, card: { id: 'risks' }, position: 1 };
+  await expect(client.changeCardConfig('task-1', save)).resolves.toEqual({ status: 'saved' });
+  expect(changeCardConfig).toHaveBeenCalledWith('task-1', save);
+  await expect(client.changeCardConfig('task-2', save)).rejects.toThrow('403');
+  const post = (body: unknown) =>
+    fetch(`http://127.0.0.1:${server.port}/api/card-config/task-1`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  expect((await post({ action: 'rename', card: 'risks' })).status).toBe(400);
+  expect(
+    (await post({ ...save, card: { id: 'risks', prompt: 'x'.repeat(80 * 1024) } })).status,
+  ).toBe(413);
+  expect(changeCardConfig).toHaveBeenCalledTimes(1);
+});
+
 it('publishes a pull request draft for the owning task only and validates it', async () => {
   const draft = { title: 'fix(git): keep the base', body: '## Why\n\nIt moved.' };
   await expect(client.publishPrDraft('task-1', draft)).resolves.toEqual({
@@ -238,6 +300,45 @@ it('publishes a pull request draft for the owning task only and validates it', a
   });
   expect(untitled.status).toBe(400);
   expect(publishPrDraft).toHaveBeenCalledTimes(1);
+});
+
+it('publishes finish items for the owning task only and validates them', async () => {
+  await expect(client.publishFinishItems('task-1', ['Drop the flag'])).resolves.toEqual({
+    ok: true,
+    items: 1,
+  });
+  expect(publishFinishItems).toHaveBeenCalledWith('task-1', ['Drop the flag']);
+  await expect(client.publishFinishItems('task-2', ['Drop the flag'])).rejects.toThrow('403');
+  const tooLong = await fetch(`http://127.0.0.1:${server.port}/api/finish-items/task-1`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: ['x'.repeat(201)] }),
+  });
+  expect(tooLong.status).toBe(400);
+  expect(publishFinishItems).toHaveBeenCalledTimes(1);
+});
+
+it('queues task suggestions for the owning task only and validates them', async () => {
+  const request = {
+    action: 'suggest' as const,
+    title: 'Fix stale README badge',
+    tldr: 'The badge points at a removed workflow.',
+    prompt: 'Update README.md to use the ci.yml badge.',
+  };
+  await expect(client.changeTaskSuggestions('task-1', request)).resolves.toEqual({
+    action: 'suggest',
+    suggestionId: 'suggestion_ab12cd34',
+    status: 'pending',
+  });
+  expect(changeTaskSuggestions).toHaveBeenCalledWith('task-1', request);
+  await expect(client.changeTaskSuggestions('task-2', request)).rejects.toThrow('403');
+  const untitled = await fetch(`http://127.0.0.1:${server.port}/api/task-suggestions/task-1`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...request, title: ' ' }),
+  });
+  expect(untitled.status).toBe(400);
+  expect(changeTaskSuggestions).toHaveBeenCalledTimes(1);
 });
 
 it('publishes a tour for the owning task only and validates the payload', async () => {
@@ -377,7 +478,15 @@ it('serves discoverable tools over real MCP stdio and reflects subsequent manual
       'canvas_open',
       'tour_publish',
       'confidence_publish',
+      'card_list',
+      'card_publish',
+      'card_config_read',
+      'card_config_save',
+      'card_config_remove',
       'pr_draft_publish',
+      'finish_items_publish',
+      'suggest_task',
+      'withdraw_task_suggestion',
     ]);
     const opened = await mcp.callTool({ name: 'canvas_open', arguments: { view: 'mindmap' } });
     expect(opened.isError).not.toBe(true);
