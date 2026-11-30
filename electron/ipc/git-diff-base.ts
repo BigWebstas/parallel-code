@@ -41,7 +41,12 @@ setInterval(() => {
   }
 }, CACHE_SWEEP_INTERVAL).unref();
 
+// Bumped on invalidation so a read that began earlier (and is still reading branch
+// tips) lands under a retired key rather than being cached as fresh.
+let diffBaseGeneration = 0;
+
 export function invalidateDiffBaseCache(): void {
+  diffBaseGeneration++;
   diffBaseCache.clear();
 }
 
@@ -606,6 +611,7 @@ export async function detectDiffBase(
   head?: string,
   baseBranch?: string,
 ): Promise<PickedMergeBase> {
+  const generation = diffBaseGeneration;
   const branch = baseBranch ?? (await detectMainBranch(repoRoot));
   // Resolve the literal 'HEAD' to its commit SHA so the cache key tracks
   // HEAD movement. Otherwise a cached `{sha:'HEAD', ref:'HEAD'}` (returned
@@ -620,7 +626,14 @@ export async function detectDiffBase(
   // skip ~10 git commands per task every TTL. Without readable tips, the plain TTL.
   const signature = await diffBaseSignature(repoRoot, branch, headRef);
   // Explicit bases enable additional history checks, even for the main branch.
-  const key = JSON.stringify([cacheKey(repoRoot), branch, !!baseBranch, headRef, signature]);
+  const key = JSON.stringify([
+    generation,
+    cacheKey(repoRoot),
+    branch,
+    !!baseBranch,
+    headRef,
+    signature,
+  ]);
   const base = await cachedLookup(
     diffBaseCache,
     key,

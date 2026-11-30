@@ -273,7 +273,7 @@ export async function getChangedFiles(
   baseBranch?: string,
 ): Promise<ChangedFile[]> {
   // Started first so the status launch overlaps the diff-base work and the diff.
-  const snapshotPromise = readStatusSnapshot(worktreePath).catch(() => null);
+  const snapshotPromise = readStatusSnapshot(worktreePath, 'all').catch(() => null);
   const headHash = await pinHead(worktreePath);
 
   // Use the picked merge-base as the stats anchor so the file list matches
@@ -776,9 +776,13 @@ const statusInFlight = new Map<string, Promise<StatusSnapshot>>();
  * index.lock while agents run git in the same worktree; `--no-ahead-behind`
  * skips the upstream count nobody reads.
  */
-function readStatusSnapshot(worktreePath: string, forTaskClose = false): Promise<StatusSnapshot> {
-  // Closing a task needs its own view of untracked files and submodules.
-  const key = forTaskClose ? `${cacheKey(worktreePath)}\0close` : cacheKey(worktreePath);
+type StatusMode = 'all' | 'config' | 'close';
+
+function readStatusSnapshot(worktreePath: string, mode: StatusMode): Promise<StatusSnapshot> {
+  // Each mode asks git something different, so each gets its own in-flight read:
+  // `all` lists every untracked file, `config` honors the user's git settings
+  // (routine polling), `close` also sees submodule edits (closing a task).
+  const key = mode === 'all' ? cacheKey(worktreePath) : `${cacheKey(worktreePath)}\0${mode}`;
   const running = statusInFlight.get(key);
   if (running) return running;
   const promise = exec(
@@ -789,9 +793,11 @@ function readStatusSnapshot(worktreePath: string, forTaskClose = false): Promise
       '--porcelain=v2',
       '--branch',
       '--no-ahead-behind',
-      ...(forTaskClose
+      ...(mode === 'close'
         ? ['--untracked-files=normal', '--ignore-submodules=none']
-        : ['--untracked-files=all']),
+        : mode === 'all'
+          ? ['--untracked-files=all']
+          : []),
       '-z',
     ],
     { cwd: worktreePath, maxBuffer: MAX_BUFFER },
@@ -812,7 +818,7 @@ export async function getWorktreeStatus(
   }
   let snapshot: StatusSnapshot;
   try {
-    snapshot = await readStatusSnapshot(worktreePath, forTaskClose);
+    snapshot = await readStatusSnapshot(worktreePath, forTaskClose ? 'close' : 'config');
   } catch {
     // Worktree removed between existsSync and exec (race condition)
     return UNREADABLE_WORKTREE_STATUS;

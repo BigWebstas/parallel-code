@@ -1681,7 +1681,6 @@ let isRefreshingAll = false;
  *  interval, and starting another on top is exactly how the process pile-up
  *  happens. Overdue ticks simply skip — the running sweep covers them. */
 export async function refreshAllTaskGitStatus(): Promise<void> {
-  if (!isWindowVisible()) return;
   if (isRefreshingAll) return;
   isRefreshingAll = true;
   try {
