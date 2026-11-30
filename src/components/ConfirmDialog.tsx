@@ -6,6 +6,8 @@ import { theme } from '../lib/theme';
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
+  /** Shown before the title, e.g. the mark of the service the dialog hands work to. */
+  titleIcon?: JSX.Element;
   message: string | JSX.Element;
   confirmLabel?: string;
   /** Shown before the confirm label; the loading spinner takes its place. */
@@ -14,8 +16,15 @@ interface ConfirmDialogProps {
   confirmLoading?: boolean;
   danger?: boolean;
   confirmDisabled?: boolean;
+  /**
+   * Keeps a disabled confirm in the Tab order (aria-disabled), so a typed key
+   * sequence lands on it whether or not the dialog has finished loading.
+   */
+  confirmFocusable?: boolean;
   autoFocusCancel?: boolean;
   width?: string;
+  /** Above the default layer, for a confirmation opened from another dialog such as Settings. */
+  zIndex?: number;
   /** Short text at the start of the footer, e.g. why the confirm button is disabled. */
   footerNote?: string;
   /** Further buttons between Cancel and the confirm button, e.g. an alternative action. */
@@ -52,6 +61,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       open={props.open}
       onClose={props.onCancel}
       width={props.width}
+      zIndex={props.zIndex}
       labelledBy={props.labelledBy ?? generatedTitleId}
       describedBy={props.describedBy}
     >
@@ -63,8 +73,12 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
           'font-size': '17px',
           color: theme.fg,
           'font-weight': '600',
+          display: 'flex',
+          'align-items': 'center',
+          gap: '8px',
         }}
       >
+        {props.titleIcon}
         {props.title}
       </h2>
 
@@ -101,14 +115,18 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         <button
           type="button"
           class={props.danger ? 'btn-danger' : 'btn-primary'}
-          disabled={props.confirmDisabled}
-          onClick={() => props.onConfirm()}
+          disabled={!props.confirmFocusable && props.confirmDisabled}
+          aria-disabled={props.confirmFocusable ? !!props.confirmDisabled : undefined}
+          onClick={() => {
+            if (!props.confirmDisabled) props.onConfirm();
+          }}
           style={{ gap: '8px' }}
+          title={props.confirmLabel}
         >
           <Show when={props.confirmLoading} fallback={props.confirmIcon}>
             <span class="inline-spinner" aria-hidden="true" />
           </Show>
-          {props.confirmLabel ?? 'Confirm'}
+          <span class="dialog-footer-label">{props.confirmLabel ?? 'Confirm'}</span>
         </button>
       </DialogFooter>
     </Dialog>

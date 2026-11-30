@@ -15,10 +15,15 @@ import {
   CANVAS_INSTRUCTIONS,
   TOUR_TOOLS,
   CONFIDENCE_TOOLS,
+  CARD_TOOLS,
   PR_DRAFT_TOOLS,
+  FINISH_ITEMS_TOOLS,
   GITHUB_LIST_TOOLS,
+  TASK_SUGGESTION_TOOLS,
+  TASK_SUGGESTION_INSTRUCTIONS,
   hasCanvasTools,
   APP_TASK_INSTRUCTIONS,
+  CONFIDENCE_INSTRUCTIONS,
   serverInstructions,
   GITHUB_AGENT_INSTRUCTIONS,
   sessionInstructions,
@@ -35,7 +40,9 @@ describe('selectTools — role-based tool list', () => {
       ...CANVAS_VIEW_TOOLS,
       ...TOUR_TOOLS,
       ...CONFIDENCE_TOOLS,
+      ...CARD_TOOLS,
       ...PR_DRAFT_TOOLS,
+      ...TASK_SUGGESTION_TOOLS,
     ]);
     expect(tools.map((t: ToolDef) => t.name)).toStrictEqual([
       'land_self',
@@ -47,7 +54,14 @@ describe('selectTools — role-based tool list', () => {
       'canvas_open',
       'tour_publish',
       'confidence_publish',
+      'card_list',
+      'card_publish',
+      'card_config_read',
+      'card_config_save',
+      'card_config_remove',
       'pr_draft_publish',
+      'suggest_task',
+      'withdraw_task_suggestion',
     ]);
   });
 
@@ -60,6 +74,7 @@ describe('selectTools — role-based tool list', () => {
       ...CANVAS_VIEW_TOOLS,
       ...TOUR_TOOLS,
       ...CONFIDENCE_TOOLS,
+      ...CARD_TOOLS,
     ]);
   });
 
@@ -158,8 +173,36 @@ it('ordinary canvas sessions advertise only map tools', () => {
     ...CANVAS_VIEW_TOOLS,
     ...TOUR_TOOLS,
     ...CONFIDENCE_TOOLS,
+    ...CARD_TOOLS,
     ...PR_DRAFT_TOOLS,
+    ...FINISH_ITEMS_TOOLS,
+    ...TASK_SUGGESTION_TOOLS,
   ]);
+});
+
+it('offers task suggestions only to sessions with a task panel to show them on', () => {
+  const names = (taskId: string, coordinatorId = '') =>
+    selectTools(taskId, coordinatorId, true).map((tool) => tool.name);
+  expect(names('normal-task')).toContain('suggest_task');
+  expect(names('gh-agent-p1')).not.toContain('suggest_task');
+  expect(names('kanban-agent-p1')).not.toContain('suggest_task');
+  expect(names('doc-agent-p1')).not.toContain('suggest_task');
+  expect(selectTools('', 'coordinator-xyz').map((tool) => tool.name)).not.toContain('suggest_task');
+  expect(
+    serverInstructions({ taskId: 'normal-task', coordinatorId: '', canvasOnly: true }),
+  ).toContain(TASK_SUGGESTION_INSTRUCTIONS);
+  expect(
+    serverInstructions({ taskId: 'gh-agent-p1', coordinatorId: '', canvasOnly: true }),
+  ).not.toContain(TASK_SUGGESTION_INSTRUCTIONS);
+});
+
+it('steers noticed work to suggest_task instead of an independent task', () => {
+  const createTask = selectTools('task', '', false, {
+    profile: 'ordinary',
+    canCreate: true,
+    peers: false,
+  }).find((tool) => tool.name === 'create_task');
+  expect(createTask?.description).toContain('use suggest_task instead');
 });
 
 it('offers github_list_publish only to the GitHub page agent', () => {
@@ -169,11 +212,12 @@ it('offers github_list_publish only to the GitHub page agent', () => {
     ...CANVAS_VIEW_TOOLS,
     ...TOUR_TOOLS,
     ...CONFIDENCE_TOOLS,
+    ...CARD_TOOLS,
     ...GITHUB_LIST_TOOLS,
   ]);
 });
 
-it('gives a page agent only independent task creation besides its page tools', () => {
+it('gives a page agent only independent task creation and worktree import besides its page tools', () => {
   const capabilities = { profile: 'page' as const, canCreate: true, peers: false };
   const tools = selectTools('gh-agent-p1', '', false, capabilities);
   const createTask = tools.find((tool) => tool.name === 'create_task');
@@ -189,9 +233,11 @@ it('gives a page agent only independent task creation besides its page tools', (
       ...CANVAS_VIEW_TOOLS,
       ...TOUR_TOOLS,
       ...CONFIDENCE_TOOLS,
+      ...CARD_TOOLS,
       ...GITHUB_LIST_TOOLS,
     ].map((tool) => tool.name),
     'create_task',
+    'import_worktree',
   ]);
   expect(sessionInstructions(capabilities)).toContain("relation 'independent'");
 });
@@ -277,8 +323,16 @@ describe('session capability tool sets', () => {
     'canvas_open',
     'tour_publish',
     'confidence_publish',
+    'card_list',
+    'card_publish',
+    'card_config_read',
+    'card_config_save',
+    'card_config_remove',
     'pr_draft_publish',
   ];
+  // Only sessions that reach the Finish dialog record loose ends for it.
+  const finish = ['finish_items_publish'];
+  const suggestions = ['suggest_task', 'withdraw_task_suggestion'];
   const supervision = [
     'list_tasks',
     'get_task_status',
@@ -297,8 +351,24 @@ describe('session capability tool sets', () => {
   ) => selectTools('task', '', false, { profile, canCreate, peers }).map((tool) => tool.name);
 
   it('exposes exact ordinary rights separately from agent creation consent', () => {
-    expect(names('ordinary')).toEqual([...canvas, ...supervision]);
-    expect(names('ordinary', true)).toEqual([...canvas, 'create_task', ...supervision]);
+    expect(names('ordinary')).toEqual([...canvas, ...finish, ...suggestions, ...supervision]);
+    expect(names('ordinary', true)).toEqual([
+      ...canvas,
+      ...finish,
+      ...suggestions,
+      'create_task',
+      ...supervision,
+      'import_worktree',
+    ]);
+  });
+
+  it('offers import_worktree to page agents only with creation consent', () => {
+    const page = (canCreate: boolean) =>
+      selectTools('project-page', '', false, { profile: 'page', canCreate, peers: false }).map(
+        (tool) => tool.name,
+      );
+    expect(page(true)).toContain('import_worktree');
+    expect(page(false)).not.toContain('import_worktree');
   });
 
   it('makes ordinary sessions choose between a child and an independent task', () => {
@@ -314,14 +384,53 @@ describe('session capability tool sets', () => {
     });
   });
 
+  it('tells ordinary sessions, not legacy coordinators, that get_task_diff reads peers', () => {
+    const description = (tools: ToolDef[]) =>
+      tools.find((tool) => tool.name === 'get_task_diff')?.description ?? '';
+    const ordinary = description(
+      selectTools('task', '', false, { profile: 'ordinary', canCreate: true, peers: true }),
+    );
+    expect(ordinary).toContain('list_agent_sessions');
+    expect(ordinary).not.toContain('Scoped to your own direct children');
+    expect(description(selectTools('', 'coordinator-xyz'))).not.toContain('peer');
+  });
+
   it('never grants children creation even if a malformed capability requests it', () => {
-    expect(names('child-review', true)).toEqual([...canvas, 'signal_done']);
-    expect(names('child-automatic', true)).toEqual([...canvas, 'land_self', 'signal_done']);
+    expect(names('child-review', true)).toEqual([
+      ...canvas,
+      ...finish,
+      ...suggestions,
+      'signal_done',
+    ]);
+    expect(names('child-automatic', true)).toEqual([
+      ...canvas,
+      ...suggestions,
+      'land_self',
+      'signal_done',
+    ]);
+  });
+
+  it('keeps finish items from sessions that never reach the Finish dialog', () => {
+    // Self-landing children merge through land_self without the dialog.
+    expect(names('child-automatic')).not.toContain('finish_items_publish');
+    // A legacy child launch has no capabilities and may self-land too.
+    expect(selectTools('task-abc', '').map((tool) => tool.name)).not.toContain(
+      'finish_items_publish',
+    );
+    const page = { profile: 'page' as const, canCreate: true, peers: false };
+    expect(selectTools('project-page', '', false, page).map((tool) => tool.name)).not.toContain(
+      'finish_items_publish',
+    );
+    expect(selectTools('gh-agent-p1', '', true).map((tool) => tool.name)).not.toContain(
+      'finish_items_publish',
+    );
   });
 
   it('adds only exact-session held-message tools when enabled', () => {
     expect(names('child-review', false, true)).toEqual([
       ...canvas,
+      ...finish,
+      ...suggestions,
       'signal_done',
       'list_agent_sessions',
       'get_agent_output',
@@ -410,6 +519,26 @@ describe('serverInstructions', () => {
     expect(
       serverInstructions({ taskId: 'task', coordinatorId: '', canvasOnly: true }),
     ).not.toContain(GITHUB_AGENT_INSTRUCTIONS);
+  });
+
+  it('tells task agents to publish ratings, right after the role and app guidance', () => {
+    // Clients defer MCP tool descriptions, so only the instructions reach the agent.
+    // Not held to CLIENT_LIMIT: role and app guidance already fill it for a top-level
+    // task with peers, and current Claude Code delivers instructions well past it.
+    expect(CONFIDENCE_INSTRUCTIONS).toContain('confidence_publish');
+    // Agent cards such as Bottom line stay empty unless the agent learns to fill them.
+    expect(CONFIDENCE_INSTRUCTIONS).toContain('card_list');
+    for (const profile of ['ordinary', 'child-review', 'child-automatic'] as const) {
+      const sessionCapabilities = { profile, canCreate: true, peers: true };
+      const text = serverInstructions({
+        taskId: 'task',
+        coordinatorId: '',
+        canvasOnly: false,
+        sessionCapabilities,
+      });
+      const essential = `${sessionInstructions(sessionCapabilities)}\n\n${APP_TASK_INSTRUCTIONS}`;
+      expect(text.startsWith(`${essential}\n\n${CONFIDENCE_INSTRUCTIONS}`)).toBe(true);
+    }
   });
 
   it('still includes app and canvas guidance', () => {

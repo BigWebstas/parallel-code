@@ -254,6 +254,7 @@ describe('relinkProject session ids', () => {
 describe('updateProject', () => {
   afterEach(() => {
     setStore('projects', []);
+    vi.mocked(invoke).mockReset();
   });
 
   it('clears the configured coverage report path when undefined is provided', () => {
@@ -296,6 +297,55 @@ describe('updateProject', () => {
 
     updateProject('p1', { icon: undefined });
     expect(store.projects[0]?.icon).toBeUndefined();
+  });
+
+  it('hands saved or cleared worktree settings to the main process', () => {
+    setStore('projects', [{ id: 'p1', name: 'Project', path: '/repo', color: 'hsl(0, 70%, 75%)' }]);
+    vi.mocked(invoke).mockResolvedValue(undefined);
+
+    updateProject('p1', { worktreeTeardownScript: 'docker compose down' });
+    expect(invoke).toHaveBeenCalledWith(IPC.SetProjectWorktreeSettings, {
+      projectId: 'p1',
+      teardownScript: 'docker compose down',
+      includes: undefined,
+    });
+
+    updateProject('p1', { worktreeIncludes: [{ name: 'node_modules', mode: 'copy' }] });
+    expect(invoke).toHaveBeenLastCalledWith(IPC.SetProjectWorktreeSettings, {
+      projectId: 'p1',
+      teardownScript: 'docker compose down',
+      includes: [{ name: 'node_modules', mode: 'copy' }],
+    });
+
+    // Whitespace-only is stored as no script, and that is what is pushed.
+    updateProject('p1', { worktreeTeardownScript: '   ' });
+    expect(invoke).toHaveBeenLastCalledWith(IPC.SetProjectWorktreeSettings, {
+      projectId: 'p1',
+      teardownScript: undefined,
+      includes: [{ name: 'node_modules', mode: 'copy' }],
+    });
+  });
+});
+
+describe('updateProject suspend and resume scripts', () => {
+  it('stores them, a blank one as none, and leaves the main process settings alone', () => {
+    setStore('projects', [{ id: 'p1', name: 'Project', path: '/repo', color: 'hsl(0, 70%, 75%)' }]);
+    vi.mocked(invoke).mockClear().mockResolvedValue(undefined);
+
+    updateProject('p1', {
+      worktreeSuspendScript: 'docker compose stop',
+      worktreeResumeScript: 'docker compose start',
+    });
+    expect(store.projects[0]).toMatchObject({
+      worktreeSuspendScript: 'docker compose stop',
+      worktreeResumeScript: 'docker compose start',
+    });
+    // The renderer sends them with each minimize and restore.
+    expect(invoke).not.toHaveBeenCalledWith(IPC.SetProjectWorktreeSettings, expect.anything());
+
+    updateProject('p1', { worktreeSuspendScript: '   ' });
+    expect(store.projects[0].worktreeSuspendScript).toBeUndefined();
+    expect(store.projects[0].worktreeResumeScript).toBe('docker compose start');
   });
 });
 
@@ -384,9 +434,18 @@ it('changes project peer permission only after backend acknowledgment', async ()
   await updateProjectCoordination('consent', true);
   expect(invoke).toHaveBeenLastCalledWith(IPC.DelegationRequest, {
     action: 'projectPolicy',
-    policy: { projectId: 'consent', allowPeerAccess: true },
+    policy: { projectId: 'consent', projectName: 'Consent', allowPeerAccess: true },
   });
   expect(store.projects[0].allowPeerAccess).toBe(true);
+});
+
+it("tells the main process a new project's name, with peer access off", () => {
+  vi.mocked(invoke).mockResolvedValueOnce({});
+  const id = addProject('Shop', '/work/shop-repo', true);
+  expect(invoke).toHaveBeenCalledWith(IPC.DelegationRequest, {
+    action: 'projectPolicy',
+    policy: { projectId: id, projectName: 'Shop', allowPeerAccess: false },
+  });
 });
 
 describe('quick edit projects', () => {

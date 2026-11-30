@@ -3,7 +3,8 @@ import { KanbanPage } from './components/KanbanPage';
 import { TaskBoard } from './components/TaskBoard';
 import { openBesideBoard } from './components/board/TaskStatus';
 import { navigateBoard, navigateBoardTask } from './components/task-board-keys';
-import { openNextAttentionTask, openPreviousAttentionTask } from './components/next-attention-task';
+import { cycleBack, cycleForward } from './components/task-cycle';
+import { TaskCycleList } from './components/TaskCycleList';
 import {
   BoardSidePanelClose,
   BoardSidePanelHandle,
@@ -51,6 +52,8 @@ import { Sidebar } from './components/Sidebar';
 import { TilingLayout } from './components/TilingLayout';
 import { HelpDialog } from './components/HelpDialog';
 import { IdeaDialog, toggleIdeaDialog } from './components/IdeaDialog';
+import { PromptPeek } from './components/PromptPeek';
+import { syncAttentionBadge } from './lib/attention-badge';
 import { TaskSwitcher } from './components/TaskSwitcher';
 import { SettingsDialog } from './components/SettingsDialog';
 import { WorkspaceControls } from './components/WorkspaceControls';
@@ -59,10 +62,13 @@ import { TaskBoardControls } from './components/TaskBoardControls';
 import { FocusModeTaskIndicators } from './components/FocusModeTaskIndicators';
 import { UsageStatusBar } from './components/UsageStatusBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { CardChangeRequest } from './components/cards/CardChangeRequest';
+import { CardsOffer } from './components/cards/CardsOffer';
 import { linkButtonStyle, theme } from './lib/theme';
 import * as log from './lib/log';
 import {
   store,
+  waitingCardChanges,
   loadAgents,
   loadState,
   isStateLoaded,
@@ -112,6 +118,7 @@ import {
 import { toggleGitHubIssues } from './store/github-issues-target';
 import { isGitHubUrl } from './lib/github-url';
 import { isClaudeSessionUrl } from './lib/claude-session-url';
+import { withLinkScheme } from './lib/dropped-link';
 import { getDeepActiveElement } from './lib/dom-focus';
 import { HoldToQuit } from './components/HoldToQuit';
 import type { PersistedWindowState } from './store/types';
@@ -130,6 +137,7 @@ import {
 import { switcherActions } from './lib/switcher-actions';
 import { openItemName } from './store/navigation';
 import { setupAutosave } from './store/autosave';
+import { toggleVisualizations } from './store/visualizations';
 import { buildCustomThemeCss } from './lib/custom-theme';
 import { osIsDark } from './lib/os-appearance';
 import { applyAppearanceMode, markCustomThemesReady, loadCustomThemes } from './store/store';
@@ -147,12 +155,17 @@ import {
   setDocumentComposerDraft,
   setDocumentSelection,
 } from './documents/store';
-import { closeTopCompareForm, dismissPinnedBubbles, setFilesOpen } from './documents/workspace-ui';
+import {
+  closeTopCompareForm,
+  dismissPinnedBubbles,
+  setFilesOpen,
+  stepOutOfDocumentTour,
+} from './documents/workspace-ui';
 import { resetForNewMatch } from './arena/store';
 import { startDesktopNotificationWatcher } from './store/desktopNotifications';
 import { startSuperProductivitySync, startSpOpenListener } from './store/store';
-import { startBackgroundTaskWatcher } from './store/background-tasks';
-import { startTaskBriefWatcher } from './store/task-brief';
+import { isTaskBackgrounded, startBackgroundTaskWatcher } from './store/background-tasks';
+import { startTurnWatcher } from './store/turn-watcher';
 import { showPlanTasks, startKanbanAutomation } from './store/kanban';
 import { startPrChecksSubscription } from './store/pr-checks';
 import { startPrBabysitWatcher } from './store/pr-babysit';
@@ -163,6 +176,8 @@ import { startRemoteStatusSync } from './store/remoteStatusSync';
 import { startAgentHookStatusListener } from './store/agentHookStatus';
 import { applyPlanContent } from './store/canvas';
 import { startBackgroundChecks } from './store/background-checks';
+import { startPreviousTaskTracker } from './store/previous-task';
+import { startTaskVisitTracker } from './store/task-visits';
 import type { PlanContentMessage } from './store/canvas';
 import { CircleCheckIcon, GitHubMarkIcon, SyncIcon } from './components/icons';
 
@@ -171,6 +186,9 @@ const ThinkingSpace = lazy(() =>
 );
 const ArenaOverlay = lazy(() =>
   import('./arena/ArenaOverlay').then((m) => ({ default: m.ArenaOverlay })),
+);
+const VisualizationsOverlay = lazy(() =>
+  import('./viz/VisualizationsOverlay').then((m) => ({ default: m.VisualizationsOverlay })),
 );
 
 const MIN_WINDOW_DIMENSION = 100;
@@ -283,7 +301,7 @@ function App() {
         ?.trim();
       if (firstUrl && isTaskSourceUrl(firstUrl)) return firstUrl;
     }
-    const text = dt.getData('text/plain')?.trim();
+    const text = withLinkScheme(dt.getData('text/plain') ?? '');
     if (text && isTaskSourceUrl(text)) return text;
     return null;
   }
@@ -376,6 +394,8 @@ function App() {
     setWindowState({ ...geometry, maximized });
   };
 
+  syncAttentionBadge();
+
   // Re-derive effective theme whenever OS dark mode or appearance mode/slots change
   createEffect(() => {
     osIsDark(); // reactive dependency
@@ -437,6 +457,8 @@ function App() {
     const stopMCPListeners = initMCPListeners();
     const stopAgentHookStatusListener = startAgentHookStatusListener();
     const stopBackgroundChecks = startBackgroundChecks();
+    const stopPreviousTaskTracker = startPreviousTaskTracker();
+    const stopTaskVisitTracker = startTaskVisitTracker();
     // Listen for plan content pushed from backend plan watcher
     const offPlanContent = window.electron.ipcRenderer.on(IPC.PlanContent, (data: unknown) => {
       if (!data || typeof data !== 'object') return;
@@ -645,10 +667,13 @@ function App() {
     startUsagePolling();
 
     const stopNotificationWatcher = startDesktopNotificationWatcher(windowFocused);
-    const stopSuperProductivitySync = startSuperProductivitySync(windowFocused);
+    const stopSuperProductivitySync = startSuperProductivitySync(
+      windowFocused,
+      (taskId) => !!store.tasks[taskId]?.collapsed || isTaskBackgrounded(taskId),
+    );
     const stopSpOpenListener = startSpOpenListener();
     const stopBackgroundTaskWatcher = startBackgroundTaskWatcher();
-    const stopTaskBriefWatcher = startTaskBriefWatcher();
+    const stopTurnWatcher = startTurnWatcher();
     const stopKanbanAutomation = startKanbanAutomation();
     const stopPrChecksSubscription = startPrChecksSubscription();
     const stopPrBabysitWatcher = startPrBabysitWatcher();
@@ -667,7 +692,7 @@ function App() {
       ) {
         return;
       }
-      const text = e.clipboardData?.getData('text/plain')?.trim();
+      const text = withLinkScheme(e.clipboardData?.getData('text/plain') ?? '');
       if (text && isTaskSourceUrl(text)) {
         e.preventDefault();
         setNewTaskDropUrl(text);
@@ -808,8 +833,8 @@ function App() {
       },
       toggleBoardView: () => withViewTransition(toggleBoardView),
       toggleGitHubIssues: () => toggleGitHubIssues(),
-      openNextAttentionTask: () => openNextAttentionTask(),
-      openPreviousAttentionTask: () => openPreviousAttentionTask(),
+      openNextAttentionTask: (e) => cycleForward(e),
+      openPreviousTask: () => cycleBack(),
       switchDocument: () => {
         if (store.activeDocumentProjectId && isDocumentAgentTaskId(store.activeTaskId))
           setFilesOpen(true);
@@ -823,13 +848,19 @@ function App() {
           closeArena();
           return;
         }
+        if (store.showVisualizations) {
+          toggleVisualizations(false);
+          return;
+        }
         if (store.activeDocumentProjectId && isDocumentAgentTaskId(store.activeTaskId)) {
-          // A pinned note covers the prose and goes first. Then an inline
+          // A pinned note covers the prose and goes first. Then a tour on the
+          // document, one step out per press. Then an inline
           // proposal review, left undecided (its open refine form first).
           // Then the composer, up with a passage or with a draft opened from
           // the toolbar or a note. Escape never closes the workspace itself: it is a full
           // view, and a stray press would throw away the reading position.
           if (dismissPinnedBubbles()) return;
+          if (stepOutOfDocumentTour()) return;
           if (inlineReview()) {
             if (!closeTopCompareForm()) closeDocumentReview();
             return;
@@ -910,7 +941,7 @@ function App() {
       stopSuperProductivitySync();
       stopSpOpenListener();
       stopBackgroundTaskWatcher();
-      stopTaskBriefWatcher();
+      stopTurnWatcher();
       stopKanbanAutomation();
       stopPrChecksSubscription();
       stopPrBabysitWatcher();
@@ -919,6 +950,8 @@ function App() {
       stopRemoteStatusSync();
       stopAgentHookStatusListener();
       stopBackgroundChecks();
+      stopPreviousTaskTracker();
+      stopTaskVisitTracker();
       stopDocumentListeners();
       stopWindowVisibilityTracking();
       offPlanContent();
@@ -1065,6 +1098,22 @@ function App() {
             </button>
           </div>
         </Show>
+        <Show
+          when={
+            !bare() &&
+            store.keybindingMigrationDismissed &&
+            store.cardsOfferPending &&
+            store.showCards &&
+            // An agent's question takes the same place, and it is waiting on the answer.
+            waitingCardChanges().length === 0
+          }
+        >
+          <CardsOffer />
+        </Show>
+        {/* Waits for the shortcut notice, which sits in the same place, as the offer does. */}
+        <Show when={!bare() && store.keybindingMigrationDismissed}>
+          <CardChangeRequest />
+        </Show>
         <Show when={welcome()}>
           <WelcomeScreen />
         </Show>
@@ -1106,7 +1155,9 @@ function App() {
           <UsageStatusBar />
         </Show>
         <IdeaDialog />
+        <PromptPeek />
         <HelpDialog open={store.showHelpDialog} onClose={() => toggleHelpDialog(false)} />
+        <TaskCycleList />
         <TaskSwitcher
           open={taskSwitcherOpen()}
           onClose={() => setTaskSwitcherOpen(false)}
@@ -1123,6 +1174,9 @@ function App() {
         </Show>
         <Show when={store.showArena}>
           <ArenaOverlay onClose={closeArena} />
+        </Show>
+        <Show when={store.showVisualizations}>
+          <VisualizationsOverlay onClose={() => toggleVisualizations(false)} />
         </Show>
         <Show when={showDropOverlay()}>
           <DropOverlay />

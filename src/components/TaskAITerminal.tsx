@@ -23,7 +23,7 @@ import {
   toggleAITerminalLayout,
 } from '../store/store';
 import { markDirty } from '../lib/terminalFitManager';
-import { isAgentAskingQuestion, isAgentSettled } from '../store/taskStatus';
+import { forgetAgentOutput, isAgentAskingQuestion, isAgentSettled } from '../store/taskStatus';
 import { isAgentSuspended } from '../store/agent-suspend';
 import { warn as logWarn } from '../lib/log';
 import { AgentHandoffComposer } from './AgentHandoffComposer';
@@ -45,6 +45,8 @@ import { editAsDocument } from '../documents/store';
 import { saveState } from '../store/persistence';
 import { registerAction, unregisterAction } from '../store/focus';
 import { ConfirmDialog } from './ConfirmDialog';
+import { CloudHandoffDialog } from './CloudHandoffDialog';
+import { claudeAiActions } from './claude-ai-actions';
 import {
   CloseIcon,
   ColumnsIcon,
@@ -81,7 +83,7 @@ interface TaskAITerminalProps {
   onOpenInSidePanel?: (relativePath: string) => void;
   /** The task's changed files, which links open in the changes dialog. */
   changes?: ChangesLink;
-  onReview?: (path?: string) => void;
+  onReview?: (path?: string, line?: number) => void;
   /** Opens the tour the agent published through `tour_publish`. */
   onOpenTour?: () => void;
 }
@@ -136,8 +138,12 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
   /** Whether leaving the terminal hands its conversation over, rather than
    *  leaving a running CLI behind and opening a separate chat. */
   const terminalHandoff = () => agentViewHandsOff(props.task, firstAgentId(), 'chat');
+  /** Why Chat cannot open in this task at all (Settings, Docker, coordination).
+   *  The button's tooltip says so, and is its description for screen readers;
+   *  an alert would stand until Settings change, or for good, so none shows. */
+  const chatUnavailable = () => agentChatUnavailableReason(props.task);
   const switchBlockedReason = () => {
-    const unavailable = agentChatUnavailableReason(props.task);
+    const unavailable = chatUnavailable();
     if (unavailable) return unavailable;
     if (currentView() === 'chat') {
       const state = store.agents[firstAgentId()]?.chatState;
@@ -157,7 +163,8 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
   // transient: report whichever one holds *now*, so the alert can neither keep
   // asking for something already done nor resurface a reason that has since
   // been replaced by a different one.
-  const viewNotice = () => viewError() || (noticeRequested() ? switchBlockedReason() : '');
+  const viewNotice = () =>
+    viewError() || (noticeRequested() && !chatUnavailable() ? switchBlockedReason() : '');
   // Drop a question whose cost has gone, so a later restart cannot make the
   // dialog reappear for a switch the user asked about minutes ago.
   createEffect(() => {
@@ -170,9 +177,10 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
     if (confirmed) setPendingSwitch(null);
     if (currentView() === mode || switchingView()) return;
     // A disabled button's tooltip is unreachable by keyboard and screen readers,
-    // so the precondition is reported where the handoff errors already appear.
+    // so a precondition is reported where the handoff errors already appear;
+    // Chat being unavailable in this task is not one (see `chatUnavailable`).
     const blocked = switchBlockedReason();
-    setNoticeRequested(!!blocked);
+    setNoticeRequested(!!blocked && !chatUnavailable());
     setViewError('');
     if (blocked) return;
     // Quitting a live CLI is the user's call, and the answer is asked for again
@@ -302,6 +310,7 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
         }
       >
         <InfoBar
+          class="agent-info-bar"
           allowOverflow
           onDblClick={() => {
             const prompt = props.task.lastPrompt;
@@ -338,6 +347,7 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
                       >
                         <button
                           type="button"
+                          class="agent-tab"
                           title={agent()?.def.description ?? agent()?.def.name}
                           aria-pressed={selected()}
                           onClick={(e) => {
@@ -450,8 +460,19 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
                 >
                   <For each={['chat', 'terminal'] as const}>
                     {(mode) => {
+                      const label = mode === 'chat' ? 'Chat' : 'Terminal';
                       const selected = () => currentView() === mode;
                       const blocked = () => !selected() && !!switchBlockedReason();
+                      const title = () => {
+                        if (switchingView()) return 'Switching conversation…';
+                        if (selected()) return `${label} (current view)`;
+                        if (blocked()) return switchBlockedReason();
+                        if (agentViewHandsOff(props.task, firstAgentId(), mode))
+                          return `Continue this conversation in ${label}`;
+                        return mode === 'chat'
+                          ? `Open a separate ${agentName()} chat in this worktree`
+                          : 'Open the terminal conversation';
+                      };
                       return (
                         <button
                           type="button"
@@ -460,25 +481,15 @@ export function TaskAITerminal(props: TaskAITerminalProps) {
                           // Never `disabled`: it would move focus to <body> mid
                           // handoff, and `switchView` already guards re-entry.
                           aria-disabled={blocked() || switchingView()}
-                          title={
-                            // Without this the button announces itself disabled
-                            // mid-handoff while promising that it works.
-                            switchingView()
-                              ? 'Switching conversation…'
-                              : blocked()
-                                ? switchBlockedReason()
-                                : mode === 'chat'
-                                  ? terminalHandoff()
-                                    ? 'Continue this conversation in Chat'
-                                    : `Open a separate ${agentName()} chat in this worktree`
-                                  : 'Open the terminal conversation'
-                          }
+                          classList={{ unavailable: blocked() && !!chatUnavailable() }}
+                          title={title()}
                           onClick={(event) => {
                             event.stopPropagation();
                             void switchView(mode);
                           }}
                         >
                           {mode === 'chat' ? <CommentIcon size={12} /> : <TerminalIcon size={12} />}
+                          <span>{label}</span>
                         </button>
                       );
                     }}
@@ -722,7 +733,7 @@ function AgentTerminalPane(props: {
   onSecondOpinion?: () => void;
   handoffRecipients: { id: string; label: string }[];
   task: Task;
-  onReview?: (path?: string) => void;
+  onReview?: (path?: string, line?: number) => void;
   onOpenTour?: () => void;
   agentId: string;
   canClose: boolean;
@@ -738,10 +749,25 @@ function AgentTerminalPane(props: {
   onTranscriptMarksReady?: (api: TranscriptMarks | undefined) => void;
 }) {
   onCleanup(() => props.onUnmount(props.agentId));
+  onCleanup(() => forgetAgentOutput(props.agentId));
 
   const dockerOverlayLabel = () => getTaskDockerOverlayLabel(props.task.dockerSource);
   const agent = () => store.agents[props.agentId];
   const resumeWithFlags = createResumeWithFlags(() => props.agentId);
+  const [confirmingCloud, setConfirmingCloud] = createSignal(false);
+  // Only the lead agent's pane: Remote Control types into that agent, not the one clicked.
+  const claudeAiPaneActions = () =>
+    props.task.agentIds[0] === props.agentId
+      ? claudeAiActions(
+          props.task,
+          {
+            // The menu closes without refocusing; the CLI's confirmation needs the keyboard.
+            open: () => terminalFocus?.(),
+            confirmCloudHandoff: () => setConfirmingCloud(true),
+          },
+          'terminal',
+        )
+      : [];
   const [terminalOpened, setTerminalOpened] = createSignal(
     untrack(() => !isAgentChat(props.task, props.agentId)),
   );
@@ -808,6 +834,14 @@ function AgentTerminalPane(props: {
         </div>
       </Show>
       <resumeWithFlags.Dialog />
+      <Show when={props.task.agentIds[0] === props.agentId}>
+        <CloudHandoffDialog
+          open={confirmingCloud()}
+          task={props.task}
+          showTask={() => undefined}
+          onDone={() => setConfirmingCloud(false)}
+        />
+      </Show>
       <Show when={agent()}>
         {(a) => (
           <>
@@ -956,7 +990,7 @@ function AgentTerminalPane(props: {
                         props.task.codexChatHandoff
                       ) {
                         const threadId =
-                          code.exit_code === 0 && (!code.signal || code.signal === '0')
+                          code.exit_code === 0 && !code.signal
                             ? codexResumeId(code.last_output.join('\n'))
                             : undefined;
                         // /new and /model in the CLI may change the session or its settings.
@@ -979,7 +1013,9 @@ function AgentTerminalPane(props: {
                         showNotification(
                           'Resume failed. Your existing conversation was not replaced; review the terminal error before retrying.',
                         );
-                      const teleportId = props.task.teleportSessionId;
+                      // Only a named session can be refused: the CLI's picker (no id)
+                      // lists just the sessions of the repo it runs in.
+                      const teleportId = props.task.teleport?.sessionId;
                       const teleportRepo =
                         teleportId && props.task.agentIds[0] === a().id && !a().resumed
                           ? parseTeleportRepoMismatch(code.last_output)
@@ -999,6 +1035,7 @@ function AgentTerminalPane(props: {
                     findBareFile={props.findBareFile}
                     onEditAsDocument={props.onEditAsDocument}
                     paneActions={[
+                      ...claudeAiPaneActions(),
                       {
                         label: 'Resume with flags…',
                         icon: () => <SyncIcon size={14} />,

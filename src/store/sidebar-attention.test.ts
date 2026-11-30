@@ -38,6 +38,8 @@ vi.mock('./task-prs', () => ({
   awaitsOpenPr: (task: Task) => prs.awaiting.has(task.id),
 }));
 vi.mock('./pr-babysit', () => ({ isPrBabysat: () => false }));
+// Its own behaviour is covered in AttentionTray.client.test.tsx.
+vi.mock('./task-visits', () => ({ getTaskChangesSinceVisit: () => [] }));
 
 vi.mock('./taskStatus', () => ({
   getTaskOpenQuestions: (taskId: string) => status.questions.get(taskId) ?? [],
@@ -327,6 +329,8 @@ describe('independent attention reasons', () => {
       sessionInstanceId: 'session',
       taskId: 'task-1',
       name: 'Task',
+      projectId: 'project',
+      projectName: 'Project',
       agentLabel: 'Claude',
       branchName: 'task',
       status: 'running',

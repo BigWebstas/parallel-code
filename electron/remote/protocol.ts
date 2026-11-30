@@ -67,6 +67,7 @@ export const REMOTE_BOARD_LANES = [
   'working',
   'pr',
   'ready',
+  'done',
   'snoozed',
 ] as const;
 export type RemoteBoardLane = (typeof REMOTE_BOARD_LANES)[number];
@@ -116,6 +117,14 @@ export interface RemoteMergeReadiness {
   baseBranch: string;
   branchName: string;
 }
+
+/**
+ * Whether a task can continue in a claude.ai cloud session, with what the phone's
+ * dialog shows: the desktop's default prompt and whether its branch can be pushed first.
+ */
+export type RemoteCloudHandoff =
+  | { available: true; prompt: string; branchName: string; canPush: boolean }
+  | { available: false; reason: string };
 
 /** Metadata attached to a task's remote agent entry. */
 export type RemoteTaskContext = Pick<
@@ -196,8 +205,11 @@ export interface InputResultMessage {
  */
 export interface AddressesMessage {
   type: 'addresses';
+  /** The first of `lan`, kept for phone builds that predate `lan`. */
   wifi: string | null;
   tailscale: string | null;
+  /** Every local-network address, such as Wi-Fi and Ethernet on one desktop. */
+  lan: string[];
 }
 
 export type ServerMessage =

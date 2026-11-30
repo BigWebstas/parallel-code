@@ -11,8 +11,19 @@ import {
   oneWayDiffRange,
   pinHead,
 } from './git-diff-base.js';
-import { parseWorktreeList, safeRealpath, splitContentLines } from './git-worktree.js';
-import type { ChangedFile, CommitInfo, FileDiffResult, WorktreeStatus } from './shared-types.js';
+import {
+  parseWorktreeList,
+  safeRealpath,
+  splitContentLines,
+  worktreePathFor,
+} from './git-worktree.js';
+import type {
+  ChangedFile,
+  CommitInfo,
+  FileDiffResult,
+  ImportableWorktree,
+  WorktreeStatus,
+} from './shared-types.js';
 
 export type { ChangedFile, CommitInfo, FileDiffResult, GitIgnoredEntry } from './shared-types.js';
 export {
@@ -27,12 +38,13 @@ export {
 } from './git-merge.js';
 export {
   createWorktree,
-  detectRepoRoot,
+  detectRepoGitPaths,
   getBranchWorktreePath,
   ensureClaudeSandboxFiles,
-  ensureSandboxExcludes,
+  ensureSandboxExcludesAt,
   ensureSymlinkExcludes,
   ensureWorktreeContainerExclude,
+  ensureWorktreeContainerExcludeAt,
   getSymlinkCandidates,
   isValidSymlinkName,
   refreshWorktreeNodeModules,
@@ -68,10 +80,13 @@ async function isBinaryFile(filePath: string): Promise<boolean> {
 
 // --- Internal helpers ---
 
-function normalizeStatusPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  return trimmed.replace(/^"|"$/g, '').replace(/\\(.)/g, '$1');
+/** Keep control characters and literal quotes on a single Git patch header line. */
+function diffHeaderPath(filePath: string): string {
+  const escaped = filePath.replace(
+    /["\\\n\r\t]/g,
+    (char) => '\\' + char.charCodeAt(0).toString(8).padStart(3, '0'),
+  );
+  return escaped === filePath ? filePath : `"${escaped}"`;
 }
 
 /** Parse combined `git diff --raw --numstat -z` output into status and numstat maps. */
@@ -294,7 +309,7 @@ export async function getChangedFiles(
       cwd: worktreePath,
       maxBuffer: MAX_BUFFER,
     }).catch(() => ({ stdout: '' })),
-    exec('git', ['ls-files', '--others', '--exclude-standard'], {
+    exec('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
       cwd: worktreePath,
       maxBuffer: MAX_BUFFER,
     }).catch(() => ({ stdout: '' })),
@@ -304,8 +319,7 @@ export async function getChangedFiles(
     parseDiffRawNumstat(uncommittedResult.stdout);
 
   const untrackedPaths = new Set<string>();
-  for (const line of untrackedResult.stdout.split('\n')) {
-    const p = normalizeStatusPath(line);
+  for (const p of untrackedResult.stdout.split('\0')) {
     if (p) untrackedPaths.add(p);
   }
 
@@ -340,7 +354,7 @@ async function buildUntrackedPseudoDiffs(worktreePath: string, pathPrefix = ''):
   const parts: string[] = [];
   let stdout = '';
   try {
-    const result = await exec('git', ['ls-files', '--others', '--exclude-standard'], {
+    const result = await exec('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
       cwd: worktreePath,
       maxBuffer: MAX_BUFFER,
     });
@@ -349,27 +363,27 @@ async function buildUntrackedPseudoDiffs(worktreePath: string, pathPrefix = ''):
     return parts;
   }
 
-  for (const line of stdout.split('\n')) {
-    const filePath = normalizeStatusPath(line);
+  for (const filePath of stdout.split('\0')) {
     if (!filePath) continue;
     const fullPath = path.join(worktreePath, filePath);
-    const shownPath = pathPrefix + filePath;
+    const oldPath = diffHeaderPath('a/' + pathPrefix + filePath);
+    const newPath = diffHeaderPath('b/' + pathPrefix + filePath);
     try {
       const stat = await fs.promises.stat(fullPath);
       if (!stat.isFile() || stat.size >= MAX_BUFFER) continue;
       if (await isBinaryFile(fullPath)) {
         parts.push(
-          `diff --git a/${shownPath} b/${shownPath}\nnew file mode 100644\nBinary files /dev/null and b/${shownPath} differ\n`,
+          `diff --git ${oldPath} ${newPath}\nnew file mode 100644\nBinary files /dev/null and ${newPath} differ\n`,
         );
         continue;
       }
       const content = await fs.promises.readFile(fullPath, 'utf8');
       const lines = splitContentLines(content);
       const pseudoLines: string[] = [];
-      pseudoLines.push(`diff --git a/${shownPath} b/${shownPath}`);
+      pseudoLines.push(`diff --git ${oldPath} ${newPath}`);
       pseudoLines.push('new file mode 100644');
       pseudoLines.push('--- /dev/null');
-      pseudoLines.push(`+++ b/${shownPath}`);
+      pseudoLines.push(`+++ ${newPath}`);
       pseudoLines.push(`@@ -0,0 +1,${lines.length} @@`);
       for (const line of lines) {
         pseudoLines.push(`+${line}`);
@@ -388,7 +402,7 @@ async function getUntrackedChangedFiles(
 ): Promise<ChangedFile[]> {
   let stdout = '';
   try {
-    const result = await exec('git', ['ls-files', '--others', '--exclude-standard'], {
+    const result = await exec('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
       cwd: worktreePath,
       maxBuffer: MAX_BUFFER,
     });
@@ -398,8 +412,7 @@ async function getUntrackedChangedFiles(
   }
 
   const files: ChangedFile[] = [];
-  for (const line of stdout.split('\n')) {
-    const p = normalizeStatusPath(line);
+  for (const p of stdout.split('\0')) {
     if (!p || seen.has(p)) continue;
     seen.add(p);
 
@@ -527,6 +540,26 @@ export async function getAllFileDiffsFromBranch(
   } catch {
     return '';
   }
+}
+
+/** Read optional context for a current diff using the exact path reported by Git. */
+export async function readDiffSource(worktreePath: string, filePath: string): Promise<string> {
+  const root = await fs.promises.realpath(worktreePath);
+  const target = path.resolve(root, filePath);
+  const relative = path.relative(root, target);
+  if (
+    !relative ||
+    path.isAbsolute(filePath) ||
+    path.isAbsolute(relative) ||
+    relative.split(path.sep).some((part) => part === '..' || part.toLowerCase() === '.git')
+  )
+    return '';
+
+  // A diff can name a symlink or a file replaced since the diff was collected.
+  if ((await fs.promises.realpath(target)) !== target) return '';
+  const stat = await fs.promises.stat(target);
+  if (!stat.isFile() || stat.size > MAX_BUFFER) return '';
+  return fs.promises.readFile(target, 'utf8');
 }
 
 export async function getFileDiff(
@@ -687,6 +720,7 @@ export function parseStatusV2(out: string): {
 export async function getWorktreeStatus(
   worktreePath: string,
   baseBranch?: string,
+  forTaskClose = false,
 ): Promise<WorktreeStatus> {
   if (!fs.existsSync(worktreePath)) {
     return UNREADABLE_WORKTREE_STATUS;
@@ -700,7 +734,14 @@ export async function getWorktreeStatus(
     // poll; `--no-ahead-behind` skips the upstream count this doesn't use.
     ({ stdout: statusOut } = await exec(
       'git',
-      ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--no-ahead-behind'],
+      [
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v2',
+        '--branch',
+        '--no-ahead-behind',
+        ...(forTaskClose ? ['--untracked-files=normal', '--ignore-submodules=none'] : []),
+      ],
       { cwd: worktreePath, maxBuffer: MAX_BUFFER },
     ));
   } catch {
@@ -729,7 +770,32 @@ export async function getWorktreeStatus(
     /* ignore */
   }
 
+  // Finish and Close need actual branch history. The diff base above can omit
+  // patch-equivalent commits and merges. Use the HEAD from the status snapshot.
+  let hasCommitsAhead: boolean | undefined;
+  if (forTaskClose && resolvedBaseBranch && headSha) {
+    try {
+      const cwd = { cwd: worktreePath };
+      // Finish targets a branch. Git's shorthand lookup can prefer a same-named tag.
+      const { stdout: symbolic } = await exec(
+        'git',
+        ['rev-parse', '--verify', '--symbolic-full-name', resolvedBaseBranch],
+        cwd,
+      );
+      const ref = symbolic.trim();
+      const baseRef =
+        ref.startsWith('refs/heads/') || ref.startsWith('refs/remotes/')
+          ? ref
+          : `refs/heads/${resolvedBaseBranch}`;
+      const { stdout } = await exec('git', ['rev-list', '-1', `${baseRef}..${headSha}`, '--'], cwd);
+      hasCommitsAhead = stdout.trim().length > 0;
+    } catch {
+      // An unresolved base cannot establish that closing is safe.
+    }
+  }
+
   return {
+    ...(hasCommitsAhead !== undefined && { has_commits_ahead: hasCommitsAhead }),
     has_committed_changes: hasCommittedChanges,
     has_uncommitted_changes: hasUncommittedChanges,
     current_branch: currentBranch,
@@ -772,14 +838,7 @@ async function countChangedLines(
   }
 }
 
-export async function listImportableWorktrees(projectRoot: string): Promise<
-  Array<{
-    path: string;
-    branch_name: string;
-    has_committed_changes: boolean;
-    has_uncommitted_changes: boolean;
-  }>
-> {
+export async function listImportableWorktrees(projectRoot: string): Promise<ImportableWorktree[]> {
   if (!(await isGitRepo(projectRoot))) return [];
 
   const projectRealPath = safeRealpath(projectRoot);
@@ -802,6 +861,9 @@ export async function listImportableWorktrees(projectRoot: string): Promise<
           branch_name: entry.branchName ?? '',
           has_committed_changes: status.has_committed_changes,
           has_uncommitted_changes: status.has_uncommitted_changes,
+          app_created:
+            safeRealpath(entry.path) ===
+            safeRealpath(worktreePathFor(projectRoot, entry.branchName ?? '')),
         };
       } catch {
         return null;
@@ -809,16 +871,7 @@ export async function listImportableWorktrees(projectRoot: string): Promise<
     }),
   );
 
-  const filtered = results.filter(
-    (
-      entry,
-    ): entry is {
-      path: string;
-      branch_name: string;
-      has_committed_changes: boolean;
-      has_uncommitted_changes: boolean;
-    } => entry !== null,
-  );
+  const filtered = results.filter((entry): entry is ImportableWorktree => entry !== null);
 
   filtered.sort(
     (a, b) => a.branch_name.localeCompare(b.branch_name) || a.path.localeCompare(b.path),

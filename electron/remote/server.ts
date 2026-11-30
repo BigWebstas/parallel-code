@@ -27,12 +27,14 @@ import {
 } from '../ipc/pty.js';
 import {
   parseClientMessage,
+  type AddressesMessage,
   type ServerMessage,
   type RemoteAgent,
   type RemoteAgentChoice,
   type RemoteAttentionState,
   type RemoteTaskContext,
   type RemoteCloseResult,
+  type RemoteCloudHandoff,
   type RemoteMergeReadiness,
   type RemoteTaskDiff,
 } from './protocol.js';
@@ -51,7 +53,24 @@ import {
   type ConfidencePayload,
 } from '../shared/task-confidence.js';
 import { parseGitHubList, type GitHubCustomList } from '../shared/github-list.js';
+import {
+  CARD_PUBLISH_MAX_BYTES,
+  parseCardPublishRequest,
+  type CardPublishRequest,
+} from '../shared/card-publish.js';
+import {
+  CARD_CONFIG_MAX_BYTES,
+  parseCardConfigChange,
+  type CardConfigChange,
+} from '../shared/card-config.js';
 import { PR_DRAFT_LIMITS, parsePrDraft, type PrDraft } from '../shared/pr-draft.js';
+import { FINISH_ITEMS_LIMITS, parseFinishItems } from '../shared/finish-items.js';
+import {
+  parseTaskSuggestionRequest,
+  TASK_SUGGESTION_LIMITS,
+  type TaskSuggestionRequest,
+  type TaskSuggestionResult,
+} from '../shared/task-suggestion.js';
 import type {
   SessionCaller,
   SessionCapabilities,
@@ -287,11 +306,15 @@ export type MobileTaskRequest = {
   model?: string;
 };
 
-/** Detect available network IPs (WiFi and Tailscale). */
-function getNetworkIps(): { wifi: string | null; tailscale: string | null } {
+/**
+ * Detect available network IPs (WiFi and Tailscale). `lan` lists every local
+ * address: a desktop on Wi-Fi and Ethernet has one per interface, and the phone
+ * needs the others when the one it saved goes away.
+ */
+function getNetworkIps(): { wifi: string | null; tailscale: string | null; lan: string[] } {
   const nets = networkInterfaces();
-  let wifi: string | null = null;
   let tailscale: string | null = null;
+  const lan: string[] = [];
 
   for (const addrs of Object.values(nets)) {
     for (const addr of addrs ?? []) {
@@ -299,12 +322,12 @@ function getNetworkIps(): { wifi: string | null; tailscale: string | null } {
       if (addr.address.startsWith('100.')) {
         tailscale ??= addr.address;
       } else if (!addr.address.startsWith('172.')) {
-        wifi ??= addr.address;
+        lan.push(addr.address);
       }
     }
   }
 
-  return { wifi, tailscale };
+  return { wifi: lan[0] ?? null, tailscale, lan };
 }
 
 /** Build the agent list, deduplicated by taskId (keeps main agent per task). */
@@ -428,8 +451,14 @@ type CanvasOps = Pick<
   | 'openCanvas'
   | 'publishTour'
   | 'publishConfidence'
+  | 'listCards'
+  | 'publishCard'
+  | 'readCardConfig'
+  | 'changeCardConfig'
   | 'publishPrDraft'
+  | 'publishFinishItems'
   | 'publishGitHubList'
+  | 'changeTaskSuggestions'
 >;
 type CanvasRoute =
   | 'mindmaps'
@@ -437,8 +466,12 @@ type CanvasRoute =
   | 'canvas'
   | 'tours'
   | 'confidence'
+  | 'cards'
+  | 'card-config'
   | 'pr-drafts'
-  | 'github-lists';
+  | 'finish-items'
+  | 'github-lists'
+  | 'task-suggestions';
 /** A published tour inlines its own context; the shared parser caps it again. */
 const TOUR_MAX_BODY_BYTES = 256 * 1024;
 /** 100 items with full-length titles and reasons, plus JSON overhead. */
@@ -446,6 +479,8 @@ const GITHUB_LIST_MAX_BODY_BYTES = 1024 * 1024;
 // Several failed jobs at 4,000 log characters each; the chat route allows the same.
 const FIX_CI_MAX_PROMPT_CHARS = 60_000;
 const FIX_CI_MAX_BODY_BYTES = 256 * 1024;
+// The cloud prompt becomes one argv entry; Windows caps a whole command line near 32k characters.
+const CLOUD_MAX_PROMPT_CHARS = 8_000;
 const CANVAS_MAX_IN_FLIGHT = 4;
 // The renderer reports failures as plain messages; 409 tells the agent to read again, 400 to fix its input.
 const CANVAS_CONFLICT =
@@ -492,12 +527,46 @@ async function canvasRequest(
     await ops.publishConfidence(taskId, payload);
     return { ok: true, scores: payload.scores.length };
   }
+  if (route === 'cards') {
+    if (req.method === 'GET') {
+      if (!ops.listCards) throw httpError(503, 'Cards unavailable');
+      return ops.listCards(taskId);
+    }
+    if (!ops.publishCard) throw httpError(503, 'Cards unavailable');
+    const request = parseCardPublishRequest(await readJsonBody(req, CARD_PUBLISH_MAX_BYTES));
+    await ops.publishCard(taskId, request);
+    return { ok: true, card: request.card };
+  }
+  if (route === 'card-config') {
+    if (req.method === 'GET') {
+      if (!ops.readCardConfig) throw httpError(503, 'Cards unavailable');
+      return ops.readCardConfig(taskId);
+    }
+    if (!ops.changeCardConfig) throw httpError(503, 'Cards unavailable');
+    const change = parseCardConfigChange(await readJsonBody(req, CARD_CONFIG_MAX_BYTES));
+    return ops.changeCardConfig(taskId, change);
+  }
   if (route === 'pr-drafts') {
     if (req.method !== 'POST') throw httpError(405, 'Method not allowed');
     if (!ops.publishPrDraft) throw httpError(503, 'Pull request drafts unavailable');
     const draft = parsePrDraft(await readJsonBody(req, PR_DRAFT_LIMITS.payloadBytes));
     await ops.publishPrDraft(taskId, draft);
     return { ok: true, title: draft.title };
+  }
+  if (route === 'finish-items') {
+    if (req.method !== 'POST') throw httpError(405, 'Method not allowed');
+    if (!ops.publishFinishItems) throw httpError(503, 'Finish items unavailable');
+    const items = parseFinishItems(await readJsonBody(req, FINISH_ITEMS_LIMITS.payloadBytes));
+    await ops.publishFinishItems(taskId, items);
+    return { ok: true, items: items.length };
+  }
+  if (route === 'task-suggestions') {
+    if (req.method !== 'POST') throw httpError(405, 'Method not allowed');
+    if (!ops.changeTaskSuggestions) throw httpError(503, 'Task suggestions unavailable');
+    const request = parseTaskSuggestionRequest(
+      await readJsonBody(req, TASK_SUGGESTION_LIMITS.payloadBytes),
+    );
+    return ops.changeTaskSuggestions(taskId, request);
   }
   if (route === 'github-lists') {
     if (req.method !== 'POST') throw httpError(405, 'Method not allowed');
@@ -1042,8 +1111,23 @@ export function startRemoteServer(opts: {
   publishTour?: (taskId: string, payload: AgentTourPayload) => Promise<unknown>;
   /** Show a confidence rating the agent published for its own task (renderer-backed). */
   publishConfidence?: (taskId: string, payload: ConfidencePayload) => Promise<unknown>;
+  /** List the cards the agent may fill on its own task (renderer-backed). */
+  listCards?: (taskId: string) => Promise<unknown>;
+  /** Replace a card's values with what the agent published for its own task (renderer-backed). */
+  publishCard?: (taskId: string, request: CardPublishRequest) => Promise<unknown>;
+  /** Read every card definition for an agent that edits them (renderer-backed). */
+  readCardConfig?: (taskId: string) => Promise<unknown>;
+  /** Save or remove a card definition for an agent; some changes wait for the user (renderer-backed). */
+  changeCardConfig?: (taskId: string, change: CardConfigChange) => Promise<unknown>;
   /** Fill the Create pull request dialog with a draft the agent wrote for its own task (renderer-backed). */
   publishPrDraft?: (taskId: string, draft: PrDraft) => Promise<unknown>;
+  /** Store the loose ends the agent recorded for its own task's Finish dialog (renderer-backed). */
+  publishFinishItems?: (taskId: string, items: string[]) => Promise<unknown>;
+  /** Queue or withdraw a separate task the agent suggests from its own task (renderer-backed). */
+  changeTaskSuggestions?: (
+    taskId: string,
+    request: TaskSuggestionRequest,
+  ) => Promise<TaskSuggestionResult>;
   /** Show an issue list the agent ordered and grouped on its project's GitHub page. */
   publishGitHubList?: (taskId: string, list: GitHubCustomList) => Promise<unknown>;
   /** Read a task's notes (renderer-backed). */
@@ -1054,6 +1138,10 @@ export function startRemoteServer(opts: {
   getFixCiPrompt?: (taskId: string) => Promise<string | null>;
   /** Send a phone-reviewed Fix CI prompt to the task's agent (renderer-backed). */
   sendFixCiPrompt?: (taskId: string, prompt: string) => Promise<void>;
+  /** Whether a task can continue in a cloud session, with its default prompt (renderer-backed). */
+  getCloudHandoff?: (taskId: string) => Promise<RemoteCloudHandoff>;
+  /** Optionally push, then start a cloud session for a paired phone (renderer-backed). */
+  startCloudHandoff?: (req: { taskId: string; prompt: string; push: boolean }) => Promise<void>;
   /** Merge a task on behalf of a paired phone (renderer-backed). */
   mergeTaskFromMobile?: (req: {
     taskId: string;
@@ -1363,7 +1451,7 @@ export function startRemoteServer(opts: {
       };
 
       const mapMatch = url.pathname.match(
-        /^\/api\/(mindmaps|reasoning|canvas|tours|confidence|pr-drafts|github-lists)\/([^/]+)$/,
+        /^\/api\/(mindmaps|reasoning|canvas|tours|confidence|cards|card-config|pr-drafts|finish-items|github-lists|task-suggestions)\/([^/]+)$/,
       );
       if (mapMatch) {
         const route = mapMatch[1] as CanvasRoute;
@@ -1851,6 +1939,53 @@ export function startRemoteServer(opts: {
             )
               return jsonEnd(400, { error: 'prompt must be a non-empty string' });
             return sendFixCiPrompt(taskId, body.prompt).then(
+              () => jsonEnd(200, { ok: true }),
+              (err: unknown) => jsonEnd(500, { error: String(err) }),
+            );
+          })
+          .catch(() => jsonEnd(400, { error: 'bad request' }));
+        return;
+      }
+
+      // --- Paired-mobile cloud handoff ---
+      // GET says whether the task can continue on claude.ai, with the desktop's
+      // default prompt; POST optionally pushes the branch, then starts the session
+      // in a desktop terminal. Paired only: it pushes and launches a program.
+      const cloudMatch = url.pathname.match(/^\/api\/mobile\/tasks\/([^/]+)\/cloud$/);
+      if (cloudMatch) {
+        if (tokenClass !== 'paired') return jsonEnd(403, { error: 'forbidden' });
+        if (req.method !== 'GET' && req.method !== 'POST')
+          return jsonEnd(405, { error: 'method not allowed' });
+        const getCloudHandoff = opts.getCloudHandoff;
+        const startCloudHandoff = opts.startCloudHandoff;
+        if (!getCloudHandoff || !startCloudHandoff)
+          return jsonEnd(503, { error: 'cloud handoff unavailable' });
+        let taskId: string;
+        try {
+          taskId = decodeURIComponent(cloudMatch[1]);
+        } catch {
+          return jsonEnd(400, { error: 'invalid task id' });
+        }
+        if (taskId === '__proto__' || taskId === 'constructor' || taskId === 'prototype') {
+          return jsonEnd(400, { error: 'invalid task id' });
+        }
+        if (req.method === 'GET') {
+          getCloudHandoff(taskId)
+            .then((result) => jsonEnd(200, result))
+            .catch((err) => jsonEnd(500, { error: String(err) }));
+          return;
+        }
+        readJsonBody(req)
+          .then((body) => {
+            if (
+              typeof body.prompt !== 'string' ||
+              !body.prompt.trim() ||
+              body.prompt.length > CLOUD_MAX_PROMPT_CHARS
+            )
+              return jsonEnd(400, { error: 'prompt must be a non-empty string' });
+            if (typeof body.push !== 'boolean')
+              return jsonEnd(400, { error: 'push must be a boolean' });
+            return startCloudHandoff({ taskId, prompt: body.prompt, push: body.push }).then(
               () => jsonEnd(200, { ok: true }),
               (err: unknown) => jsonEnd(500, { error: String(err) }),
             );
@@ -2554,11 +2689,15 @@ export function startRemoteServer(opts: {
   // Coordinator token never leaves the main process.
   const url = `http://${primaryIp}:${opts.port}?token=${mobileToken}`;
   /** Re-detects IPs each call so newly connected interfaces (e.g. Tailscale) are picked up. */
-  function networkBaseUrls(): { wifi: string | null; tailscale: string | null } {
+  function networkBaseUrls(): Omit<AddressesMessage, 'type'> {
     const cur = getNetworkIps();
     // result.port, not opts.port: it holds the bound port when opts.port is 0.
-    const base = (ip: string | null) => (ip ? `http://${ip}:${result.port}` : null);
-    return { wifi: base(cur.wifi), tailscale: base(cur.tailscale) };
+    const base = (ip: string) => `http://${ip}:${result.port}`;
+    return {
+      wifi: cur.wifi && base(cur.wifi),
+      tailscale: cur.tailscale && base(cur.tailscale),
+      lan: cur.lan.map(base),
+    };
   }
 
   const result: RemoteServer = {
