@@ -10,11 +10,24 @@ vi.mock('./live-snapshot', () => ({
   liveVizSnapshot: () => ({ version: 1, projects: [], tasks: [] }),
 }));
 vi.mock('./star-map.html?raw', () => ({ default: '<p>stars</p>' }));
+vi.mock('./skyline.html?raw', () => ({ default: '<p>city</p>' }));
+vi.mock('./garden.html?raw', () => ({ default: '<p>garden</p>' }));
+vi.mock('./village.html?raw', () => ({ default: '<p>village</p>' }));
 vi.mock('../store/notification', () => ({ showNotification }));
+// Task t1's agent waits on a question, in a chat: its cards need no terminal to read.
+vi.mock('../store/taskStatus', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../store/taskStatus')>()),
+  getTaskOpenQuestion: (taskId: string) => (taskId === 't1' ? { agentId: 'a1', since: 0 } : null),
+}));
+vi.mock('../store/agent-chat', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../store/agent-chat')>()),
+  isAgentChat: () => true,
+}));
 
-import { initShortcuts, registerShortcut } from '../lib/shortcuts';
+import { initShortcuts, matchesGlobalShortcut, registerShortcut } from '../lib/shortcuts';
 import { setStore, store } from '../store/core';
 import { openVisualizationsStopped, saveVisualization } from '../store/visualizations';
+import { openVizAnswer, vizAnswer } from './answer-state';
 import { VisualizationsOverlay } from './VisualizationsOverlay';
 
 // SHA-256 of "<p>farm</p>", from `printf '<p>farm</p>' | sha256sum`.
@@ -42,6 +55,19 @@ function importFile(name: string, text: string): void {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+/** A task shown beside the page, and in it a terminal's input, as the app's workspace has. */
+function showTaskBeside(): HTMLTextAreaElement {
+  setStore({ tasks: { t1: { id: 't1' } } as never, activeTaskId: 't1', vizSidePanel: true });
+  const workspace = document.createElement('div');
+  workspace.className = 'task-workspace viz-side-panel';
+  const terminal = document.createElement('textarea');
+  workspace.append(terminal);
+  document.body.append(workspace);
+  return terminal;
+}
+
+const sideTab = () => document.querySelector<HTMLButtonElement>('[aria-label="Close side panel"]');
+
 /** Stands in for the page inside the frame saying something to the app. */
 function fromFrame(data: unknown): void {
   const event = new MessageEvent('message', { data });
@@ -60,7 +86,12 @@ beforeEach(() => {
   ) {
     return name === 'srcdoc' ? '' : getAttribute.call(this, name);
   });
-  setStore({ visualizations: [], activeVisualizationId: null, showVisualizations: true });
+  setStore({
+    visualizations: [],
+    activeVisualizationId: null,
+    showVisualizations: true,
+    vizSidePanel: false,
+  });
 });
 
 afterEach(() => {
@@ -70,11 +101,11 @@ afterEach(() => {
 });
 
 describe('Visualizations view', () => {
-  it('offers the built-in star map first, then the user’s own pages', () => {
+  it('offers the built-in pages first, the star map leading, then the user’s own pages', () => {
     setStore('visualizations', [farm]);
     mount();
     const options = [...document.querySelectorAll('option')].map((o) => o.textContent);
-    expect(options).toEqual(['Star map', 'Farm']);
+    expect(options).toEqual(['Star map', 'Star map 3D', 'Skyline', 'Garden', 'Village', 'Farm']);
     expect(frame().title).toBe('Star map');
     expect(frame().contentWindow).not.toBeNull();
     expect(frame().getAttribute('sandbox')).toBe('allow-scripts allow-forms');
@@ -132,6 +163,30 @@ describe('Visualizations view', () => {
     [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove')[1].click();
     expect(store.visualizations).toEqual([]);
     expect(frame().title).toBe('Star map');
+  });
+
+  it('restyles a running page’s cards when the app’s theme changes', async () => {
+    mount();
+    const post = vi.spyOn(frame().contentWindow as Window, 'postMessage');
+    fromFrame({ pcViz: 1, type: 'ready' });
+    const root = document.documentElement;
+    try {
+      // As the app applies a theme: its variables on the root, then the look named.
+      root.style.setProperty('--warning', '#123456');
+      root.dataset.look = 'test-look';
+      await vi.waitFor(() =>
+        expect(post).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'style',
+            css: expect.stringContaining('--pc-needs-you: #123456;'),
+          }),
+          '*',
+        ),
+      );
+    } finally {
+      root.style.removeProperty('--warning');
+      delete root.dataset.look;
+    }
   });
 
   it('lets the built-in page act on agents without asking', async () => {
@@ -242,11 +297,113 @@ describe('Visualizations view', () => {
     expect(frame().title).toBe('Farm');
   });
 
+  it('hands Build with an agent to a new task, named from its prompt rather than a stock name', () => {
+    setStore({
+      projects: [{ id: 'p1', name: 'Shop', path: '/shop' }],
+      showNewTaskPanel: false,
+      newTaskPrefillPrompt: null,
+    } as never);
+    mount();
+    button('Build with an agent')?.click();
+    expect(store.showVisualizations).toBe(false);
+    expect(store.showNewTaskPanel).toBe(true);
+    expect(store.newTaskPrefillPrompt).toMatchObject({ name: '', projectId: null });
+    expect(store.newTaskPrefillPrompt?.prompt).toMatch(/^Build a visualization for Parallel Code/);
+  });
+
+  it('shows a task draft that is already open, rather than filling it with the instructions', () => {
+    const draft = { prompt: 'Half typed', projectId: 'p1' };
+    setStore({
+      projects: [{ id: 'p1', name: 'Shop', path: '/shop' }],
+      showNewTaskPanel: true,
+      newTaskPrefillPrompt: draft,
+    } as never);
+    mount();
+    button('Build with an agent')?.click();
+    expect(store.showVisualizations).toBe(false);
+    expect(store.newTaskPrefillPrompt).toEqual(draft);
+    expect(showNotification).toHaveBeenCalledWith(
+      'Finish or dismiss your open task draft before starting another',
+    );
+  });
+
   it('closes when the page passes on an Escape press, and from its Close button', () => {
     mount();
     fromFrame({ pcViz: 1, type: 'close' });
     button('Close')?.click();
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes an answer panel before itself, and with the page that opened it', async () => {
+    setStore('visualizations', [farm]);
+    mount();
+    const answerPanel = () => document.querySelector('.viz-answer');
+    openVizAnswer('t1');
+    await vi.waitFor(() => expect(answerPanel()).not.toBeNull());
+    fromFrame({ pcViz: 1, type: 'close' });
+    await vi.waitFor(() => expect(answerPanel()).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
+    fromFrame({ pcViz: 1, type: 'close' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    openVizAnswer('t1');
+    await vi.waitFor(() => expect(answerPanel()).not.toBeNull());
+    const select = document.querySelector('select') as HTMLSelectElement;
+    select.value = 'v1';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(answerPanel()).toBeNull();
+    expect(vizAnswer()).toBeNull();
+  });
+
+  it('closes the task beside the page before itself, on Escape in the page and from its tab', () => {
+    showTaskBeside();
+    mount();
+    const overlay = document.querySelector('.viz-overlay');
+    expect(overlay?.classList.contains('has-side-panel')).toBe(true);
+    // Not modal: the task beside it is for use.
+    expect(overlay?.getAttribute('aria-modal')).toBeNull();
+    fromFrame({ pcViz: 1, type: 'close' });
+    expect(store.vizSidePanel).toBe(false);
+    expect(sideTab()).toBeNull();
+    expect(overlay?.getAttribute('aria-modal')).toBe('true');
+    expect(onClose).not.toHaveBeenCalled();
+
+    setStore('vizSidePanel', true);
+    sideTab()?.click();
+    expect(store.vizSidePanel).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    fromFrame({ pcViz: 1, type: 'close' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the task beside it keep focus and its keys, and takes focus back when it goes', () => {
+    const terminal = showTaskBeside();
+    const behind = vi.fn();
+    const off = [
+      initShortcuts(),
+      registerShortcut({ key: 'F9', modifiers: {}, global: true, handler: behind }),
+      registerShortcut({ key: 'Escape', modifiers: {}, dialogSafe: true, handler: vi.fn() }),
+    ];
+    const escape = () => new KeyboardEvent('keydown', { key: 'Escape' });
+    try {
+      mount();
+      terminal.focus();
+      expect(document.activeElement).toBe(terminal);
+      // As in the workspace: the app's shortcuts work, and Escape is the agent's.
+      terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'F9', bubbles: true }));
+      expect(behind).toHaveBeenCalledTimes(1);
+      expect(matchesGlobalShortcut(escape())).toBe(false);
+
+      // Its task closed: focus must not stay in a terminal the view now covers.
+      setStore('activeTaskId', null);
+      expect(document.activeElement).toBe(frame());
+      expect(matchesGlobalShortcut(escape())).toBe(true);
+      // Nor does the next task that becomes active dock unasked.
+      setStore('activeTaskId', 't1');
+      expect(document.querySelector('.viz-overlay.has-side-panel')).toBeNull();
+    } finally {
+      off.forEach((stop) => stop());
+    }
   });
 
   it('holds back app shortcuts that would act on the workspace behind it', () => {

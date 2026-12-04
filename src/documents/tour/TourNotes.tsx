@@ -3,14 +3,33 @@ import { CheckIcon, CopyIcon } from '../../components/icons';
 import { errMessage } from '../../lib/log';
 import { showNotification } from '../../store/notification';
 import type { DocTour } from './create-doc-tour';
-import type { TourNoteKind } from './tour-notes';
+import { raisedBy, type TourNote, type TourNoteKind, type TourNoteOrigin } from './tour-notes';
 import { questionLabel } from './TourStop';
 
 const KIND_LABELS: Record<TourNoteKind, string> = {
+  outdated: 'Out of date',
   missing: 'Not in the doc',
   elsewhere: 'Answered elsewhere',
   unclear: 'Unclear',
 };
+
+const RAISED_BY: Record<TourNoteOrigin, string> = {
+  guide: 'Raised by the guide',
+  question: 'Raised by your question',
+  reader: 'Raised by you',
+};
+
+/** What a note is about, in the reader's words where it has them. */
+function noteText(note: TourNote): string {
+  if (note.kind === 'outdated') return `“${note.quote ?? ''}”`;
+  return note.question === undefined ? note.claim : questionLabel(note.question);
+}
+
+/** Who raised a note, under which heading, and whether on a tour before this one. */
+function origin(note: TourNote): string {
+  const under = note.heading ? ` · under “${note.heading}”` : '';
+  return `${RAISED_BY[raisedBy(note)]}${under}${note.earlier ? ' · from an earlier tour' : ''}`;
+}
 
 /** How long "Copied" stands in for the button's label. */
 const COPIED_MS = 1500;
@@ -24,6 +43,16 @@ export function TourNotes(props: {
   onImprove: (brief: string) => void;
 }): JSX.Element {
   const [copied, setCopied] = createSignal(false);
+  /** What the check against the code came to, where the notes do not already show it. */
+  const checked = (): string => {
+    if (!props.tour.codeChecked()) return '';
+    const leftOut = props.tour.unconfirmed();
+    // Said in place of "nothing found": the guide did find something, and it did not hold up.
+    if (leftOut > 0)
+      return `Checked against the code. Findings that could not be confirmed, and so are not shown: ${leftOut}.`;
+    const found = props.tour.notes().some((note) => note.kind === 'outdated');
+    return found ? '' : 'Checked against the code: nothing out of date found.';
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => clearTimeout(timer));
 
@@ -42,6 +71,9 @@ export function TourNotes(props: {
   return (
     <>
       <h2 class="doc-tour-title">Notes for the doc</h2>
+      <Show when={checked()}>
+        <p class="doc-tour-origin">{checked()}</p>
+      </Show>
       <Show
         when={props.tour.notes().length > 0}
         fallback={
@@ -64,10 +96,20 @@ export function TourNotes(props: {
                     <span class="doc-tour-kind" data-kind={note.kind}>
                       {KIND_LABELS[note.kind]}
                     </span>
-                    {note.question === undefined ? note.claim : questionLabel(note.question)}
-                    <Show when={note.heading}>
-                      <span class="doc-tour-under">Under “{note.heading}”</span>
+                    {noteText(note)}
+                    <Show when={note.cite}>
+                      {(cite) => (
+                        <span class="doc-tour-under">
+                          {note.kind === 'outdated'
+                            ? `The code says: ${note.claim} `
+                            : 'Answered from the code: '}
+                          <code>
+                            {cite().filePath}:{cite().line}
+                          </code>
+                        </span>
+                      )}
                     </Show>
+                    <span class="doc-tour-under">{origin(note)}</span>
                   </span>
                 </label>
               </li>

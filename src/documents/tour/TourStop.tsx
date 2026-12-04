@@ -1,10 +1,13 @@
 import { For, Show, createSignal, onMount, type JSX } from 'solid-js';
 import { ChevronLeftIcon, ChevronRightIcon, SendIcon } from '../../components/icons';
+import { TourRefs } from '../../components/understanding/TourCard';
 import { renderInlineMarkdown } from '../../lib/inline-markdown';
 import { createHighlightedMarkdown } from '../../lib/marked-shiki';
 import { questionPoint, type TourNode } from '../../lib/tour-tree';
 import { GO_DEEPER_QUESTION } from '../../lib/understanding-prompt';
+import type { PushToTalk } from '../../voice/create-push-to-talk';
 import type { DocTour } from './create-doc-tour';
+import { MicButton } from './TourVoice';
 import { answerGroups, partsOfQuestion } from './tour-notes';
 
 const ASK_LIMITS = {
@@ -29,6 +32,8 @@ export function AskField(props: {
   onAsk: (question: string) => void;
   /** Takes the focus as it appears, where asking is all its card is for. */
   autofocus?: boolean;
+  /** Asking by voice, beside Send; absent while voice tours are off. */
+  talk?: PushToTalk;
 }): JSX.Element {
   const [text, setText] = createSignal('');
   let field: HTMLInputElement | undefined;
@@ -51,6 +56,7 @@ export function AskField(props: {
         aria-label={props.placeholder}
         onInput={(event) => setText(event.currentTarget.value)}
       />
+      <Show when={props.talk}>{(talk) => <MicButton talk={talk()} />}</Show>
       <button type="submit" aria-label="Send question" title="Send" disabled={!text().trim()}>
         <SendIcon size={13} />
       </button>
@@ -107,10 +113,16 @@ function StopCard(props: { node: TourNode }): JSX.Element {
   );
 }
 
-/** Where the card stands in the document, said only when it is not the passage in the spotlight. */
+/**
+ * What an answer rests on: a passage of the document, a line of the code, or
+ * both. One that names neither says so. A stop only speaks up when its passage
+ * was not found.
+ */
 function Provenance(props: { tour: DocTour; node: TourNode }): JSX.Element {
   const located = () => props.tour.passageOf(props.node) !== null;
   const heading = () => props.tour.headingOf(props.node);
+  // Only ever a file and line the app found the answer's quoted code at.
+  const cited = () => props.node.card.cited;
   return (
     <Show
       when={props.node.question !== undefined}
@@ -120,16 +132,29 @@ function Provenance(props: { tour: DocTour; node: TourNode }): JSX.Element {
         </Show>
       }
     >
-      <p class="doc-tour-origin" classList={{ 'is-unbacked': !located() }}>
-        {located()
-          ? `From the document${heading() ? `, under “${heading()}”` : ''}.`
-          : 'No passage in the document says this.'}
-      </p>
+      {/* A played tour's answers come from the code, so a page lacking them says nothing. */}
+      <Show when={!props.tour.played && (located() || !cited())}>
+        <p class="doc-tour-origin" classList={{ 'is-unbacked': !located() }}>
+          {located()
+            ? `From the document${heading() ? `, under “${heading()}”` : ''}.`
+            : 'No passage in the document says this.'}
+        </p>
+      </Show>
+      <Show when={cited()}>
+        {(place) => (
+          <p class="doc-tour-origin">
+            From the code:{' '}
+            <code>
+              {place().filePath}:{place().line}
+            </code>
+          </p>
+        )}
+      </Show>
     </Show>
   );
 }
 
-function Asking(props: { tour: DocTour; node: TourNode }): JSX.Element {
+function Asking(props: { tour: DocTour; node: TourNode; talk?: PushToTalk }): JSX.Element {
   const c = () => props.tour.controller;
   return (
     <Show
@@ -151,7 +176,11 @@ function Asking(props: { tour: DocTour; node: TourNode }): JSX.Element {
               Go deeper
             </button>
           </div>
-          <AskField placeholder="Ask about this…" onAsk={(question) => void c().ask(question)} />
+          <AskField
+            placeholder="Ask about this…"
+            talk={props.talk}
+            onAsk={(question) => void c().ask(question)}
+          />
         </Show>
       }
     >
@@ -172,7 +201,7 @@ function Asking(props: { tour: DocTour; node: TourNode }): JSX.Element {
 }
 
 /** The card on screen: its claim, what was asked on it, and the way on. */
-export function TourStop(props: { tour: DocTour; node: TourNode }): JSX.Element {
+export function TourStop(props: { tour: DocTour; node: TourNode; talk?: PushToTalk }): JSX.Element {
   const c = () => props.tour.controller;
   const earlier = () => c().trail().slice(0, -1);
   const finish = () => (props.tour.notes().length > 0 ? props.tour.showNotes() : props.tour.stop());
@@ -191,7 +220,17 @@ export function TourStop(props: { tour: DocTour; node: TourNode }): JSX.Element 
           </For>
         </ol>
       </Show>
-      <StopCard node={props.node} />
+      {/* A played tour's page shows its stops; only their answers are the balloon's own. */}
+      <Show when={!props.tour.played || props.node.question !== undefined}>
+        <StopCard node={props.node} />
+      </Show>
+      <Show when={props.tour.played?.openRef}>
+        {(open) => (
+          <Show when={props.node.card.refs.length > 0}>
+            <TourRefs refs={props.node.card.refs} onOpen={open()} />
+          </Show>
+        )}
+      </Show>
       <Provenance tour={props.tour} node={props.node} />
       <Show when={answersUnder(props.node).length > 0}>
         <ul class="doc-tour-answers" aria-label="Answers on this card">
@@ -206,7 +245,7 @@ export function TourStop(props: { tour: DocTour; node: TourNode }): JSX.Element 
           </For>
         </ul>
       </Show>
-      <Asking tour={props.tour} node={props.node} />
+      <Asking tour={props.tour} node={props.node} talk={props.talk} />
       <Show when={c().error()}>
         <p class="doc-tour-error" role="alert">
           {c().error()}
@@ -223,15 +262,17 @@ export function TourStop(props: { tour: DocTour; node: TourNode }): JSX.Element 
         >
           <ChevronLeftIcon size={14} />
         </button>
-        <button
-          type="button"
-          class="doc-tour-link"
-          aria-pressed={props.tour.isUnclear(props.node.id)}
-          title="Note that the document is unclear here"
-          onClick={() => props.tour.toggleUnclear(props.node.id)}
-        >
-          {props.tour.isUnclear(props.node.id) ? 'Marked unclear' : 'Unclear in the doc'}
-        </button>
+        <Show when={!props.tour.played}>
+          <button
+            type="button"
+            class="doc-tour-link"
+            aria-pressed={props.tour.isUnclear(props.node)}
+            title="Note that the document is unclear here"
+            onClick={() => props.tour.toggleUnclear(props.node)}
+          >
+            {props.tour.isUnclear(props.node) ? 'Marked unclear' : 'Unclear in the doc'}
+          </button>
+        </Show>
         <button
           type="button"
           class="doc-tour-next"

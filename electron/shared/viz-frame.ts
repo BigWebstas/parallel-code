@@ -1,3 +1,5 @@
+import { VIZ_UI_KIT } from './viz-ui-kit.js';
+
 /**
  * The page every visualization runs in. The main process serves it and the
  * renderer embeds it, so both read its address and rules from here.
@@ -83,20 +85,42 @@ const BRIDGE = `(() => {
       data = message.data;
       [...listeners].forEach(tell);
     } else if (message.type === 'result') settle(message);
-    else if (message.type === 'load' && !loaded) load(message.html);
+    else if (message.type === 'load' && !loaded) load(message.html, message.css);
+    else if (message.type === 'style' && typeof message.css === 'string') kit.style(message.css);
   };
   const listen = () => {
     addEventListener('message', onMessage);
     addEventListener('keydown', onKey);
   };
-  const load = (html) => {
+  const load = (html, css) => {
     loaded = true;
     document.open();
     // document.open() drops every listener on the window, these two included.
     listen();
+    // Held before the page's own code runs, which may build a card at once.
+    if (typeof css === 'string') kit.style(css);
     document.write(html);
     document.close();
+    // A page that only uses the classes has built no card to add them.
+    kit.style();
   };
+  const openTask = (taskId) => act('openTask', { taskId });
+  // Where the page drew the task, as plain numbers; the question opens beside it.
+  // A near that throws when read rejects, so the page's catch sees it as with any action.
+  const answerTask = (taskId, options) => {
+    let near;
+    try {
+      near = options && kit.box(options.near);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return act('answerTask', near ? { taskId, near } : { taskId });
+  };
+  const kit = (${VIZ_UI_KIT})({
+    openTask,
+    answerTask,
+    projects: () => (data && data.projects) || [],
+  });
   window.parallelCode = Object.freeze({
     getData: () => data,
     onData: (listener) => {
@@ -104,11 +128,14 @@ const BRIDGE = `(() => {
       if (data) tell(listener);
       return () => listeners.delete(listener);
     },
-    openTask: (taskId) => act('openTask', { taskId }),
+    openTask,
+    answerTask,
     finishTask: (taskId) => act('finishTask', { taskId }),
     stopAgent: (taskId) => act('stopAgent', { taskId }),
     sendMessage: (taskId, text) => act('sendMessage', { taskId, text }),
     newTask: (options) => act('newTask', { ...options }),
+    openNewTask: (options) => act('openNewTask', { ...options }),
+    ui: kit.ui,
   });
   listen();
   post({ type: 'ready' });

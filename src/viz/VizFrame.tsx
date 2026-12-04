@@ -7,6 +7,7 @@ import { performVizAction } from './actions';
 import { connectVizFrame } from './frame-host';
 import { liveVizSnapshot } from './live-snapshot';
 import type { VizAction, VizPage, VizSnapshot } from './types';
+import { vizUiCss } from './ui-kit';
 
 /**
  * shortcut: fixed budgets for every page the user allowed, so one that
@@ -70,15 +71,27 @@ export function VizFrame(props: VizFrameProps) {
 
   onMount(() => {
     if (!frame) return;
+    const appCss = () => vizUiCss(getComputedStyle(document.documentElement));
     const host = connectVizFrame({
       frame,
       html: page.html,
+      css: appCss(),
       onAction: runAction,
       onClose: () => props.onClose(),
       onFlood: () => props.onFlood(),
     });
     createEffect(() => host.sendData(JSON.parse(snapshot()) as VizSnapshot));
+    // Settings opens over the view, so the theme can change while a page runs. Watched
+    // in the page itself, after the app has applied it, not in the store before it has.
+    const themeWatch = new MutationObserver(() => host.sendCss(appCss()));
+    themeWatch.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-look', 'data-custom-theme'],
+    });
+    // A custom theme is a style element in the head, edited in place.
+    themeWatch.observe(document.head, { childList: true, subtree: true, characterData: true });
     onCleanup(() => {
+      themeWatch.disconnect();
       host.dispose();
       question()?.answer(false);
     });
