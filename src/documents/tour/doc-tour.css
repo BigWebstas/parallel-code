@@ -369,6 +369,29 @@
   font-size: 12px;
 }
 
+/* A played tour's files sit as close under their card as its other lines. */
+.doc-tour-balloon .understanding-refs {
+  margin-top: 10px;
+}
+
+/* The voice's line under the head: an offer, progress or a problem, never a dialog. */
+.doc-tour-voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* Two lines: the download offer wraps beside its buttons, and what replaces it must not pull the card up. */
+  min-height: 2lh;
+  margin-bottom: 10px;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-tour-voice > span {
+  flex: 1;
+  min-width: 0;
+}
+
 /* A remark about the document itself, in the reviewer's red pen. */
 .doc-tour-origin.is-unbacked,
 .doc-tour-kind,
@@ -487,6 +510,12 @@
 .doc-tour-ask button:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--fg);
+}
+
+/* The microphone is on: a pressed toggle, which the reader must be able to see. */
+.doc-tour-ask button[aria-pressed='true'] {
+  background: var(--bg-hover);
+  color: var(--accent);
 }
 
 .doc-tour-working {

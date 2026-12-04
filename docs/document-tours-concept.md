@@ -2,9 +2,9 @@
 
 The idea behind the tour that plays on a document. Using it is described in
 `docs/document-workspaces.md` (**Take a tour**), the way it is built in `docs/tour-outline.md`
-(**On the document itself**). The reading half of the concept is built. The half where the guide
-checks the document against the code is the plan for a follow-up; **Where the build stands**
-says which is which.
+(**On the document itself**). Both halves of the concept are built: the reading half, and the
+half where the guide checks the document against the code. **Where the build stands** says what
+is still open.
 
 ## The idea in one paragraph
 
@@ -56,18 +56,36 @@ Built, for Markdown documents and whole HTML pages:
   opens the text in a read-only view for the tour to play on, and **Improve the document** puts
   the notes into the task's prompt, for its agent.
 
+- **Check against the code**, a tick box beside **Tour** in a document workspace, off until
+  asked for. A tour started with it reads the repository too and lists what the code contradicts
+  as "out of date" notes, each with the file and line it rests on. Every note says who raised
+  it: the guide, your question, or you. A document opened from inside a code repository is
+  checked against that repository. Where no code lies beside the document, the box cannot be
+  ticked; a repository that is the home folder, or holds it, is never read.
+- Answers that cite the code. While the check is on, an answer may read the repository and name
+  the file and line it rests on, shown under the answer.
+- Every file and line is looked up in the real file before it is shown. A line that has moved is
+  shown where it is now. One the file does not bear out is dropped, and an "out of date" note
+  with it; the notes say how many were dropped, so a check that could confirm nothing does not
+  read as one that found nothing.
+- Notes that last, in a document workspace: notes, unclear marks and ticks are saved beside the
+  document's comments and offered again on the next tour of the same text, marked as coming from
+  an earlier tour.
+- The route before the tour, in a document workspace: once a tour of the text is written, its
+  pins stay along the edge after it ends, and a pin starts the tour at its stop.
+
 Not built:
 
-- **Checking the document against the code.** No "out of date" notes, and so no line on a note
-  saying who raised it: every note comes from the reader.
-- **Answers that cite the code.** An answer is backed by a passage of the document or says that
-  none backs it. It never names a file and line.
-- **Notes that last.** They go with the tour, when the document changes or its view closes.
-- **The route before the tour.** The rail appears once a tour runs, so a tour cannot start at a
-  chosen stop.
 - **Diagrams in a balloon.** The tour and every answer are asked for plain cards.
 - **Keeping a tour.** A tour played on the page cannot be saved to a `.tour.md` file, reworked
-  or copied, which the card tour it replaced in a task could.
+  or copied, so the route before the tour is there only while the document view that had the
+  tour written stays open, not after a restart. In a task, switched to cards, it can be saved
+  and copied but not reworked: a reader's instructions would replace the rules that anchor each
+  card on the page.
+- **Notes for a changed text.** A note is about the words it was raised on. Once the document
+  reads differently, its saved notes are not offered, and the next note replaces them.
+- **The code half in a task.** A task's tour of its plan or document has no check against the
+  code, saves no notes and shows no route beforehand.
 
 ## How it is built, against the plan
 
@@ -84,10 +102,18 @@ Not built:
 - **Nothing waits on motion.** Built as planned: the balloon is readable at once, in the place it
   will have on arrival; the page scrolls under it in at most 250 ms and the leader line is drawn
   when the passage gets there.
-- **Notes are doc-mode comments with a kind and an origin.** Not built this way: notes live with
-  the tour on screen. Saving them where comments live is what would make them last.
-- **The guide checks the doc against the code when it writes the tour.** Not built. That is
-  where the "out of date" notes would come from, in the same agent turn that produces the tour.
+- **Notes are doc-mode comments with a kind and an origin.** Built beside the comments, not as
+  comments: a document's notes are saved in `.parallel/tour-notes.json`, next to
+  `.parallel/annotations.json`, with a fingerprint of the text they were raised on. A note is
+  named by what it is about (the quoted passage, the question), so the same finding on a later
+  tour is the same note and keeps its tick. Unlike the comments, the file stays on this machine
+  and is not committed with the document.
+- **The guide checks the doc against the code when it writes the tour.** Built as planned, and
+  opt-in: the agent turn that writes the tour reads the repository and reports what it found out
+  of date. The app then looks up every reported file and line, inside the folder the code was
+  read in only, and keeps what the file bears out. A saved note's file and line is looked up
+  again before the note is offered on a later tour. While the code cannot be found, such a note
+  is kept as saved and not offered.
 
 ## Decisions taken
 
@@ -97,7 +123,11 @@ Not built:
 2. **One tour for documents.** A document or a plan is toured on its own text everywhere: in a
    document workspace on the page being worked on, in a task in a read-only view of it. A code
    change has its tour beside the diff already. Cards remain for what has no page to play on: a
-   code file's tour, an agent's, and a saved one.
+   code file's tour, an agent's, and a saved one; an agent's can also play on a page of its own
+   cards, the gist and then each card as a section, so it reads like a plan's. In a task the reader
+   can still switch a plan or document tour to cards and back: it is one tour in two views, so
+   nothing is generated again, and the choice is remembered. A code change's tour has one view:
+   a full-screen take over the diff added little to the card beside it, so it was dropped.
 3. **Notes are automatic.** A question the document could not answer becomes a note that is
    ticked for the rewrite and can be unticked. One the document answers elsewhere is listed
    unticked. The reader stays in charge at review time, where each change is kept or discarded.
@@ -105,9 +135,12 @@ Not built:
 ## Risks
 
 - **Wrong answers that look authoritative.** A balloon on the page reads as part of the document.
-  The source line under every answer is the guard; an answer without a source says so. The guard
-  is half of what was planned as long as an answer cannot cite the code.
+  The source line under every answer is the guard; an answer without a source says so. A file
+  and line is shown only once the quoted line was found in the real file. What stays unchecked
+  is the sentence the guide writes about that line: the app confirms the line exists, not that
+  it contradicts the document.
 - **Anchors drifting** when the document is rewritten between tour and reading. Handled by the
   fallbacks above, and by ending the tour when the document changes.
-- **Cost.** Checking a document against the code on every tour is a larger agent turn than
-  today's tour. It could be opt-in ("Check against the code").
+- **Cost.** Checking a document against the code is a larger agent turn than a plain tour. So it
+  is opt-in ("Check against the code") and off whenever a document view opens; a tour without it
+  costs what it did before.

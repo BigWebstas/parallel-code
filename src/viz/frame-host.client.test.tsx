@@ -12,6 +12,7 @@ function setup(onAction = vi.fn(async (): Promise<unknown> => undefined)) {
   host = connectVizFrame({
     frame: { contentWindow: frameWindow as unknown as Window },
     html: '<p>map</p>',
+    css: '.pc-card {}',
     onAction,
     onClose,
     onFlood,
@@ -35,13 +36,27 @@ describe('visualization frame host', () => {
 
     receive({ pcViz: 1, type: 'ready' });
     expect(sent()).toEqual([
-      { pcViz: 1, type: 'load', html: '<p>map</p>' },
+      { pcViz: 1, type: 'load', html: '<p>map</p>', css: '.pc-card {}' },
       { pcViz: 1, type: 'data', data: snapshot },
     ]);
 
     // A second "ready" must not hand the page over again.
     receive({ pcViz: 1, type: 'ready' });
     expect(sent()).toHaveLength(2);
+  });
+
+  it('sends a changed theme to the page, or with the page when it is not loaded yet', () => {
+    const { host, receive, sent } = setup();
+    host.sendCss('.pc-card { color: red; }');
+    expect(sent()).toEqual([]);
+    receive({ pcViz: 1, type: 'ready' });
+    host.sendCss('.pc-card { color: red; }');
+    host.sendCss('.pc-card { color: blue; }');
+    expect(sent()).toEqual([
+      { pcViz: 1, type: 'load', html: '<p>map</p>', css: '.pc-card { color: red; }' },
+      // The same sheet twice is sent once.
+      { pcViz: 1, type: 'style', css: '.pc-card { color: blue; }' },
+    ]);
   });
 
   it('answers an action with its result, or with the reason it was refused', async () => {
@@ -82,6 +97,7 @@ describe('visualization frame host', () => {
     host = connectVizFrame({
       frame: { contentWindow: null },
       html: '<p>map</p>',
+      css: '',
       onAction: vi.fn(async () => undefined),
       onClose,
       onFlood: vi.fn(),

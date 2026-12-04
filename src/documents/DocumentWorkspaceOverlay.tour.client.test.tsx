@@ -58,11 +58,15 @@ const TOUR_JSON = JSON.stringify({
 
 let dispose: (() => void) | undefined;
 let host: HTMLElement;
+/** Where the backend finds the project's code; null where it finds none. */
+let codeFolder: string | null;
 
 beforeEach(() => {
   localStorage.clear();
+  codeFolder = '/docs';
   vi.mocked(invoke).mockImplementation(async (channel, args) => {
     const path = String(args?.documentPath);
+    if (channel === IPC.DocumentCodeFolder) return codeFolder;
     if (channel !== IPC.ReadDocument) return [];
     return {
       content: FILES[path] ?? '',
@@ -102,7 +106,10 @@ afterEach(() => {
     agents: {},
     activeTaskId: null,
     activeAgentId: null,
+    askCodeProvider: 'claude',
+    askCodeModel: 'sonnet',
   });
+  setStore('askCodeEffort', 'claude', undefined);
   vi.clearAllMocks();
 });
 
@@ -202,4 +209,164 @@ it('waits behind a dialog the app opens during the tour, and is back on its stop
   setOpen(false);
 
   expect(balloon()?.querySelector('.doc-tour-title')?.textContent).toBe('Operations, not files');
+});
+
+it('leaves the route at the edge of the document after a tour, to start the next at a stop', async () => {
+  await mount();
+  await startTour();
+  toolbarButton('Tour').click();
+  expect(balloon()).toBeNull();
+
+  tourButton('Start the tour at stop 3: Replay keeps devices equal').click();
+
+  expect(toolbarButton('Tour').getAttribute('aria-pressed')).toBe('true');
+  expect(balloon()?.querySelector('.doc-tour-title')?.textContent).toBe(
+    'Replay keeps devices equal',
+  );
+});
+
+const codeCheck = () => {
+  const options = host.querySelector<HTMLButtonElement>('[aria-label="Tour options"]');
+  if (options?.getAttribute('aria-expanded') === 'false') options.click();
+  const label = [...host.querySelectorAll('label')].find((el) =>
+    el.textContent?.includes('Check against the code'),
+  );
+  const input = label?.querySelector('input');
+  if (!label || !input) throw new Error('No code check switch in the toolbar');
+  return { label, input };
+};
+const tourRequests = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([channel]) => channel === IPC.AskAboutCode)
+    .map(([, args]) => (args as { purpose?: string }).purpose);
+
+it('starts a tour that leaves the code alone unless the check is switched on', async () => {
+  await mount();
+  expect(host.querySelector('.docws-tour-check')).toBeNull();
+  expect(codeCheck().input.checked).toBe(false);
+
+  await startTour();
+
+  expect(tourRequests()).toEqual(['understand']);
+});
+
+it('lets the tour read the code once the check in Tour options is on', async () => {
+  await mount();
+  await vi.waitFor(() => expect(toolbarButton('Tour').disabled).toBe(false));
+
+  codeCheck().input.click();
+  await startTour();
+
+  expect(tourRequests()).toEqual(['understand-code']);
+});
+
+it('offers no code check where the backend finds no code beside the document', async () => {
+  codeFolder = null;
+  await mount();
+  await vi.waitFor(() => expect(toolbarButton('Tour').disabled).toBe(false));
+
+  expect(codeCheck().input.disabled).toBe(true);
+  expect(codeCheck().label.title).toContain('No code was found');
+});
+
+it('offers no code check from a provider that cannot read the repository', async () => {
+  setStore('askCodeProvider', 'minimax');
+  await mount();
+
+  expect(codeCheck().input.disabled).toBe(true);
+  expect(codeCheck().label.title).toContain('needs Claude Code or Codex');
+  setStore('askCodeProvider', 'claude');
+});
+
+const modelSelect = () => {
+  codeCheck();
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Tour model"]');
+  if (!select) throw new Error('No tour model in Tour options');
+  return select;
+};
+/** The row the select shows; happy-dom's `selectedOptions` goes stale after a change. */
+const shown = (select: HTMLSelectElement) => select.options[select.selectedIndex]?.textContent;
+const choose = (select: HTMLSelectElement, value: string) => {
+  select.value = value;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+};
+
+it('picks the model tours run on in Tour options, shared with the tour menus elsewhere', async () => {
+  setStore('askCodeModel', 'haiku');
+  await mount();
+
+  const select = modelSelect();
+  expect([...select.querySelectorAll('optgroup')].map((group) => group.label)).toEqual([
+    'Claude Code',
+    'Codex',
+    'MiniMax',
+  ]);
+  expect(shown(select)).toBe('haiku');
+  // This backend lists no Codex models; the group says so rather than standing empty.
+  const codex = select.querySelector<HTMLOptionElement>('optgroup[label="Codex"] option');
+  expect([codex?.textContent, codex?.disabled]).toEqual(['No Codex models found', true]);
+
+  choose(select, 'claude:opus');
+  expect([store.askCodeProvider, store.askCodeModel]).toEqual(['claude', 'opus']);
+  // A pick in a Tour model menu elsewhere shows here too.
+  setStore('askCodeModel', 'fable');
+  expect(shown(select)).toBe('fable');
+
+  // MiniMax cannot read the repository, so the check beside it turns off.
+  choose(select, 'minimax:');
+  expect(store.askCodeProvider).toBe('minimax');
+  expect(codeCheck().input.disabled).toBe(true);
+});
+
+it('names a Codex model it has no row for instead of showing another one', async () => {
+  setStore({ askCodeProvider: 'codex', askCodeModel: 'gpt-retired' });
+  await mount();
+
+  expect(shown(modelSelect())).toBe('Codex · gpt-retired');
+});
+
+const effortSelect = () => {
+  codeCheck();
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Tour reasoning"]');
+  if (!select) throw new Error('No tour reasoning in Tour options');
+  return select;
+};
+const tourEfforts = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([channel]) => channel === IPC.AskAboutCode)
+    .map(([, args]) => (args as { effort?: string }).effort);
+
+it('picks how hard the tour model reasons in Tour options, and the tour runs at it', async () => {
+  await mount();
+
+  const select = effortSelect();
+  expect([...select.options].map((option) => option.textContent)).toEqual([
+    'Low',
+    'Medium',
+    'High',
+    'Xhigh',
+    'Max',
+  ]);
+  // Claude Code's own level until one is picked.
+  expect(shown(select)).toBe('Medium');
+
+  choose(select, 'high');
+  expect(store.askCodeEffort.claude).toBe('high');
+  await startTour();
+
+  expect(tourEfforts()).toEqual(['high']);
+});
+
+it('offers and sends no reasoning level for a model that has none', async () => {
+  setStore('askCodeProvider', 'minimax');
+  setStore('askCodeEffort', 'claude', 'high');
+  await mount();
+
+  const select = effortSelect();
+  expect([select.disabled, shown(select)]).toEqual([true, 'Default']);
+  await startTour();
+
+  expect(tourEfforts()).toEqual([undefined]);
 });

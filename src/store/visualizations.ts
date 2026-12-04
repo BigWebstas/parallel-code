@@ -1,16 +1,37 @@
 import { batch } from 'solid-js';
+import { VISUALIZATION_LIMITS } from '../../electron/shared/visualization';
 import type { VizPage } from '../viz/types';
 import { setStore, store } from './core';
 
-/**
- * shortcut: pages are kept in the app's state file, which is rewritten whole
- * on every save, so they stay few and small. Upgrade path: one file per page
- * in the profile folder.
- */
-export const VISUALIZATION_LIMITS = { pages: 12, htmlLength: 256_000, nameLength: 60 } as const;
-
 export function toggleVisualizations(show?: boolean): void {
-  setStore('showVisualizations', show ?? !store.showVisualizations);
+  // The next opening starts on the page alone.
+  if (show ?? !store.showVisualizations) setStore('showVisualizations', true);
+  else setStore({ showVisualizations: false, vizSidePanel: false });
+}
+
+/**
+ * Whether the view shows a task beside its page: the active one, as the board's
+ * side panel does, so it follows when the active task changes or closes.
+ */
+export function vizSidePanelOpen(): boolean {
+  const id = store.activeTaskId;
+  return (
+    store.showVisualizations && store.vizSidePanel && id !== null && store.tasks[id] !== undefined
+  );
+}
+
+/** Shows the active task beside the view's page; the task to show is whichever becomes active. */
+export function openVizSidePanel(): void {
+  setStore('vizSidePanel', true);
+}
+
+/** Closes the task beside the view's page, also once it went by itself (no task
+ *  is active), so a task that becomes active later does not take its place
+ *  unasked. Returns whether one was showing. */
+export function closeVizSidePanel(): boolean {
+  const open = vizSidePanelOpen();
+  setStore('vizSidePanel', false);
+  return open;
 }
 
 /** Set for one opening of the view: its page is held back instead of run. */
