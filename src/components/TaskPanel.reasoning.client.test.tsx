@@ -1,5 +1,14 @@
 import { expectDefined } from '../store/test-helpers';
-import { For, Show, createEffect, createSignal, onCleanup, type ComponentProps } from 'solid-js';
+import {
+  For,
+  Show,
+  createComputed,
+  createEffect,
+  createRoot,
+  createSignal,
+  onCleanup,
+  type ComponentProps,
+} from 'solid-js';
 import { render } from 'solid-js/web';
 import { createStore } from 'solid-js/store';
 import { afterEach, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -7,6 +16,7 @@ import { TaskPanel } from './TaskPanel';
 import { IPC } from '../../electron/ipc/channels';
 import type { ChangedFile, CommitInfo } from '../ipc/types';
 import { invoke } from '../lib/ipc';
+import { topDialog } from '../lib/dialog-stack';
 import {
   store,
   uncollapseTask,
@@ -20,6 +30,8 @@ import {
   setShowCards,
   setActiveTask,
   referenceTourCard,
+  setDocTourCards,
+  setAgentTourFocus,
 } from '../store/store';
 import { GIST_LABEL } from '../lib/understanding-tour';
 import type { Task } from '../store/types';
@@ -40,8 +52,10 @@ const fileInventory = vi.hoisted(() => ({
 
 const parentNavigation = vi.hoisted(() => ({ setCollapsed: (_value: boolean) => {} }));
 const pending = vi.hoisted(() => ({ set: (_action: unknown) => {} }));
+const terminalDialog = vi.hoisted(() => ({ open: () => {} }));
 const projectStub = vi.hoisted(() => ({ value: undefined as unknown }));
 const viewport = vi.hoisted(() => ({ set: (_taskId: string, _visibility: string) => {} }));
+const focusedPanel = vi.hoisted(() => ({ set: (_panel: string | undefined) => {} }));
 // How long the canvas document says it is; the canvas offers a tour of a long one only.
 const canvasDoc = vi.hoisted(() => ({ chars: 0 }));
 
@@ -53,7 +67,8 @@ const channels = vi.hoisted(
     }[],
 );
 
-vi.mock('../store/store', () => {
+vi.mock('../store/store', async () => {
+  const core = await vi.importActual<typeof import('../store/core')>('../store/core');
   const [store, setStore] = createStore({
     activeTaskId: 'other-task',
     tasks: { parent: { id: 'parent', name: 'Parent task', collapsed: false } },
@@ -68,6 +83,8 @@ vi.mock('../store/store', () => {
     askCodeProvider: 'minimax',
     agentEnvFiles: {},
     showCards: true,
+    docTourCards: false,
+    agentTourFocus: false,
     pendingAction: null as unknown,
   });
   pending.set = (action: unknown) => setStore('pendingAction', action);
@@ -75,6 +92,7 @@ vi.mock('../store/store', () => {
     setStore('tasks', 'parent', 'collapsed', value);
   viewport.set = (taskId: string, visibility: string) =>
     setStore('taskViewportVisibility', taskId, visibility);
+  focusedPanel.set = (panel) => setStore('focusedPanel', { task: panel });
   return {
     store,
     getProject: () => projectStub.value,
@@ -104,8 +122,15 @@ vi.mock('../store/store', () => {
     activateTaskFromPointer: (id: string) => setStore('activeTaskId', id),
     uncollapseTask: vi.fn(),
     clearPendingAction: () => setStore('pendingAction', null),
-    toggleFocusMode: (on?: boolean) => setStore('focusMode', on ?? !store.focusMode),
+    // Also in the app's store, where shared checks such as isSoloTaskColumn read it.
+    toggleFocusMode: (on?: boolean) => {
+      const next = on ?? !store.focusMode;
+      setStore('focusMode', next);
+      core.setStore('focusMode', next);
+    },
     setShowCards: (on: boolean) => setStore('showCards', on),
+    setDocTourCards: (on: boolean) => setStore('docTourCards', on),
+    setAgentTourFocus: (on: boolean) => setStore('agentTourFocus', on),
     // One card stands in for all of them, so cards follow the master switch.
     enabledCards: () => (store.showCards ? [{ id: 'notes', slots: [] }] : []),
     isTaskPromptInputShown: (task?: { promptInputRevealed?: boolean }) =>
@@ -124,35 +149,106 @@ vi.mock('../lib/ipc', () => ({
     }
   },
 }));
-vi.mock('./TaskAITerminal', () => ({
-  TaskAITerminal: (props: {
-    onReview?: (path?: string, line?: number) => void;
-    onOpenInSidePanel?: (path: string) => void;
-  }) => (
-    <div class="test-terminal">
-      <button class="test-side-panel" onClick={() => props.onOpenInSidePanel?.('docs/plan.md')} />
-      Scrollback
-      <button
-        class="test-chat-review"
-        disabled={!props.onReview}
-        onClick={() => props.onReview?.()}
-      >
-        Review
-      </button>
-      <button class="test-chat-review-file" onClick={() => props.onReview?.('src/app.ts', 20)}>
-        Review file
-      </button>
-    </div>
-  ),
-}));
+// The terminal builds before the panel's JSX, as its confirms and viewers do.
+vi.mock('./TaskAITerminal', async () => {
+  const { Dialog } = await import('./Dialog');
+  const { activateTaskFromPointer } = await import('../store/store');
+  return {
+    TaskAITerminal: (props: {
+      onReview?: (path?: string, line?: number) => void;
+      onOpenInSidePanel?: (path: string) => void;
+    }) => {
+      const [confirming, setConfirming] = createSignal(false);
+      terminalDialog.open = () => setConfirming(true);
+      return (
+        <div class="test-terminal">
+          <Dialog
+            open={confirming()}
+            onClose={() => setConfirming(false)}
+            ariaLabel="Restart agent"
+          >
+            <button class="test-terminal-confirm" />
+          </Dialog>
+          {/* Like the card line, which opens a card without switching tasks. */}
+          <button
+            class="test-keeps-background"
+            data-keeps-task-in-background
+            onClick={(event) => event.stopPropagation()}
+          />
+          {/* Like Later or a right-click menu: a menu that takes focus as it opens. */}
+          <button
+            class="test-open-menu"
+            onClick={(event) => {
+              event.stopPropagation();
+              const menu = document.createElement('div');
+              menu.setAttribute('role', 'menu');
+              menu.tabIndex = -1;
+              document.body.append(menu);
+              menu.focus();
+            }}
+          />
+          {/* Like a link to another task that doesn't opt out. */}
+          <button
+            class="test-open-other"
+            onClick={(event) => {
+              event.stopPropagation();
+              activateTaskFromPointer('parent');
+            }}
+          />
+          {/* Like Detach or the chat view switch: the button keeps its click to itself. */}
+          <button
+            class="test-terminal-restart"
+            onClick={(event) => {
+              event.stopPropagation();
+              setConfirming(true);
+            }}
+          />
+          <button
+            class="test-side-panel"
+            onClick={() => props.onOpenInSidePanel?.('docs/plan.md')}
+          />
+          Scrollback
+          <button
+            class="test-chat-review"
+            disabled={!props.onReview}
+            onClick={() => props.onReview?.()}
+          >
+            Review
+          </button>
+          <button class="test-chat-review-file" onClick={() => props.onReview?.('src/app.ts', 20)}>
+            Review file
+          </button>
+        </div>
+      );
+    },
+  };
+});
 vi.mock('./cards/CardLine', () => ({
   CardLine: () => <div class="test-card-line" />,
 }));
 vi.mock('./cards/CardsPane', () => ({ CardsPane: () => <div class="test-cards-pane" /> }));
 vi.mock('./PromptInput', () => ({
-  PromptInput: () => <textarea class="test-prompt" value="Draft" />,
+  PromptInput: (props: { ref?: (el: HTMLTextAreaElement) => void }) => (
+    <textarea class="test-prompt" value="Draft" ref={(el) => props.ref?.(el)} />
+  ),
 }));
-vi.mock('./CloseTaskDialog', () => ({ CloseTaskDialog: () => null }));
+// A real Dialog with state of its own: a typed note and work it has started.
+vi.mock('./CloseTaskDialog', async () => {
+  const { Dialog } = await import('./Dialog');
+  return {
+    CloseTaskDialog: (props: { open: boolean; onDone: () => void }) => {
+      const [running, setRunning] = createSignal(false);
+      return (
+        <Dialog open={props.open} onClose={() => props.onDone()} ariaLabel="Close task">
+          <textarea class="test-close-note" />
+          <button class="test-close-start" onClick={() => setRunning(true)}>
+            {running() ? 'Running' : 'Start'}
+          </button>
+        </Dialog>
+      );
+    },
+  };
+});
 vi.mock('./FinishDialog', () => ({
   FinishDialog: (props: ComponentProps<typeof FinishDialog>) => (
     <Show when={props.open}>
@@ -206,10 +302,28 @@ vi.mock('./PlanViewerDialog', () => ({
 }));
 vi.mock('./EditProjectDialog', () => ({ EditProjectDialog: () => null }));
 vi.mock('./TaskTitleBar', () => ({
-  TaskTitleBar: (props: { onFinish: () => void }) => (
-    <button class="test-finish-open" onClick={() => props.onFinish()}>
-      Finish
-    </button>
+  TaskTitleBar: (props: { onFinish: () => void; onClose: () => void }) => (
+    // Like the real buttons, which keep the click from activating the column.
+    <>
+      <button
+        class="test-finish-open"
+        onClick={(e) => {
+          e.stopPropagation();
+          props.onFinish();
+        }}
+      >
+        Finish
+      </button>
+      <button
+        class="test-close-open"
+        onClick={(e) => {
+          e.stopPropagation();
+          props.onClose();
+        }}
+      >
+        Close task
+      </button>
+    </>
   ),
 }));
 vi.mock('./TaskBranchInfoBar', () => ({ TaskBranchInfoBar: () => null }));
@@ -253,6 +367,13 @@ vi.mock('./UnderstandingTourDialog', () => ({
       >
         file-0.ts:12
       </button>
+      <Show when={props.focusView}>
+        {(view) => (
+          <button class="test-understanding-focus" onClick={() => view().open()}>
+            Focus view
+          </button>
+        )}
+      </Show>
     </div>
   ),
 }));
@@ -265,9 +386,25 @@ vi.mock('../documents/tour/TaskTourDialog', () => ({
       data-subject={props.host.tour.controller.subject()}
       data-kind={props.host.tour.controller.kind() ?? ''}
     >
-      <button class="test-page-tour-improve" onClick={() => props.onImprove('Improve the plan.')}>
+      <button class="test-page-tour-improve" onClick={() => props.onImprove?.('Improve the plan.')}>
         Improve the document
       </button>
+      <button class="test-page-tour-close" onClick={() => props.host.tour.stop()}>
+        Close
+      </button>
+      <button
+        class="test-page-tour-ref"
+        onClick={() => props.host.tour.played?.openRef({ filePath: 'file-0.ts', line: 12 })}
+      >
+        file-0.ts:12
+      </button>
+      <Show when={props.onCardView}>
+        {(toCards) => (
+          <button class="test-page-tour-cards" onClick={() => toCards()()}>
+            Cards
+          </button>
+        )}
+      </Show>
     </div>
   ),
 }));
@@ -340,6 +477,8 @@ beforeAll(async () => {
 afterEach(() => {
   dispose?.();
   toggleFocusMode(false);
+  setDocTourCards(false);
+  setAgentTourFocus(false);
   setTaskFocusedPanel('task', 'prompt');
   document.body.replaceChildren();
   channels.length = 0;
@@ -687,14 +826,16 @@ function mountPlanTask() {
   });
   const container = document.createElement('div');
   document.body.append(container);
-  dispose = render(() => <TaskPanel task={task} isActive />, container);
+  const [active, setActive] = createSignal(true);
+  dispose = render(() => <TaskPanel task={task} isActive={active()} />, container);
   return {
     setTask,
+    setActive,
     container,
     // Collapsing a task unmounts its panel; expanding it mounts a fresh one.
     remount: () => {
       dispose?.();
-      dispose = render(() => <TaskPanel task={task} isActive />, container);
+      dispose = render(() => <TaskPanel task={task} isActive={active()} />, container);
     },
     click: (selector: string) =>
       expectDefined(container.querySelector<HTMLButtonElement>(selector)).click(),
@@ -737,6 +878,72 @@ it('generates a plan tour in the background and plays it on the plan on the next
   expect(tourState().subject).toBe('');
 });
 
+it('switches a plan tour between the page and cards, and remembers the choice', async () => {
+  const { click, pageTour, container } = mountPlanTask();
+  /** The cards view of the plan's tour: the only cards that offer a way back to the page. */
+  const cardsView = () =>
+    container.querySelector<HTMLElement>('.test-understanding-focus')?.parentElement ?? undefined;
+  const cards = () => cardsView()?.dataset;
+
+  click('.test-plan-tour');
+  await pageTour();
+  await flush();
+  finishTourStream();
+  await flush();
+  click('.test-plan-tour');
+  expect((await pageTour()).open).toBe('true');
+  expect(cards()).toBeUndefined();
+
+  click('.test-page-tour-cards');
+  // The tour written for the page, shown as cards: nothing is generated again.
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+  expect(cards()).toMatchObject({ open: 'true', subject: 'plan.md', kind: 'plan' });
+  expect(cards()?.gist).toBe('Gist title');
+  expect(store.docTourCards).toBe(true);
+  expect(channels).toHaveLength(1);
+
+  // Closing the cards ends the tour; the next one opens as cards straight away.
+  expectDefined(cardsView()?.querySelector<HTMLButtonElement>('.test-understanding-close')).click();
+  expect(cards()?.open).toBe('false');
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+
+  click('.test-plan-tour');
+  expect(cards()?.open).toBe('true');
+  click('.test-understanding-focus');
+  expect((await pageTour()).open).toBe('true');
+  expect(store.docTourCards).toBe(false);
+  expect(channels).toHaveLength(1);
+});
+
+// A clicked notification switches tasks under an open tour, which must not then cover the next task.
+it("hides a task's tour while another task is on screen and brings it back on return", async () => {
+  const { click, pageTour, setActive, container } = mountPlanTask();
+  const cards = () =>
+    container.querySelector<HTMLElement>('.test-understanding-focus')?.parentElement?.dataset;
+
+  click('.test-plan-tour');
+  await pageTour();
+  await flush();
+  finishTourStream();
+  await flush();
+  click('.test-plan-tour');
+  expect((await pageTour()).open).toBe('true');
+
+  setActive(false);
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+  setActive(true);
+  expect((await pageTour()).open).toBe('true');
+
+  // The same tour shown as cards follows its task too.
+  click('.test-page-tour-cards');
+  expect(cards()?.open).toBe('true');
+  setActive(false);
+  // Closed, not gone: the cards keep the reader's notes for the way back.
+  expect(cards()?.open).toBe('false');
+  setActive(true);
+  expect(cards()?.open).toBe('true');
+});
+
 it('reports a failed tour without opening it', async () => {
   const { click, tourState, pageTour } = mountPlanTask();
 
@@ -776,6 +983,77 @@ it('opens a tour the agent published and keeps it reachable after closing', () =
   click('.test-agent-tour');
   expect(tourState().open).toBe('true');
   expect(tourState().gist).toBe('Retries hide the failure');
+});
+
+it('keeps a tour the agent published while its task is off screen until the task is back', () => {
+  const card = { label: 'KEY DECISION', title: 'One idea', body: 'Body text.' };
+  const payload = { subject: 'the retry bug', gist: card, cards: [card] };
+  const { setTask, setActive, tourState, click, container } = mountPlanTask();
+  const page = () => container.querySelector<HTMLElement>('.test-page-tour')?.dataset;
+
+  setActive(false);
+  setTask('agentTour', { revision: 1, payload });
+  // The reader is on another task: a tour over it would belong to the wrong one.
+  expect(tourState().open).toBe('false');
+  setActive(true);
+  expect(tourState().open).toBe('true');
+  expect(tourState().subject).toBe('the retry bug');
+
+  // Played on its own page, it follows its task the same way.
+  click('.test-understanding-focus');
+  expect(page()?.open).toBe('true');
+  setActive(false);
+  expect(page()).toBeUndefined();
+  setActive(true);
+  expect(page()?.open).toBe('true');
+});
+
+it('plays an agent tour on its own page when switched there, and opens it there next time', () => {
+  const card = { label: 'KEY DECISION', title: 'One idea', body: 'Body text.' };
+  const payload = {
+    subject: 'the retry bug',
+    gist: { ...card, title: 'Retries hide the failure' },
+    cards: [card],
+  };
+  const { setTask, click, tourState, container } = mountPlanTask();
+  const diff = () => expectDefined(container.querySelector<HTMLElement>('.test-diff')).dataset;
+  const page = () => container.querySelector<HTMLElement>('.test-page-tour')?.dataset;
+
+  setTask('agentTour', { revision: 1, payload });
+  expect(tourState().open).toBe('true');
+  click('.test-understanding-focus');
+  // One tour, another view: the cards make way for the tour's own page; the diff stays shut.
+  expect(store.agentTourFocus).toBe(true);
+  expect(tourState().open).toBe('false');
+  expect(page()).toMatchObject({ open: 'true', subject: 'the retry bug', kind: 'agent' });
+  expect(diff().open).toBe('false');
+
+  click('.test-page-tour-cards');
+  expect(store.agentTourFocus).toBe(false);
+  expect(tourState().open).toBe('true');
+  expect(page()).toBeUndefined();
+
+  // Closing the page ends the tour; the next one opens on its page straight away.
+  click('.test-understanding-focus');
+  click('.test-page-tour-close');
+  expect(page()).toBeUndefined();
+  expect(tourState().open).toBe('false');
+  click('.test-agent-tour');
+  expect(page()?.open).toBe('true');
+  expect(tourState().open).toBe('false');
+});
+
+it("opens a reference on an agent tour's page in the task diff, and the page steps aside", () => {
+  const card = { label: 'KEY DECISION', title: 'One idea', body: 'Body text.' };
+  const { setTask, click, container } = mountPlanTask();
+  setTask('agentTour', { revision: 1, payload: { subject: 'the bug', gist: card, cards: [card] } });
+  fileInventory.report(1);
+  click('.test-understanding-focus');
+
+  click('.test-page-tour-ref');
+  expect(container.querySelector('.test-page-tour')).toBeNull();
+  const diff = expectDefined(container.querySelector<HTMLElement>('.test-diff')).dataset;
+  expect(diff).toMatchObject({ open: 'true', file: 'file-0.ts', line: '12' });
 });
 
 it('opens a published tour reference to a changed file in the task diff at its line', () => {
@@ -1201,6 +1479,89 @@ it.each([
   expect(container.querySelector('.test-evidence-review')).toBeNull();
 });
 
+it('leaves focus with the task a background column links to', async () => {
+  parentNavigation.setCollapsed(false);
+  // Nothing focused in this task yet: becoming active would focus its prompt.
+  focusedPanel.set(undefined);
+  onTestFinished(() => {
+    focusedPanel.set('prompt');
+    setActiveTask('other-task');
+  });
+  const parentPrompt = document.createElement('textarea');
+  document.body.append(parentPrompt);
+  onTestFinished(() => parentPrompt.remove());
+  const task: Task = {
+    id: 'task',
+    name: 'Child',
+    projectId: 'project',
+    agentIds: [],
+    shellAgentIds: [],
+    notes: '',
+    gitIsolation: 'worktree',
+    branchName: 'child',
+    worktreePath: '/tmp/child',
+    lastPrompt: '',
+    coordinatedBy: 'parent',
+  };
+  const container = document.createElement('div');
+  document.body.append(container);
+  dispose = render(
+    () => <TaskPanel task={task} isActive={store.activeTaskId === 'task'} />,
+    container,
+  );
+  // The column's click capture activates this task on the way to the other one.
+  expectDefined(container.querySelector<HTMLButtonElement>('.test-open-other')).click();
+  expect(store.activeTaskId).toBe('parent');
+  parentPrompt.focus();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.activeElement).toBe(parentPrompt);
+});
+
+it('goes straight to the parent from a background column', () => {
+  parentNavigation.setCollapsed(false);
+  onTestFinished(() => setActiveTask('other-task'));
+  const task: Task = {
+    id: 'task',
+    name: 'Child',
+    projectId: 'project',
+    agentIds: [],
+    shellAgentIds: [],
+    notes: '',
+    gitIsolation: 'worktree',
+    branchName: 'child',
+    worktreePath: '/tmp/child',
+    lastPrompt: '',
+    coordinatedBy: 'parent',
+  };
+  const container = document.createElement('div');
+  document.body.append(container);
+  dispose = render(
+    () => <TaskPanel task={task} isActive={store.activeTaskId === 'task'} />,
+    container,
+  );
+  const visited: (string | null)[] = [];
+  const stop = createRoot((disposeRoot) => {
+    createComputed(() => visited.push(store.activeTaskId));
+    return disposeRoot;
+  });
+  onTestFinished(stop);
+  const link = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Parent task: Parent task',
+  );
+  expectDefined(link).click();
+  // Never the child on the way: that would mark it read and seen.
+  expect(visited).toEqual(['other-task', 'parent']);
+});
+
+it('brings a background task forward on a right-click in its column', () => {
+  renderDialogTask();
+  // Such as Edit settings on the project badge's menu, which opens a dialog.
+  expectDefined(document.querySelector('.test-terminal')).dispatchEvent(
+    new MouseEvent('contextmenu', { bubbles: true }),
+  );
+  expect(store.activeTaskId).toBe('task');
+});
+
 it.each([false, true])('labels parent navigation explicitly when collapsed=%s', (collapsed) => {
   parentNavigation.setCollapsed(collapsed);
   vi.mocked(uncollapseTask).mockClear();
@@ -1256,4 +1617,186 @@ it('keeps an open Finish as it is when Finish is asked for again', () => {
   // Such as "Open review" on a review notice: the dialog keeps what the user set in it.
   pending.set({ type: 'finish', taskId: 'task' });
   expect(cleanup()).toBe('true');
+});
+
+function renderDialogTask() {
+  const task: Task = {
+    id: 'task',
+    name: 'Task',
+    projectId: 'project',
+    agentIds: ['agent'],
+    shellAgentIds: [],
+    notes: '',
+    gitIsolation: 'none',
+    branchName: '',
+    worktreePath: '/tmp/task',
+    lastPrompt: '',
+  };
+  onTestFinished(() => setActiveTask('other-task'));
+  const container = document.createElement('div');
+  document.body.append(container);
+  dispose = render(
+    () => <TaskPanel task={task} isActive={store.activeTaskId === 'task'} />,
+    container,
+  );
+}
+const dialogOverlay = () => expectDefined(document.querySelector<HTMLElement>('.dialog-overlay'));
+const closeNote = () =>
+  expectDefined(document.querySelector<HTMLTextAreaElement>('.test-close-note'));
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+it("hides a task's open dialog while another task is active and restores it on return", async () => {
+  setActiveTask('task');
+  renderDialogTask();
+  pending.set({ type: 'close', taskId: 'task' });
+  const start = () => expectDefined(document.querySelector<HTMLButtonElement>('.test-close-start'));
+  closeNote().value = 'Typed before the switch';
+  start().click();
+  closeNote().focus();
+
+  // Such as a notification click: another task becomes active under the dialog.
+  setActiveTask('other-task');
+  expect(dialogOverlay().hidden).toBe(true);
+  expect(dialogOverlay().style.display).toBe('none');
+  expect(topDialog()).toBeNull();
+  // Escape belongs to the task now shown, not to the hidden dialog.
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await nextFrame();
+  expect(document.querySelector('.test-close-note')).not.toBeNull();
+
+  setActiveTask('task');
+  expect(dialogOverlay().hidden).toBe(false);
+  expect(dialogOverlay().style.display).toBe('flex');
+  expect(topDialog()).not.toBeNull();
+  expect(closeNote().value).toBe('Typed before the switch');
+  expect(start().textContent).toBe('Running');
+  // Focus left with the hidden dialog; returning gives it back to the note.
+  (document.activeElement as HTMLElement | null)?.blur();
+  await nextFrame();
+  expect(document.activeElement).toBe(closeNote());
+});
+
+it("keeps a background task's dialog hidden when it opens without a click there", () => {
+  renderDialogTask();
+  // Such as Close offered once a merge lands while the user works elsewhere.
+  pending.set({ type: 'close', taskId: 'task' });
+  expect(store.activeTaskId).toBe('other-task');
+  expect(dialogOverlay().hidden).toBe(true);
+});
+
+it("hides a dialog the task's terminal opened while another task is active", () => {
+  setActiveTask('task');
+  renderDialogTask();
+  terminalDialog.open();
+  expect(dialogOverlay().hidden).toBe(false);
+
+  setActiveTask('other-task');
+  expect(dialogOverlay().hidden).toBe(true);
+});
+
+it('shows a dialog opened in a background column by a button that keeps its click', async () => {
+  renderDialogTask();
+  const opener = expectDefined(document.querySelector<HTMLButtonElement>('.test-terminal-restart'));
+  opener.focus();
+  opener.click();
+  expect(store.activeTaskId).toBe('task');
+  expect(dialogOverlay().hidden).toBe(false);
+  await nextFrame();
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await nextFrame();
+  // Focus goes back to where it was as the dialog opened. A real click lets the
+  // task's own focus land first, so there it is the task's terminal or prompt.
+  expect(document.activeElement).toBe(opener);
+});
+
+it('leaves focus on a menu opened in a background column', async () => {
+  // Nothing focused in this task yet: becoming active would focus its prompt.
+  focusedPanel.set(undefined);
+  onTestFinished(() => {
+    focusedPanel.set('prompt');
+    document.querySelectorAll('[role="menu"]').forEach((menu) => menu.remove());
+  });
+  renderDialogTask();
+  expectDefined(document.querySelector<HTMLButtonElement>('.test-open-menu')).click();
+  expect(store.activeTaskId).toBe('task');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.activeElement?.getAttribute('role')).toBe('menu');
+});
+
+it('leaves a background task in the background for a control that opts out', () => {
+  renderDialogTask();
+  expectDefined(document.querySelector<HTMLButtonElement>('.test-keeps-background')).click();
+  expect(store.activeTaskId).toBe('other-task');
+});
+
+it('leaves the task switch to whoever asks for Finish on a background task', () => {
+  const task: Task = {
+    id: 'task',
+    name: 'Task',
+    projectId: 'project',
+    agentIds: ['agent'],
+    shellAgentIds: [],
+    notes: '',
+    gitIsolation: 'worktree',
+    branchName: 'task/x',
+    worktreePath: '/tmp/task',
+    lastPrompt: '',
+  };
+  onTestFinished(() => setActiveTask('other-task'));
+  const container = document.createElement('div');
+  document.body.append(container);
+  dispose = render(
+    () => <TaskPanel task={task} isActive={store.activeTaskId === 'task'} />,
+    container,
+  );
+  // Such as Merge on a board card: the board switches inside its own view transition.
+  pending.set({ type: 'finish', taskId: 'task' });
+  expect(store.activeTaskId).toBe('other-task');
+});
+
+it('keeps focus out of the task left behind when a dialog that opened in the background closes', async () => {
+  const otherTaskPrompt = document.createElement('textarea');
+  document.body.append(otherTaskPrompt);
+  onTestFinished(() => otherTaskPrompt.remove());
+  renderDialogTask();
+  pending.set({ type: 'close', taskId: 'task' });
+  otherTaskPrompt.focus();
+
+  setActiveTask('task');
+  await nextFrame();
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  expect(document.querySelector('.test-close-note')).toBeNull();
+  await nextFrame();
+  expect(document.activeElement).not.toBe(otherTaskPrompt);
+});
+
+it.each([
+  ['Finish', '.test-finish-open', '.test-finish-cleanup'],
+  ['Close', '.test-close-open', '.test-close-note'],
+])('brings its task forward when %s is clicked in a background column', (_, opener, field) => {
+  const task: Task = {
+    id: 'task',
+    name: 'Task',
+    projectId: 'project',
+    agentIds: ['agent'],
+    shellAgentIds: [],
+    notes: '',
+    gitIsolation: 'worktree',
+    branchName: 'task/x',
+    worktreePath: '/tmp/task',
+    lastPrompt: '',
+  };
+  onTestFinished(() => setActiveTask('other-task'));
+  const container = document.createElement('div');
+  document.body.append(container);
+  dispose = render(
+    () => <TaskPanel task={task} isActive={store.activeTaskId === 'task'} />,
+    container,
+  );
+  // The real button stops the click before the column would activate the task.
+  expectDefined(container.querySelector<HTMLButtonElement>(opener)).click();
+  expect(store.activeTaskId).toBe('task');
+  const shown = document.querySelector(field);
+  expect(shown).not.toBeNull();
+  expect(shown?.closest('[hidden]')).toBeNull();
 });

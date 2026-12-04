@@ -2,14 +2,18 @@ import { Match, Show, Switch, type JSX } from 'solid-js';
 import { CloseIcon } from '../../components/icons';
 import { rootIndexOf } from '../../lib/tour-tree';
 import type { DocTour } from './create-doc-tour';
+import type { TourVoice } from './create-tour-voice';
 import { TourNotes } from './TourNotes';
 import { AskField, TourStop } from './TourStop';
+import { PlayButton, VoiceLineView } from './TourVoice';
 
 interface BalloonProps {
   tour: DocTour;
   /** Brings the passage on show back into view. */
   onShowPassage: () => void;
   onImprove: (brief: string) => void;
+  /** The narrating voice and asking by voice; absent while voice tours are off and on a played agent tour. */
+  voice?: TourVoice;
 }
 
 /** What the balloon is about, said in its head: where in the document, or which view. */
@@ -21,9 +25,11 @@ function headOf(tour: DocTour): { badge: string; label: string; count?: string }
   const node = c.currentNode();
   if (!node) return { badge: '·', label: 'Document tour' };
   const stop = rootIndexOf(c.tree(), node.id) + 1;
+  // An agent's page numbers its sections as the badge does, so its title alone says where.
+  const where = tour.played ? c.tree()[stop - 1]?.card.title : tour.headingOf(node);
   return {
     badge: node.question === undefined ? String(stop) : '↳',
-    label: tour.headingOf(node) ?? 'Document tour',
+    label: where ?? 'Document tour',
     count: `${stop} of ${c.tree().length}`,
   };
 }
@@ -45,6 +51,7 @@ function Head(props: BalloonProps): JSX.Element {
         {head().label}
       </button>
       <span class="doc-tour-count">{head().count}</span>
+      <Show when={props.voice}>{(voice) => <PlayButton voice={voice().player} />}</Show>
       <button
         type="button"
         class="doc-tour-round is-quiet"
@@ -59,7 +66,7 @@ function Head(props: BalloonProps): JSX.Element {
 }
 
 /** The reader's own passage, up for a question the tour did not plan for. */
-function PickCard(props: { tour: DocTour }): JSX.Element {
+function PickCard(props: { tour: DocTour; voice?: TourVoice }): JSX.Element {
   const c = () => props.tour.controller;
   return (
     <>
@@ -77,7 +84,8 @@ function PickCard(props: { tour: DocTour }): JSX.Element {
         <AskField
           autofocus
           placeholder="Ask about this passage…"
-          onAsk={(question) => props.tour.askAboutPick(question)}
+          talk={props.voice?.talk}
+          onAsk={(question) => void props.tour.askAboutPick(question)}
         />
       </Show>
       <footer class="doc-tour-foot">
@@ -99,9 +107,13 @@ function Waiting(props: { tour: DocTour }): JSX.Element {
         <>
           <p class="doc-tour-working" role="status">
             <span class="inline-spinner" aria-hidden="true" />
-            Reading the document… {c().elapsedSeconds()}s
+            {props.tour.checksCode() ? 'Reading the document and the code' : 'Reading the document'}
+            … {c().elapsedSeconds()}s
           </p>
-          <p class="doc-tour-origin">The first stop appears here, on the passage it explains.</p>
+          <p class="doc-tour-origin">
+            The first stop appears here, on the passage it explains.
+            <Show when={props.tour.checksCode()}> Checking the code takes a few minutes.</Show>
+          </p>
           <footer class="doc-tour-foot">
             <button type="button" class="doc-tour-link" onClick={() => props.tour.stop()}>
               Cancel
@@ -130,15 +142,16 @@ export function TourBalloon(props: BalloonProps): JSX.Element {
   return (
     <>
       <Head {...props} />
+      <Show when={props.voice}>{(voice) => <VoiceLineView voice={voice().player} />}</Show>
       <Switch fallback={<Waiting tour={props.tour} />}>
         <Match when={props.tour.view() === 'notes'}>
           <TourNotes tour={props.tour} onImprove={props.onImprove} />
         </Match>
         <Match when={props.tour.pick()}>
-          <PickCard tour={props.tour} />
+          <PickCard tour={props.tour} voice={props.voice} />
         </Match>
         <Match when={props.tour.controller.currentNode()}>
-          {(node) => <TourStop tour={props.tour} node={node()} />}
+          {(node) => <TourStop tour={props.tour} node={node()} talk={props.voice?.talk} />}
         </Match>
       </Switch>
     </>

@@ -34,6 +34,7 @@ import type { PlanStep } from '../../electron/shared/agent-plan';
 import type { CloseSuggestion } from '../../electron/shared/close-suggestion';
 import type { TaskVisit } from '../lib/task-visit';
 import type { TaskFinishItems } from '../lib/finish-items';
+import type { TaskFinishRequest } from '../../electron/shared/finish-request';
 import type { TaskSuggestion } from '../../electron/shared/task-suggestion';
 import type { ReviewDismissal } from '../lib/review-summary';
 import type { ReviewModelSettings } from '../lib/task-review';
@@ -127,7 +128,8 @@ export interface Project {
   color: string;
   /** Optional glyph shown instead of the color square, tinted with `color`. */
   icon?: ProjectIconId;
-  branchPrefix?: string; // default "task" if unset
+  /** Plain prefix ("task") or full pattern with {name}, {date}, {id}; default "task". */
+  branchPrefix?: string;
   deleteBranchOnClose?: boolean; // default true if unset
   defaultGitIsolation?: GitIsolationMode;
   defaultBaseBranch?: string;
@@ -373,6 +375,8 @@ export interface Task {
   snoozedUntilCi?: boolean;
   /** Auto-sends the PR's CI failures and merge conflicts to the agent while set. */
   prBabysit?: PrBabysit;
+  /** PR URLs auto-babysit already turned Babysit on for (or tried to), so each gets one try. */
+  autoBabysatPrs?: string[];
   collapsed?: boolean;
   savedAgentDef?: AgentDef;
   savedAgentDefs?: AgentDef[];
@@ -435,6 +439,8 @@ export interface Task {
   promptInputRevealed?: boolean;
   terminalInputPending?: boolean;
   terminalInputPendingFromQuestion?: boolean;
+  /** A pasted prompt awaiting review in its original terminal launch. */
+  interruptedPromptPaste?: { agentId: string; generation: number };
   delegationParent?: boolean;
   delegationPaused?: boolean;
   integrationPolicy?: IntegrationPolicy;
@@ -479,6 +485,8 @@ export interface Task {
   lastVisit?: TaskVisit;
   /** Loose ends the agent recorded through `finish_items_publish`, shown in the Finish dialog. */
   finishItems?: TaskFinishItems;
+  /** The agent's `request_finish`: the commit it declared ready, shown as a Finish card. */
+  finishRequest?: TaskFinishRequest;
   /** Separate tasks the agent suggested through `suggest_task`, previewed before anything starts. */
   taskSuggestions?: TaskSuggestion[];
   /** Runtime-only: a review is running, or the last one failed. */
@@ -552,6 +560,8 @@ export interface PersistedTask {
   snoozedUntilCi?: boolean;
   /** Auto-sends the PR's CI failures and merge conflicts to the agent while set. */
   prBabysit?: PrBabysit;
+  /** PR URLs auto-babysit already turned Babysit on for (or tried to), so each gets one try. */
+  autoBabysatPrs?: string[];
   collapsed?: boolean;
   savedAgentSessionIds?: (string | null)[];
   savedSelectedAgentIndex?: number;
@@ -612,6 +622,8 @@ export interface PersistedTask {
   lastVisit?: unknown;
   /** Validated on load. */
   finishItems?: unknown;
+  /** Validated on load. */
+  finishRequest?: unknown;
   /** Validated on load. */
   taskSuggestions?: unknown;
   /** Validated on load. */
@@ -678,7 +690,10 @@ export interface PersistedState {
   autoTrustFolders?: boolean;
   showPlans?: boolean;
   kanbanHideDetails?: boolean;
+  docTourCards?: boolean;
+  agentTourFocus?: boolean;
   modelTaskNames?: boolean;
+  autoBabysit?: boolean;
   taskNameModel?: TaskNameModelId;
   briefModel?: BriefModelId;
   showCards?: boolean;
@@ -721,6 +736,8 @@ export interface PersistedState {
   mcpOrchestrationEnabled?: boolean;
   allowCrossProjectReads?: boolean;
   documentWorkspacesEnabled?: boolean;
+  voiceToursEnabled?: boolean;
+  voiceSpeed?: number;
   documentFullWidth?: boolean;
   coordinatorNotificationDelayMs?: number;
   maxIndependentTasksPerCreator?: number;
@@ -833,8 +850,14 @@ export interface AppStore {
   showPlans: boolean;
   /** Plan cards leave out their description and checklist. */
   kanbanHideDetails: boolean;
+  /** A task's plan and document tours show as cards, not on the text itself. */
+  docTourCards: boolean;
+  /** An agent's tour plays on a page of its own cards, not as cards. */
+  agentTourFocus: boolean;
   /** Opt-in: ask a cheap model for a short title when a task is named from its prompt. */
   modelTaskNames: boolean;
+  /** Opt-in: turn Babysit on by itself once for each new PR of a task. */
+  autoBabysit: boolean;
   taskNameModel: TaskNameModelId;
   /** The default AI model: AI cards set to "default", and PR drafts. */
   briefModel: BriefModelId;
@@ -904,6 +927,8 @@ export interface AppStore {
   showArena: boolean;
   /** The Visualizations view covers the window. */
   showVisualizations: boolean;
+  /** The Visualizations view shows the active task beside its page; never persisted. */
+  vizSidePanel: boolean;
   /** Visualizations the user added, oldest first; the built-in ones are not stored. */
   visualizations: VizPage[];
   /** The visualization last shown; null, or an id no longer known, means the built-in one. */
@@ -949,6 +974,10 @@ export interface AppStore {
   /** Opt-in: top-level agents may read (never prompt) tasks in other projects, confirmed per session. */
   allowCrossProjectReads: boolean;
   documentWorkspacesEnabled: boolean;
+  /** Experimental: on-page tours can be narrated aloud and asked by voice. */
+  voiceToursEnabled: boolean;
+  /** Narration speed, one of VOICE_SPEEDS; 1 is the voice's natural pace. */
+  voiceSpeed: number;
   /** Let the rendered document take the whole column instead of a reading width. */
   documentFullWidth: boolean;
   /** Project whose document workspace is open in the task area. */
