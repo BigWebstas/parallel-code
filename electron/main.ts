@@ -18,6 +18,7 @@ import { stopAllTaskScreens } from './ipc/task-screens.js';
 import { removeAllCanvasConfigs } from './mcp/canvas-config.js';
 import { stopAllPlanWatchers } from './ipc/plans.js';
 import { stopAllDocumentWork } from './documents/register.js';
+import { stopVoice } from './voice/register.js';
 import { verificationRunner } from './ipc/verify.js';
 import { IPC } from './ipc/channels.js';
 import { gateIpcHandlersOn, resolveLoginShellEnv } from './login-env.js';
@@ -143,6 +144,11 @@ function createWindow() {
     ...initial.bounds,
     icon: getIconPath(),
     frame: process.platform === 'darwin',
+    // Electron 43+ rounds a frameless window's corners on Linux, which would
+    // clip the square border the renderer draws (`data-window-border`). Linux
+    // only, the one platform where 43 changed the look: Windows 11 already
+    // rounded them, and the macOS window keeps its native frame.
+    roundedCorners: process.platform === 'linux' ? false : undefined,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : undefined,
     // Centre the 16px-tall traffic-light buttons on the renderer's 32px
     // `.mac-titlebar-spacer` row (y + 8 = 16), so they line up with the
@@ -357,6 +363,7 @@ app.on('will-quit', () => {
   stopAgentHookRuntime();
   stopAllPlanWatchers();
   stopAllDocumentWork();
+  stopVoice();
 });
 
 // "Keep them alive in the background" hides the window; without this the dock
