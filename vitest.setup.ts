@@ -42,3 +42,15 @@ if (!process.env.GIT_CONFIG_COUNT) {
   process.env.GIT_CONFIG_KEY_0 = 'core.autocrlf';
   process.env.GIT_CONFIG_VALUE_0 = 'false';
 }
+
+/**
+ * happy-dom 21 has no Popover API and no top layer. A no-op `showPopover`
+ * lets panels that open there render in place, as they did before.
+ */
+if (typeof HTMLElement !== 'undefined' && !('showPopover' in HTMLElement.prototype)) {
+  Object.assign(HTMLElement.prototype, {
+    showPopover() {
+      // Nothing to lift the element into.
+    },
+  });
+}
