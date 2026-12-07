@@ -1,10 +1,11 @@
-import { spawn, type ChildProcess } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import type { BrowserWindow } from 'electron';
 import { validateCommand, ENV_BLOCK_LIST } from './pty.js';
 import { loadEnvFile } from './env-file.js';
+import { resolveWindowsLaunch } from '../windows-launch.js';
+import { spawnStreamed, type StreamedProcess } from './off-thread-spawn.js';
 import { projectAgentEnv } from './project-env.js';
 import { warn as logWarn } from '../log.js';
 import { defaultCodexEffort, defaultCodexModel, listCodexModels } from './codex-models.js';
@@ -17,7 +18,6 @@ import {
   askCodePromptLimit,
   askCodeSystemPrompt,
   askCodeTimeoutMs,
-  isStructuredPurpose,
   readsWorktree,
   type AskCodePurpose,
 } from './ask-code-purpose.js';
@@ -52,7 +52,7 @@ interface AskCodeRequest {
   projectId?: string;
 }
 
-const activeRequests = new RequestRegistry<ChildProcess>({
+const activeRequests = new RequestRegistry<StreamedProcess>({
   maxConcurrent: ASK_CODE_MAX_CONCURRENT,
   timeoutMs: ASK_CODE_TIMEOUT_MS,
 });
@@ -142,8 +142,6 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
     return;
   }
 
-  // Structured purposes (tours) pipe their prompt over stdin and answer with JSON.
-  const isStructured = isStructuredPurpose(args.purpose);
   assertPromptWithinLimit(prompt, askCodePromptLimit(args.purpose));
   assertCanStart(activeRequests, requestId);
 
@@ -164,11 +162,11 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
   const reads = readsWorktree(args.purpose);
   const login = reads ? reviewLogin(baseEnv) : { args: [], env: baseEnv };
 
-  const proc = spawn(
+  const env = login.env;
+  const launch = resolveWindowsLaunch(
     'claude',
     [
       '-p',
-      ...(isStructured ? [] : [prompt]),
       '--output-format',
       'text',
       '--model',
@@ -194,12 +192,9 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
         : '--append-system-prompt',
       askCodeSystemPrompt(args.purpose),
     ],
-    {
-      cwd,
-      env: login.env,
-      stdio: [isStructured ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    },
+    login.env,
   );
+  const proc = spawnStreamed(launch.file, launch.args, { cwd, env });
 
   const send = sendToChannel;
 
@@ -235,17 +230,16 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
     }
   });
 
-  if (isStructured) {
-    // Large diffs exceed OS argument-size limits; Claude supports piped input.
-    proc.stdin?.on('error', (err: Error) => {
-      if (!session.complete()) return;
-      session.cleanup();
-      send({ type: 'error', text: `Could not send model prompt: ${err.message}` });
-      send({ type: 'done', exitCode: 1 });
-      proc.kill('SIGTERM');
-    });
-    proc.stdin?.end(prompt);
-  }
+  // Prompts can exceed OS argument-size limits (about 32k characters on
+  // Windows, and large diffs anywhere), so Claude reads them from stdin.
+  proc.stdin?.on('error', (err: Error) => {
+    if (!session.complete()) return;
+    session.cleanup();
+    send({ type: 'error', text: `Could not send the prompt to Claude: ${err.message}` });
+    send({ type: 'done', exitCode: 1 });
+    proc.kill('SIGTERM');
+  });
+  proc.stdin?.end(prompt);
 }
 
 type ChannelMessage = { type: 'chunk' | 'error'; text: string };
@@ -309,11 +303,12 @@ function asText(value: unknown): string {
  */
 function askAboutCodeCodex(args: AskCodeRequest, send: (msg: unknown) => void): void {
   validateCommand('codex');
+  const env = askCodeEnv(args.envFile, args.projectId);
   // Named even when the reader picked none, so the model shown is the one that runs.
   const listed = listCodexModels();
   const model = args.model || defaultCodexModel(listed);
   const effort = args.effort || defaultCodexEffort(model, listed);
-  const proc = spawn(
+  const launch = resolveWindowsLaunch(
     'codex',
     [
       'exec',
@@ -330,12 +325,9 @@ function askAboutCodeCodex(args: AskCodeRequest, send: (msg: unknown) => void): 
       ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       '-',
     ],
-    {
-      cwd: args.cwd,
-      env: askCodeEnv(args.envFile, args.projectId),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
+    env,
   );
+  const proc = spawnStreamed(launch.file, launch.args, { cwd: args.cwd, env });
 
   const session = AskCodeSession.start(
     activeRequests,

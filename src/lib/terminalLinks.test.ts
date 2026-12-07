@@ -215,6 +215,18 @@ describe('matchTerminalPaths', () => {
     expect(matchTerminalPaths('cd src/store/ then')).toEqual([]);
   });
 
+  it('matches Windows drive, UNC, and backslash-relative paths', () => {
+    expect(matchTerminalPaths('open C:\\w\\a.ts:12 now')).toEqual([
+      { index: 5, text: 'C:\\w\\a.ts:12' },
+    ]);
+    expect(matchTerminalPaths('open C:/w/a.ts here')).toEqual([{ index: 5, text: 'C:/w/a.ts' }]);
+    expect(matchTerminalPaths('open \\\\srv\\share\\a.ts here')).toEqual([
+      { index: 5, text: '\\\\srv\\share\\a.ts' },
+    ]);
+    expect(matchTerminalPaths('edit src\\store\\tasks.ts')).toEqual([
+      { index: 5, text: 'src\\store\\tasks.ts' },
+    ]);
+  });
   it('keeps the file:// scheme as part of the link', () => {
     expect(matchTerminalPaths('open file:///home/a/.tmp/index.html now')).toEqual([
       { index: 5, text: 'file:///home/a/.tmp/index.html' },

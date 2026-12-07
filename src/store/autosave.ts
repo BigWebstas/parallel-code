@@ -98,6 +98,7 @@ function structuralSnapshot(): string {
           id,
           {
             browserUrl: t.browserUrl,
+            closeError: t.closingStatus === 'error' ? t.closingError : undefined,
             portBase: t.portBase,
             mindMap: t.mindMap,
             agentTour: t.agentTour?.payload,

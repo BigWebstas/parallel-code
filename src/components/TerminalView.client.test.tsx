@@ -229,6 +229,17 @@ describe('TerminalView', () => {
     expect(onTranscriptMarksReady).toHaveBeenLastCalledWith(undefined);
   });
 
+  it('does not start an agent for a task whose close failed', async () => {
+    setStore('tasks', 'task-1', { id: 'task-1', closingStatus: 'error' } as Task);
+    try {
+      mountTerminal();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === IPC.SpawnAgent)).toEqual([]);
+    } finally {
+      setStore('tasks', 'task-1', undefined as unknown as Task);
+    }
+  });
+
   it("hands the task's port to the terminal, under any env the caller passes", async () => {
     setStore('tasks', 'task-1', { id: 'task-1', portBase: 20050 } as Task);
     try {
@@ -256,6 +267,18 @@ describe('TerminalView', () => {
     await vi.waitFor(() =>
       expect(writesToAgent()).toEqual([expect.objectContaining({ data: 'hi' })]),
     );
+  });
+
+  it('flushes user input immediately on the leading edge once pty is ready', async () => {
+    const term = mountTerminal();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith(IPC.SpawnAgent, expect.anything()));
+    resolveSpawn();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(writesToAgent()).toEqual([]);
+
+    term.input('a');
+    // Leading-edge flush delivers immediately without waiting for debounce timer
+    expect(writesToAgent()).toEqual([expect.objectContaining({ data: 'a' })]);
   });
 
   it('forwards approval Enter while retaining the terminal draft until it is submitted', async () => {
@@ -360,6 +383,36 @@ describe('TerminalView', () => {
       listener({ type: 'Data', data: new TextEncoder().encode('ready') });
 
     await vi.waitFor(() => expect(onData).toHaveBeenCalled());
+  });
+
+  it('copies a finished mouse selection to the clipboard', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const term = mountTerminal();
+    term.write('hello world');
+    await new Promise((resolve) => term.write('', () => resolve(undefined)));
+
+    term.element?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    term.select(0, 0, 5);
+    window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }));
+
+    expect(writeText).toHaveBeenCalledWith('hello');
+  });
+
+  it('pastes the clipboard on right-click', async () => {
+    invoke.mockImplementation((cmd: string) =>
+      Promise.resolve(
+        cmd === IPC.ResolveClipboardPaste ? { kind: 'text', text: 'pasted' } : undefined,
+      ),
+    );
+    const term = mountTerminal();
+    const paste = vi.spyOn(term, 'paste');
+
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    term.element?.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(paste).toHaveBeenCalledWith('pasted'));
   });
 });
 

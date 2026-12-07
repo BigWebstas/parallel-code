@@ -1,5 +1,3 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -58,8 +56,9 @@ import type {
   SessionRequest,
   TaskAuthorityInput,
 } from '../shared/delegation-types.js';
+import { appExecFile } from '../ipc/git-exec.js';
 
-const exec = promisify(execFile);
+const exec = appExecFile;
 const MAX_PROMPT_BYTES = 64 * 1024;
 // One sender may fill only a quarter of an inbox and a quarter of the global ceiling,
 // so a chatty agent cannot lock its peers out of a recipient or the project.
@@ -169,6 +168,27 @@ function timeout(value: unknown): number {
 }
 async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await exec('git', args, { cwd, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
+}
+
+/**
+ * Whether a path from `git worktree list` names the same directory as the
+ * realpath'd task worktree. Git prints worktree paths with forward slashes on
+ * every platform, while realpath returns the platform separator, so comparing
+ * them literally rejects every worktree task on Windows. Windows paths are also
+ * case-insensitive. Off Windows both sides are already canonical absolute
+ * POSIX paths, so the strings are compared as they are.
+ */
+export function listedWorktree(
+  gitPath: string,
+  target: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === 'win32') {
+    const normalize = (value: string): string =>
+      value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return normalize(gitPath) === normalize(target);
+  }
+  return gitPath === target;
 }
 
 /** Identity comes only from acknowledged desktop lifecycle operations, never display broadcasts. */
@@ -308,7 +328,11 @@ export class DelegationService {
         realpath(resolve(projectRoot, projectCommon)),
         realpath(resolve(worktreePath, taskCommon)),
       ]);
-      if (a !== b || !worktrees.split('\0').includes(`worktree ${worktreePath}`))
+      const listed = worktrees
+        .split('\0')
+        .filter((entry) => entry.startsWith('worktree '))
+        .map((entry) => entry.slice('worktree '.length));
+      if (a !== b || !listed.some((entry) => listedWorktree(entry, worktreePath)))
         throw new DelegationError('Task is not a worktree of this project');
       validateBranchName(input.branchName, 'branchName');
     }

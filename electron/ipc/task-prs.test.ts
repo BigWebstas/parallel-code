@@ -16,7 +16,11 @@ vi.mock('./pr-checks.js', async (importOriginal) => ({
 }));
 vi.mock('./nested-repos.js', () => ({ findNestedRepos: mockFindNestedRepos }));
 vi.mock('./git.js', () => ({ getMainBranch: mockGetMainBranch }));
-vi.mock('./git-exec.js', () => ({ exec: mockExec, MAX_BUFFER: 1024 }));
+vi.mock('./git-exec.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./git-exec.js')>()),
+  exec: mockExec,
+  MAX_BUFFER: 1024,
+}));
 
 import { detectTaskPrs } from './task-prs.js';
 
@@ -30,7 +34,7 @@ beforeEach(() => {
   mockFindNestedRepos.mockResolvedValue([]);
   mockExec.mockResolvedValue({ stdout: '' });
   mockListOpenPrUrls.mockImplementation((repoPath: string, branch: string) => {
-    const result = prsByRepo.get(`${repoPath}@${branch}`) ?? [];
+    const result = prsByRepo.get(`${repoPath.replace(/\\/g, '/')}@${branch}`) ?? [];
     return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
   });
 });

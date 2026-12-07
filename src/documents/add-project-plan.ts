@@ -1,4 +1,5 @@
 import type { DocumentFolderInfo } from './types';
+import { pathBasename } from '../lib/path';
 
 /** How a folder opens: task terminals, or the document workspace. */
 export type AddProjectKind = 'code' | 'document';
@@ -39,12 +40,7 @@ export function isAbsoluteFolder(folder: string): boolean {
   return /^(?:[\\/]|[a-z]:[\\/])/i.test(folder);
 }
 
-/** `/notes/design/` or `C:\notes\design` → `design`; the root names itself. */
+/** `/notes/design/` → `design`; the root names itself. */
 export function folderName(folder: string): string {
-  return (
-    folder
-      .replace(/[\\/]+$/, '')
-      .split(/[\\/]/)
-      .pop() || folder
-  );
+  return pathBasename(folder) || folder;
 }

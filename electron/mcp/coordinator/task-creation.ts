@@ -282,7 +282,7 @@ async function createTaskUnchecked(
       task.doneToken = doneToken;
       const { mcpConfig } = buildTaskMcpConfig(
         task,
-        { serverPath, serverUrl, subtaskToken, doneToken },
+        { serverPath, serverUrl, subtaskToken, doneToken, inContainer: !!dockerContainerName },
         c.sessionMcpProvider,
       );
       subTaskMcpConfig = mcpConfig;

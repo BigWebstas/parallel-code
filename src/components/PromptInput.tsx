@@ -864,6 +864,18 @@ export function PromptInput(props: PromptInputProps) {
 
   let textareaRef: HTMLTextAreaElement | undefined;
 
+  createEffect(() => {
+    const val = text();
+    if (textareaRef && textareaRef.value !== val) {
+      const start = textareaRef.selectionStart;
+      const end = textareaRef.selectionEnd;
+      textareaRef.value = val;
+      if (document.activeElement === textareaRef && start !== null && end !== null) {
+        textareaRef.setSelectionRange(Math.min(start, val.length), Math.min(end, val.length));
+      }
+    }
+  });
+
   function hasUserPromptDraft(staged = props.stagedNotification): boolean {
     return hasUserPromptDraftText(text(), props.autoSendChildUpdates ? staged?.text : undefined);
   }
@@ -1105,6 +1117,7 @@ export function PromptInput(props: PromptInputProps) {
           classList={{ 'prompt-textarea--labelled': !!staged() }}
           ref={(el) => {
             textareaRef = el;
+            el.value = text();
             props.ref?.(el);
           }}
           rows={3}
@@ -1140,6 +1153,7 @@ export function PromptInput(props: PromptInputProps) {
             'font-family': "'JetBrains Mono', monospace",
             resize: 'none',
             outline: 'none',
+            'overflow-y': 'auto',
             opacity: questionActive() || suspended() ? '0.5' : '1',
           }}
         />

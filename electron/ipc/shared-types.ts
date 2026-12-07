@@ -211,6 +211,8 @@ export interface RemoteDivergence {
 export interface DeleteTaskResult {
   /** Set when the project's teardown script did not pass; the worktree was removed anyway. */
   teardownWarning?: string;
+  /** Set when Windows kept the worktree folder locked: the task is closed and the folder is deleted later. */
+  leftoverFolder?: string;
 }
 
 export interface MergeResult {
@@ -449,7 +451,7 @@ export type EslintQualityResult =
   | { status: 'unavailable'; message: string };
 
 /** Agents whose subscription rate limits the app can read. */
-export type UsageProvider = 'claude' | 'codex';
+export type UsageProvider = 'claude' | 'codex' | 'antigravity';
 
 export interface UsageWindow {
   /** Percent of the window consumed, 0–100. */
@@ -481,6 +483,20 @@ export type UsageResult =
   | { status: 'unavailable'; reason: string }
   /** Transient failure — the renderer keeps its last good snapshot. */
   | { status: 'error'; message: string };
+
+/** The renderer's view of one provider's usage, also served to the phone. */
+export interface UsageState {
+  fiveHour: UsageWindow | null;
+  sevenDay: UsageWindow | null;
+  creditUsage?: CreditUsage | null;
+  /** When the current windows were fetched; null until the first success. */
+  fetchedAt: number | null;
+  /** `unavailable` means no subscription login — the bar hides. `error` keeps the last snapshot. */
+  status: 'idle' | 'ok' | 'error' | 'unavailable';
+  error: string | null;
+  /** Whether a background or user-initiated refresh is currently in flight. */
+  refreshing?: boolean;
+}
 
 /** One OS process in the resources panel. */
 export interface ResourceProcess {

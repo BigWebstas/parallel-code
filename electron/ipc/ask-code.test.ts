@@ -13,6 +13,11 @@ import {
 } from '../shared/understanding-limits.js';
 
 vi.mock('child_process', () => ({ spawn: vi.fn() }));
+// No agent CLI is "installed" for these tests: commands stay bare, as with a failed `where`.
+vi.mock('./command-path.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./command-path.js')>()),
+  findCommandPaths: () => [],
+}));
 vi.mock('./pty.js', () => ({ validateCommand: vi.fn(), ENV_BLOCK_LIST: new Set(['PATH']) }));
 vi.mock('./env-file.js', () => ({
   loadEnvFile: vi.fn(() => ({})),
@@ -57,8 +62,6 @@ const PURPOSES = [
   },
 ] as const;
 
-const STRUCTURED = PURPOSES.filter((entry) => entry.purpose !== undefined);
-
 function mockProc() {
   const proc = Object.assign(new EventEmitter(), {
     stdin: Object.assign(new EventEmitter(), { end: vi.fn() }),
@@ -91,7 +94,7 @@ describe('Claude code Q&A deadlines', () => {
         provider: 'claude',
         purpose,
       });
-      expect(proc.stdin.end).toHaveBeenCalledTimes(purpose ? 1 : 0);
+      expect(proc.stdin.end).toHaveBeenCalledExactlyOnceWith('Explain this code');
       expect(spawn).toHaveBeenCalledWith(
         'claude',
         expect.arrayContaining([systemPrompt]),
@@ -113,12 +116,13 @@ describe('Claude code Q&A deadlines', () => {
     },
   );
 
-  it.each(STRUCTURED)(
+  it.each(PURPOSES)(
     'pipes a large $purpose prompt to Claude and handles an early stdin failure once',
     ({ purpose, promptLimit }) => {
       const proc = mockProc();
       const send = vi.fn();
       const win = { isDestroyed: () => false, webContents: { send } } as unknown as BrowserWindow;
+      // Every limit is past Windows' ~32k-character command line.
       const prompt = 'x'.repeat(promptLimit);
       askAboutCode(win, {
         requestId: `large-${purpose}`,
@@ -137,7 +141,7 @@ describe('Claude code Q&A deadlines', () => {
       proc.emit('close', 1);
       expect(send).toHaveBeenCalledWith('channel:test', {
         type: 'error',
-        text: 'Could not send model prompt: broken pipe',
+        text: 'Could not send the prompt to Claude: broken pipe',
       });
       expect(send.mock.calls.filter(([, message]) => message.type === 'done')).toHaveLength(1);
       expect(proc.kill).toHaveBeenCalledWith('SIGTERM');

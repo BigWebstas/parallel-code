@@ -8,9 +8,20 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { registerAllHandlers } from './ipc/register.js';
-import { registerLogHandler, warn as logWarn } from './log.js';
+import {
+  registerLogHandler,
+  initFileLogging,
+  getLogFilePath,
+  checkPersistedVerboseLogging,
+  isDebugForced,
+  info as logInfo,
+  warn as logWarn,
+  error as logError,
+} from './log.js';
 import { loadAppState } from './ipc/persistence.js';
 import { reconcileWorktreeIntents } from './ipc/worktree-intents.js';
+import { openDeferredRemovals } from './ipc/deferred-worktree-removals.js';
+import { retryDeferredWorktreeRemoval } from './ipc/git-worktree.js';
 import { getUserDataDir } from './user-data-dir.js';
 import { installIpcTracing } from './ipc/trace.js';
 import { startAgentHookRuntime, stopAgentHookRuntime } from './agent-hooks/runtime.js';
@@ -32,6 +43,26 @@ import { guardFrameNavigation, registerVizFrameProtocol } from './viz-frame.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Initialize file logging as early as possible so all startup logs and
+// uncaught exceptions are captured to disk.
+try {
+  initFileLogging(getUserDataDir());
+} catch {
+  // Best effort if userData is unavailable
+}
+
+process.on('uncaughtException', (err) => {
+  logError('main', 'Uncaught exception in main process', {
+    err: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error ? err.stack : undefined,
+  });
+});
+process.on('unhandledRejection', (reason) => {
+  logWarn('main', 'Unhandled promise rejection in main process', {
+    reason: reason instanceof Error ? reason.message : String(reason),
+  });
+});
 
 // One running copy per profile, and the lock is taken here rather than beside the
 // window wiring because Electron's guidance is to take it as early as possible and
@@ -65,6 +96,26 @@ if (!shouldStartApp) app.quit();
 // eviction for GPU-process crashes on weak GPUs. The switch also raises the
 // worker-context limit to the same value (unused — no WebGL in our workers).
 app.commandLine.appendSwitch('max-active-webgl-contexts', '64');
+if (process.platform === 'win32') {
+  // On Windows, offload HTML/CSS/SVG tile rasterization from CPU to GPU via Direct3D/ANGLE
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+  // Rasterize tiles directly into GPU memory, eliminating CPU-GPU memory copies during redraws
+  app.commandLine.appendSwitch('enable-zero-copy');
+}
+
+// Enable console logging when debugging or verbose logging is enabled so CLI/terminal
+// stdout/stderr is visible and not swallowed by the Windows GUI subsystem.
+try {
+  if (
+    checkPersistedVerboseLogging(getUserDataDir()) ||
+    isDebugForced() ||
+    process.argv.includes('--enable-logging')
+  ) {
+    app.commandLine.appendSwitch('enable-logging');
+  }
+} catch {
+  // Best effort
+}
 
 // Verify that preload.cjs ALLOWED_CHANNELS stays in sync with the IPC enum.
 // Logs a warning in dev if they drift — catches mismatches before they hit users.
@@ -106,7 +157,15 @@ let mainWindow: BrowserWindow | null = null;
 let quittingForUpdate = false;
 
 function getIconPath(): string | undefined {
-  if (process.platform !== 'linux') return undefined;
+  // macOS draws the icon from the app bundle; Linux and Windows need an
+  // explicit file. The packaged app ships build/icon.png as an extra
+  // resource on every platform (see package.json extraResources).
+  if (process.platform === 'darwin') return undefined;
+  if (process.platform === 'win32') {
+    return app.isPackaged
+      ? path.join(process.resourcesPath, 'icon.ico')
+      : path.join(__dirname, '..', 'build', 'icon.ico');
+  }
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'icon.png');
   }
@@ -145,6 +204,7 @@ function createWindow() {
     ...initial.bounds,
     icon: getIconPath(),
     ...windowChromeOptions(process.platform),
+    thickFrame: true,
     resizable: true,
     // Paints until the renderer loads, avoiding a white flash. Matches the
     // default Parallel Code background. shortcut: fixed colour, so light-theme users
@@ -185,10 +245,11 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  const devOrigin = process.env.VITE_DEV_SERVER_URL;
+  const devUrl =
+    process.env.VITE_DEV_SERVER_URL || (!app.isPackaged ? 'http://localhost:1421' : undefined);
   let allowedOrigin: string | undefined;
   try {
-    if (devOrigin) allowedOrigin = new URL(devOrigin).origin;
+    if (devUrl) allowedOrigin = new URL(devUrl).origin;
   } catch {
     // Malformed dev URL — skip origin allowlist
   }
@@ -220,7 +281,6 @@ function createWindow() {
     `);
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
@@ -265,6 +325,9 @@ if (shouldStartApp) {
   });
 
   app.whenReady().then(async () => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.parallel-code.app');
+    }
     registerVizFrameProtocol();
 
     // Grant microphone and clipboard access (deny camera/video)
@@ -300,8 +363,16 @@ if (shouldStartApp) {
     await startAgentHookRuntime(() => mainWindow);
     setupApplicationMenu();
     reportOrphanedWorktrees();
+    openDeferredRemovals(
+      path.join(getUserDataDir(), 'deferred-worktree-removals.json'),
+      retryDeferredWorktreeRemoval,
+    );
     createWindow();
     registerParallelCodeProtocol();
+    const logFile = getLogFilePath();
+    if (logFile) {
+      logInfo('main', `Debug log initialized at: ${logFile}`);
+    }
     // Linux/Windows cold start: the link is a launch argument.
     const launchUrl = findProtocolUrl(process.argv);
     if (launchUrl) handleProtocolUrl(launchUrl, mainWindow);
@@ -329,6 +400,7 @@ app.on('before-quit', (event) => {
 // Runs only on a quit that got through the check above, so it cannot destroy
 // anything the user still had a chance to cancel.
 app.on('will-quit', () => {
+  logInfo('main', 'App will-quit: shutting down background services and killing agents');
   // Hand the lock over before the blocking teardown below, not at process exit.
   // electron-updater's AppImage path spawns the replacement *before* quitting
   // (`doInstall` → `spawnLog(destination)`, then `setImmediate(() =>
@@ -352,6 +424,7 @@ app.on('will-quit', () => {
   stopAllPlanWatchers();
   stopAllDocumentWork();
   stopVoice();
+  logInfo('main', 'App will-quit: teardown complete');
 });
 
 // "Keep them alive in the background" hides the window; without this the dock

@@ -1,3 +1,4 @@
+import { InlineSpinner } from './InlineSpinner';
 import {
   createSignal,
   createMemo,
@@ -423,7 +424,7 @@ function UnderstandFileButton(props: {
           aria-label={`Understand ${props.filePath}`}
         >
           <Show when={loading()} fallback={<QuestionAltIcon />}>
-            <span class="inline-spinner" aria-hidden="true" />
+            <InlineSpinner aria-hidden="true" />
           </Show>
         </button>
       )}
@@ -1013,9 +1014,10 @@ export function ChangedFilesList(props: ChangedFilesListProps) {
     }
 
     void refresh();
+    // Coverage reports only update on test completion; 15s poll saves 67% of directory scans.
     const timer = setInterval(() => {
       if (isWindowVisible()) void refresh();
-    }, 5000);
+    }, 15_000);
     onCleanup(() => {
       cancelled = true;
       clearInterval(timer);

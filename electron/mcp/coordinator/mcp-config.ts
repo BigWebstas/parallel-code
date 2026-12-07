@@ -71,7 +71,13 @@ export function refreshChildMcpConfigs(
     if (!task.doneToken) task.doneToken = randomBytes(24).toString('base64url');
     const { mcpConfig } = buildTaskMcpConfig(
       task,
-      { serverPath, serverUrl, subtaskToken, doneToken: task.doneToken },
+      {
+        serverPath,
+        serverUrl,
+        subtaskToken,
+        doneToken: task.doneToken,
+        inContainer: !!dockerContainerName,
+      },
       sessionMcpProvider,
     );
     if (safeMcpConfigPath && mcpConfigPath) writeSubTaskMcpConfigSync(mcpConfigPath, mcpConfig);
@@ -94,11 +100,18 @@ export function refreshChildMcpConfigs(
  */
 export function buildTaskMcpConfig(
   task: CoordinatedTask,
-  server: { serverPath: string; serverUrl: string; subtaskToken: string; doneToken: string },
+  server: {
+    serverPath: string;
+    serverUrl: string;
+    subtaskToken: string;
+    doneToken: string;
+    inContainer: boolean;
+  },
   sessionMcpProvider: SessionMcpProvider | undefined,
 ): { mcpConfig: SubTaskMcpConfig; session: ReturnType<SessionMcpProvider> } {
   const session = sessionMcpProvider?.(task);
   const mcpConfig = buildSubTaskMcpConfig({
+    inContainer: server.inContainer,
     serverPath: server.serverPath,
     serverUrl: server.serverUrl,
     subtaskToken: session?.token ?? server.subtaskToken,
@@ -125,7 +138,13 @@ export function rewriteSubtaskMcpConfig(
   if (!task.doneToken) task.doneToken = randomBytes(24).toString('base64url');
   const { mcpConfig, session } = buildTaskMcpConfig(
     task,
-    { serverPath, serverUrl, subtaskToken, doneToken: task.doneToken },
+    {
+      serverPath,
+      serverUrl,
+      subtaskToken,
+      doneToken: task.doneToken,
+      inContainer: !!parent?.dockerContainerName,
+    },
     sessionMcpProvider,
   );
   if (session && !mcpConfigPath) {

@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { debug as logDebug } from '../log.js';
 import { exec, MAX_BUFFER } from './git-exec.js';
+import { readBranchTips, refExists } from './git-refs.js';
 
 // --- TTL Caches ---
 
@@ -25,6 +26,7 @@ const mainBranchCache = new Map<string, CacheEntry<string>>();
 const diffBaseCache = new Map<string, CacheEntry<PickedMergeBase | null>>();
 const MAIN_BRANCH_TTL = 60_000; // 60s
 const DIFF_BASE_TTL = 30_000; // 30s
+const SIGNED_DIFF_BASE_TTL = 10 * 60_000; // upper bound when the branch tips are tracked
 
 // Sweep expired cache entries periodically so stale entries from repos that
 // are no longer queried don't accumulate (lazy deletion alone isn't enough).
@@ -39,11 +41,16 @@ setInterval(() => {
   }
 }, CACHE_SWEEP_INTERVAL).unref();
 
+// Bumped on invalidation so a read that began earlier (and is still reading branch
+// tips) lands under a retired key rather than being cached as fresh.
+let diffBaseGeneration = 0;
+
 export function invalidateDiffBaseCache(): void {
+  diffBaseGeneration++;
   diffBaseCache.clear();
 }
 
-function cacheKey(p: string): string {
+export function cacheKey(p: string): string {
   return p.replace(/\/+$/, '');
 }
 
@@ -91,6 +98,8 @@ async function resolveOriginHead(repoRoot: string): Promise<string | null> {
 
 /** Check whether the remote-tracking ref origin/<branch> exists locally. */
 async function remoteTrackingRefExists(repoRoot: string, branch: string): Promise<boolean> {
+  const direct = await refExists(repoRoot, `refs/remotes/origin/${branch}`);
+  if (direct !== null) return direct;
   try {
     await exec('git', ['rev-parse', '--verify', `refs/remotes/origin/${branch}`], {
       cwd: repoRoot,
@@ -103,6 +112,8 @@ async function remoteTrackingRefExists(repoRoot: string, branch: string): Promis
 
 /** Check whether a local branch ref exists. */
 async function localBranchExists(repoRoot: string, branch: string): Promise<boolean> {
+  const direct = await refExists(repoRoot, `refs/heads/${branch}`);
+  if (direct !== null) return direct;
   try {
     await exec('git', ['rev-parse', '--verify', `refs/heads/${branch}`], {
       cwd: repoRoot,
@@ -600,6 +611,7 @@ export async function detectDiffBase(
   head?: string,
   baseBranch?: string,
 ): Promise<PickedMergeBase> {
+  const generation = diffBaseGeneration;
   const branch = baseBranch ?? (await detectMainBranch(repoRoot));
   // Resolve the literal 'HEAD' to its commit SHA so the cache key tracks
   // HEAD movement. Otherwise a cached `{sha:'HEAD', ref:'HEAD'}` (returned
@@ -609,10 +621,24 @@ export async function detectDiffBase(
   // though HEAD just moved forward.
   const requestedHead = head ?? 'HEAD';
   const headRef = requestedHead === 'HEAD' ? await pinHead(repoRoot) : requestedHead;
+  // The branch tips the base was computed from (read from files) go in the key: a
+  // moved base retires its entry at once, so an entry can otherwise live long and
+  // skip ~10 git commands per task every TTL. Without readable tips, the plain TTL.
+  const signature = await diffBaseSignature(repoRoot, branch, headRef);
   // Explicit bases enable additional history checks, even for the main branch.
-  const key = JSON.stringify([cacheKey(repoRoot), branch, !!baseBranch, headRef]);
-  const base = await cachedLookup(diffBaseCache, key, DIFF_BASE_TTL, () =>
-    computeDiffBase(repoRoot, branch, requestedHead, headRef, !!baseBranch),
+  const key = JSON.stringify([
+    generation,
+    cacheKey(repoRoot),
+    branch,
+    !!baseBranch,
+    headRef,
+    signature,
+  ]);
+  const base = await cachedLookup(
+    diffBaseCache,
+    key,
+    signature ? SIGNED_DIFF_BASE_TTL : DIFF_BASE_TTL,
+    () => computeDiffBase(repoRoot, branch, requestedHead, headRef, !!baseBranch),
   );
   return base ?? { sha: headRef, ref: headRef };
 }
@@ -704,6 +730,27 @@ async function computeDiffBase(
     if (folded) refined = { sha: folded, ref: folded };
   }
   return refined;
+}
+
+/**
+ * What a diff base was computed from besides the head: the tips of the base
+ * branch and of the main branch (both feed it), read from files. Null when the
+ * head is not a commit id or the refs cannot be read in-process.
+ */
+async function diffBaseSignature(
+  repoRoot: string,
+  branch: string,
+  headRef: string,
+): Promise<string | null> {
+  if (!/^[0-9a-f]{40}$/.test(headRef)) return null;
+  const main = await detectMainBranch(repoRoot).catch(() => null);
+  if (!main) return null;
+  const [base, mainTips] = await Promise.all([
+    readBranchTips(repoRoot, branch),
+    main === branch ? Promise.resolve(undefined) : readBranchTips(repoRoot, main),
+  ]);
+  if (!base || mainTips === null) return null;
+  return [base.local, base.origin, mainTips?.local ?? '', mainTips?.origin ?? ''].join('\0');
 }
 
 /**

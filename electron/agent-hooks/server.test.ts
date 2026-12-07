@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { hookCommand, type WindowsHookShell } from './claude-settings.js';
 import { startAgentHookServer, type AgentHookServer } from './server.js';
 import { registerAgentLaunch, retireAgentLaunch } from './observations.js';
 import {
@@ -16,6 +17,10 @@ function tokenFrom(dir: string): string {
   if (!match) throw new Error('endpoint.env has no token');
   return match[1];
 }
+
+/** The script path as the status line command spells it: Git Bash gets forward slashes on Windows. */
+const shellPath = (file: string): string =>
+  process.platform === 'win32' ? file.split('\\').join('/') : file;
 
 describe('startAgentHookServer', () => {
   let dir: string;
@@ -33,6 +38,7 @@ describe('startAgentHookServer', () => {
     work = [];
     registerAgentLaunch('agent-1', 'task-1', 'launch-1');
     registerAgentLaunch('agent-sh', 'task-sh', 'launch-sh');
+    registerAgentLaunch('agent-ps', 'task-ps', 'launch-ps');
     server = await startAgentHookServer({
       dir,
       onEvent: (e) => events.push(e),
@@ -47,6 +53,7 @@ describe('startAgentHookServer', () => {
     await server.close();
     retireAgentLaunch('agent-1', 'launch-1');
     retireAgentLaunch('agent-sh', 'launch-sh');
+    retireAgentLaunch('agent-ps', 'launch-ps');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -66,13 +73,14 @@ describe('startAgentHookServer', () => {
   it('writes the endpoint file, script, and settings pointing at the script', () => {
     const endpoint = fs.readFileSync(path.join(dir, 'endpoint.env'), 'utf8');
     expect(endpoint).toContain(`PARALLEL_CODE_HOOK_PORT=${server.port}\n`);
-    // Windows has no Unix permission bits; stat reports only 0o666 or 0o444.
-    if (process.platform !== 'win32')
+    // Mode bits are emulated on Windows ACLs — the executable bit is meaningless there.
+    if (process.platform !== 'win32') {
       expect(fs.statSync(server.hookScriptPath).mode & 0o111).not.toBe(0);
+    }
     const settingsPath = server.claudeSettingsPath(dir, { CLAUDE_CONFIG_DIR: dir });
     const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     expect(settings.hooks.Stop[0].hooks[0].command).toContain(server.hookScriptPath);
-    expect(settings.statusLine.command).toBe(`/bin/sh '${server.statusLineScriptPath}'`);
+    expect(settings.statusLine.command).toBe(`/bin/sh '${shellPath(server.statusLineScriptPath)}'`);
   });
 
   it("wraps the user's own status line, and leaves an unreadable one alone", () => {
@@ -89,7 +97,7 @@ describe('startAgentHookServer', () => {
       JSON.parse(fs.readFileSync(server.claudeSettingsPath(cwd, env), 'utf8'));
     expect(read().statusLine).toEqual({
       type: 'command',
-      command: `/bin/sh '${server.statusLineScriptPath}' 'echo user'`,
+      command: `/bin/sh '${shellPath(server.statusLineScriptPath)}' 'echo user'`,
       padding: 2,
     });
     fs.writeFileSync(
@@ -394,34 +402,80 @@ describe('startAgentHookServer', () => {
     });
   }
 
-  it('round-trips through the generated shell script itself', async () => {
-    const stdout = await runHookScript(server.hookScriptPath, {
-      hook_event_name: 'UserPromptSubmit',
-    });
-    expect(stdout).toBe('{}\n');
-    await vi.waitFor(() => expect(events).toHaveLength(1));
-    expect(events[0]).toMatchObject({ state: 'working', agentId: 'agent-sh', taskId: 'task-sh' });
-  });
+  it.skipIf(process.platform === 'win32')(
+    'round-trips through the generated shell script itself',
+    async () => {
+      const stdout = await runHookScript(server.hookScriptPath, {
+        hook_event_name: 'UserPromptSubmit',
+      });
+      expect(stdout).toBe('{}\n');
+      await vi.waitFor(() => expect(events).toHaveLength(1));
+      expect(events[0]).toMatchObject({ state: 'working', agentId: 'agent-sh', taskId: 'task-sh' });
+    },
+  );
 
-  it('takes Codex events through its own script and route', async () => {
-    // Only Codex reports an interrupt; the Claude route has no such event.
-    const interrupt = { hook_event_name: 'Interrupt' };
-    expect(await runHookScript(server.hookScriptPath, interrupt)).toBe('{}\n');
-    expect(await runHookScript(server.codexHookScriptPath, interrupt)).toBe('{}\n');
-    await vi.waitFor(() => expect(events).toHaveLength(1));
-    expect(events[0]).toMatchObject({
-      state: 'done',
-      event: 'Interrupt',
-      agentId: 'agent-sh',
-      taskId: 'task-sh',
-      launchId: 'launch-sh',
-    });
-    // Codex events are also handed on by themselves, for what only Codex needs.
-    expect(codexEvents).toEqual(events);
-    await runHookScript(server.hookScriptPath, { hook_event_name: 'UserPromptSubmit' });
-    await vi.waitFor(() => expect(events).toHaveLength(2));
-    expect(codexEvents).toHaveLength(1);
-  });
+  // The command Claude Code runs, through the shell the settings pin for it.
+  const gitBash = path.join(
+    process.env.ProgramFiles ?? 'C:\\Program Files',
+    'Git',
+    'bin',
+    'bash.exe',
+  );
+  const windowsShells: Array<[WindowsHookShell, string, string[]]> = [
+    ['powershell', 'powershell.exe', ['-NoLogo', '-NoProfile', '-Command']],
+    ['bash', gitBash, ['-c']],
+  ];
+  for (const [shell, file, args] of windowsShells) {
+    it.runIf(process.platform === 'win32' && fs.existsSync(file))(
+      `round-trips through the generated batch script from ${shell} on Windows`,
+      async () => {
+        const { execFile } = await import('child_process');
+        const env = {
+          ...process.env,
+          ...server.buildPtyEnv('agent-ps', 'task-ps', 'launch-ps'),
+        };
+        const command = hookCommand(server.hookScriptPath, 'win32', shell);
+        const stdout = await new Promise<string>((resolve, reject) => {
+          const child = execFile(file, [...args, command], { env }, (err, out) =>
+            err ? reject(err) : resolve(out),
+          );
+          child.stdin?.end(JSON.stringify({ hook_event_name: 'UserPromptSubmit' }));
+        });
+        expect(stdout.trim()).toBe('{}');
+        await vi.waitFor(() => expect(events).toHaveLength(1));
+        expect(events[0]).toMatchObject({
+          state: 'working',
+          agentId: 'agent-ps',
+          taskId: 'task-ps',
+        });
+      },
+      // PowerShell takes seconds to start on a cold CI runner.
+      30_000,
+    );
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    'takes Codex events through its own script and route',
+    async () => {
+      // Only Codex reports an interrupt; the Claude route has no such event.
+      const interrupt = { hook_event_name: 'Interrupt' };
+      expect(await runHookScript(server.hookScriptPath, interrupt)).toBe('{}\n');
+      expect(await runHookScript(server.codexHookScriptPath, interrupt)).toBe('{}\n');
+      await vi.waitFor(() => expect(events).toHaveLength(1));
+      expect(events[0]).toMatchObject({
+        state: 'done',
+        event: 'Interrupt',
+        agentId: 'agent-sh',
+        taskId: 'task-sh',
+        launchId: 'launch-sh',
+      });
+      // Codex events are also handed on by themselves, for what only Codex needs.
+      expect(codexEvents).toEqual(events);
+      await runHookScript(server.hookScriptPath, { hook_event_name: 'UserPromptSubmit' });
+      await vi.waitFor(() => expect(events).toHaveLength(2));
+      expect(codexEvents).toHaveLength(1);
+    },
+  );
 
   async function runStatusLine(input: unknown, userCommand?: string): Promise<string> {
     const { execFile } = await import('child_process');
@@ -435,21 +489,27 @@ describe('startAgentHookServer', () => {
     });
   }
 
-  it("reports rate limits through the status line script, then prints the user's line", async () => {
-    const input = { model: { id: 'm' }, rate_limits: { five_hour: { used_percentage: 7 } } };
-    const out = await runStatusLine(
-      input,
-      // The user's command sees the same payload, but not the app's token.
-      `wc -c | tr -d ' '; printf '%s' "\${PARALLEL_CODE_HOOK_TOKEN-none}"`,
-    );
-    expect(out).toBe(`${JSON.stringify(input).length}\nnone`);
-    await vi.waitFor(() => expect(usage).toHaveLength(1));
-    expect(usage[0]).toEqual(input);
-  });
+  it.skipIf(process.platform === 'win32')(
+    "reports rate limits through the status line script, then prints the user's line",
+    async () => {
+      const input = { model: { id: 'm' }, rate_limits: { five_hour: { used_percentage: 7 } } };
+      const out = await runStatusLine(
+        input,
+        // The user's command sees the same payload, but not the app's token.
+        `wc -c | tr -d ' '; printf '%s' "\${PARALLEL_CODE_HOOK_TOKEN-none}"`,
+      );
+      expect(out).toBe(`${JSON.stringify(input).length}\nnone`);
+      await vi.waitFor(() => expect(usage).toHaveLength(1));
+      expect(usage[0]).toEqual(input);
+    },
+  );
 
-  it('prints nothing and posts nothing without rate limits or a user status line', async () => {
-    expect(await runStatusLine({ model: { id: 'm' } })).toBe('');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(usage).toHaveLength(0);
-  });
+  it.skipIf(process.platform === 'win32')(
+    'prints nothing and posts nothing without rate limits or a user status line',
+    async () => {
+      expect(await runStatusLine({ model: { id: 'm' } })).toBe('');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(usage).toHaveLength(0);
+    },
+  );
 });

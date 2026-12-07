@@ -15,12 +15,10 @@ const config: KnipConfig = {
   // Ambient module types: the compiler picks them up, nothing imports them.
   ignore: ['electron/voice/sherpa-onnx-node.d.ts'],
   ignoreBinaries: [
-    // Optional security tooling invoked from npm scripts; installed on demand.
+    // Optional security tooling invoked from npm scripts (via
+    // scripts/require-tool.mjs); installed on demand.
     'semgrep',
     'gitleaks',
-    // Shell builtin, not a binary: the build script sets `umask 022` so files the
-    // packaging targets generate are world-readable (see scripts/after-pack.cjs).
-    'umask',
   ],
   // Test files are allowed to have unused exports (test helpers, fixtures).
   ignoreExportsUsedInFile: true,

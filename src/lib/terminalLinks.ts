@@ -67,11 +67,13 @@ export interface TerminalLink {
 }
 
 // Match file paths: absolute, ~/ home-relative, ./ or ../ relative, and bare
-// relative with a slash. Supports @scoped packages and line:col suffixes like foo.ts:42:10.
+// relative with a slash — plus Windows drive (`C:\a\b.ts`, `C:/a/b.ts`), UNC
+// (`\\server\share\b.ts`), and backslash-relative (`src\b.ts`) forms.
+// Supports @scoped packages and line:col suffixes like foo.ts:42:10.
 // A file:// prefix belongs to the link; without it the match would start at the
 // slashes and leave "file:" unclickable.
 const PATH_REGEX =
-  /(?:(?:file:\/\/(?=\/))?~?\/[\w@./-]+|\.{1,2}\/[\w@./-]+|[\w@.][\w@./-]*\/[\w@./-]+)(?::\d+(?::\d+)?)?/g;
+  /(?:[A-Za-z]:[\\/][\w@./\\-]+|\\\\[\w@./\\-]+|(?:file:\/\/(?=\/))?~?\/[\w@./\\-]+|\.{1,2}\/[\w@./\\-]+|[\w@.][\w@./\\-]*[\\/][\w@./\\-]+)(?::\d+(?::\d+)?)?/g;
 
 /** Find file-path matches within a single (already-joined) line of text. */
 export function matchTerminalPaths(line: string): PathMatch[] {

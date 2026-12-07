@@ -83,6 +83,7 @@ import { detectTaskPrs } from './task-prs.js';
 import { readCoverageSummary } from './coverage.js';
 import { loadEslintQualityFindings } from './eslint-quality-findings.js';
 import { buildVerifyEnv, validateVerifyCommand, verificationRunner } from './verify.js';
+import { createProjectFolder } from '../remote/project-create.js';
 import { cardRunKey, cardRunKeyPrefix, runCardCheck } from './card-check.js';
 import { CARD_ID_PATTERN, CARD_PUBLISH_MAX_BYTES } from '../shared/card-publish.js';
 import {
@@ -101,6 +102,7 @@ import {
   type MobileTaskRequest,
   type RemoteProject,
 } from '../remote/server.js';
+import type { UsageProvider, UsageState } from './shared-types.js';
 import { sanitizeRemotePr } from '../remote/task-context.js';
 import type {
   RemoteAgentChoice,
@@ -215,6 +217,7 @@ import { listCodexModels } from './codex-models.js';
 import { getSystemMonospaceFonts } from './system-fonts.js';
 import { fetchClaudeUsage } from './claude-usage.js';
 import { fetchCodexUsage } from './codex-usage.js';
+import { fetchAntigravityUsage } from './antigravity-usage.js';
 import path from 'path';
 import {
   assertString,
@@ -233,6 +236,7 @@ import { registerGitHubHandlers } from '../github/register.js';
 import { listSessionsForCwd } from '../sessions/scan.js';
 import { validateBranchName as sharedValidateBranchName, validateUUID } from '../mcp/validation.js';
 import { debug as logDebug, warn as logWarn, errMessage } from '../log.js';
+import { toContainerPath } from '../docker-paths.js';
 import { getMCPRemoteServerUrl, detectStaleDockerMCPUrl } from '../mcp/config.js';
 import { redactServerUrl } from '../remote/server.js';
 import { readTailscaleState } from '../remote/tailscale-status.js';
@@ -1091,6 +1095,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
     validatePath(args.projectRoot, 'projectRoot');
     validateBranchName(args.branchName, 'branchName');
     assertBoolean(args.deleteBranch, 'deleteBranch');
+    assertOptionalBoolean(args.keepLockedFolder, 'keepLockedFolder');
     assertOptionalString(args.taskId, 'taskId');
     // Validated before anything is killed or removed.
     const teardownScript = optionalWorktreeScript(args.teardownScript, 'teardownScript');
@@ -1112,6 +1117,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
       worktreePath: optionalWorktreePath(args),
       teardownScript,
       teardownEnv: teardownScript ? projectAgentEnv(args.projectId) : undefined,
+      keepLockedFolder: args.keepLockedFolder,
     });
     if (args.taskId) delegation.unregister(args.taskId);
     return result;
@@ -2096,10 +2102,18 @@ export function registerAllHandlers(win: BrowserWindow): void {
     getAgentChoices: () => callRenderer<RemoteAgentChoice[]>(IPC.Remote_GetAgentsRequest, {}),
     createTaskFromMobile: (req: MobileTaskRequest) =>
       callRenderer<{ taskId: string }>(IPC.Remote_CreateTaskRequest, req),
+    createProjectFromMobile: async (req: { parentDir: string; name: string }) => {
+      const projectPath = await createProjectFolder(req.parentDir, req.name);
+      return callRenderer<RemoteProject>(IPC.Remote_AddProjectRequest, {
+        name: path.basename(projectPath),
+        path: projectPath,
+      });
+    },
     getTaskNotes: (taskId: string) =>
       callRenderer<{ notes: string }>(IPC.Remote_GetNotesRequest, { taskId }).then((r) => r.notes),
     setTaskNotes: (taskId: string, notes: string) =>
       callRenderer<{ ok: boolean }>(IPC.Remote_SetNotesRequest, { taskId, notes }).then(() => {}),
+    getUsage: () => callRenderer<Record<UsageProvider, UsageState>>(IPC.Remote_GetUsageRequest, {}),
     closeTaskFromMobile: (taskId: string, force: boolean) =>
       callRenderer<RemoteCloseResult>(IPC.Remote_CloseTaskRequest, { taskId, force }),
     getTaskDiff: (taskId: string) =>
@@ -2580,7 +2594,8 @@ export function registerAllHandlers(win: BrowserWindow): void {
       // Doing this before any Docker copy or coordinator mutation ensures that if .mcp.json
       // merge logic ever grows fallible, Docker residue is never left behind.
       const mcpConfig = buildCoordinatorMCPConfig({
-        mcpServerPath,
+        // The container reads this config, so it names the server by its container path.
+        mcpServerPath: dockerMcpServerPath ? toContainerPath(dockerMcpServerPath) : hostServerPath,
         serverUrl,
         token: server.coordinatorTokenFor(args.coordinatorTaskId),
         coordinatorTaskId: args.coordinatorTaskId,
@@ -2728,6 +2743,7 @@ export function registerAllHandlers(win: BrowserWindow): void {
 
   ipcMain.handle(IPC.GetClaudeUsage, () => fetchClaudeUsage());
   ipcMain.handle(IPC.GetCodexUsage, () => fetchCodexUsage());
+  ipcMain.handle(IPC.GetAntigravityUsage, () => fetchAntigravityUsage());
   ipcMain.handle(IPC.GetResourceUsage, () => getResourceSnapshot());
 
   // --- Forward window events to renderer ---

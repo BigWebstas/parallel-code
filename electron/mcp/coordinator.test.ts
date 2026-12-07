@@ -6406,8 +6406,18 @@ describe('preload.cjs MCP channel allowlist', () => {
   it('contains all MCP coordinator IPC channels', async () => {
     const { readFileSync } = await vi.importActual<typeof import('fs')>('fs');
     const path = await import('node:path');
-    const preloadPath = path.join(import.meta.dirname, '..', 'preload.cjs');
-    const manifestPath = path.join(import.meta.dirname, '..', 'ipc', 'channel-manifest.json');
+    const { fileURLToPath } = await import('node:url');
+    const preloadPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      'preload.cjs',
+    );
+    const manifestPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      'ipc',
+      'channel-manifest.json',
+    );
     const preload = readFileSync(preloadPath, 'utf8') as string;
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8') as string) as Record<
       string,

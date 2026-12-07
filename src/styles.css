@@ -3083,7 +3083,7 @@ textarea::placeholder {
 }
 
 .icon-btn {
-  backdrop-filter: blur(6px);
+  /* Avoid expensive compositor blur readbacks on Windows D3D11 across dozens of buttons */
 }
 
 .icon-btn:hover:not(:disabled) {
@@ -4260,12 +4260,6 @@ html:is(
   }
 }
 
-@keyframes spinnerSpin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* Fixed lane so task names line up whatever glyph sits in front of them; hosts
    override the height via the --glyph-lane box when a row needs a taller one. */
 .status-glyph {
@@ -4285,7 +4279,12 @@ html:is(
   border-radius: var(--radius-pill);
   border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
   border-top-color: currentColor;
-  animation: spinnerSpin 0.9s linear infinite;
+  /* Turned by the shared spinner clock (src/lib/spinner-clock.ts), not by CSS. */
+  transform: rotate(var(--spin, 0deg));
+  /* Its own compositor layer, so each turn redraws just this layer instead of the
+     window surface (measured: about half the GPU load with six running tasks). */
+  will-change: transform;
+  contain: layout paint style;
 }
 
 /* Terminal busy: the classic CLI spinner (| / — \) stepping round. A bar, not
@@ -4319,7 +4318,7 @@ html:is(
   inset: 0;
   border-radius: var(--radius-pill);
   border: 1px dashed currentColor;
-  animation: spinnerSpin 2.4s linear infinite;
+  transform: rotate(var(--spin, 0deg));
 }
 
 /* Review: a ring with a pupil, "look at this", kept apart from Ready by shape. */
@@ -4356,7 +4355,8 @@ html:is(
 }
 
 .inline-spinner {
-  /* Rotation is the loading cue, so functional spinners remain animated under reduced motion. */
+  /* Turned by InlineSpinner from the shared spinner clock (no CSS animation: it forces a frame
+     every vsync). Rotation is the loading cue, so it also runs under reduced motion. */
   display: inline-block;
   box-sizing: border-box;
   width: 12px;
@@ -4364,8 +4364,10 @@ html:is(
   border-radius: var(--radius-pill);
   border: 2px solid color-mix(in srgb, currentColor 32%, transparent);
   border-top-color: currentColor;
-  animation: spinnerSpin 0.75s linear infinite;
   flex-shrink: 0;
+  /* Own compositor layer; see .status-glyph-spinner. */
+  will-change: transform;
+  contain: layout paint style;
 }
 
 @keyframes slideUp {
@@ -6812,7 +6814,7 @@ button.tour-save-state:not(:disabled):hover {
   .status-glyph-spinner,
   .status-glyph-shell,
   .status-glyph-ci::before {
-    animation: none;
+    transform: none;
   }
 
   /* These animations are declared inline and require an important override. */

@@ -9,6 +9,7 @@ import {
   validateVerifyCommand,
   VERIFY_COMMAND_MAX_LENGTH,
 } from './verify.js';
+import { shellSpawnArgs } from '../user-shell.js';
 
 const tmpDirs: string[] = [];
 
@@ -36,49 +37,68 @@ afterEach(() => {
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const runner = () => createVerificationRunner({ shell: '/bin/sh' });
+const defaultShell =
+  process.platform === 'win32'
+    ? fs.existsSync('C:\\Program Files\\Git\\bin\\bash.exe')
+      ? 'C:\\Program Files\\Git\\bin\\bash.exe'
+      : process.env.COMSPEC || 'cmd.exe'
+    : '/bin/sh';
+
+const runner = () => createVerificationRunner({ shell: defaultShell });
+
+// Most runner tests shell out to POSIX utilities (`sleep`, `true`, `>&2`).
+// They run on Linux/macOS CI; where /bin/sh is absent (Windows) they skip
+// instead of failing on a missing interpreter.
+const hasPosixSh = fs.existsSync('/bin/sh');
+const itPosix = hasPosixSh ? it : it.skip;
 
 describe('verification runner', () => {
-  it('reports a passing command with its output and no git pin outside a checkout', async () => {
-    const chunks: string[] = [];
-    const run = await runner().start({
-      key: 't1',
-      worktreePath: tmpDir(),
-      command: 'echo hello; exit 0',
-      onOutput: (chunk) => chunks.push(chunk),
-    });
+  itPosix(
+    'reports a passing command with its output and no git pin outside a checkout',
+    async () => {
+      const chunks: string[] = [];
+      const run = await runner().start({
+        key: 't1',
+        worktreePath: tmpDir(),
+        command: 'echo hello; exit 0',
+        onOutput: (chunk) => chunks.push(chunk),
+      });
 
-    expect(run).toMatchObject({
-      status: 'passed',
-      exitCode: 0,
-      headSha: null,
-      dirty: false,
-      command: 'echo hello; exit 0',
-    });
-    expect(run.outputTail).toContain('hello');
-    expect(chunks.join('')).toContain('hello');
-    expect(run.finishedAt).not.toBeNull();
-  });
+      expect(run).toMatchObject({
+        status: 'passed',
+        exitCode: 0,
+        headSha: null,
+        dirty: false,
+        command: 'echo hello; exit 0',
+      });
+      expect(run.outputTail).toContain('hello');
+      expect(chunks.join('')).toContain('hello');
+      expect(run.finishedAt).not.toBeNull();
+    },
+  );
 
-  it('runs a low-priority command, and the processes it forks, at a lower priority', async () => {
-    const base = os.getPriority();
-    const run = await runner().start({
-      key: 'nice',
-      worktreePath: tmpDir(),
-      // The forked `sh` reports its own niceness, inherited from the shell.
-      command: `sh -c 'ps -o nice= -p $$'`,
-      lowPriority: true,
-    });
+  itPosix(
+    'runs a low-priority command, and the processes it forks, at a lower priority',
+    async () => {
+      const base = os.getPriority();
+      const run = await runner().start({
+        key: 'nice',
+        worktreePath: tmpDir(),
+        // The forked `sh` reports its own niceness, inherited from the shell.
+        command: `sh -c 'ps -o nice= -p $$'`,
+        lowPriority: true,
+      });
 
-    expect(run.status).toBe('passed');
-    expect(Number(run.outputTail.trim())).toBeGreaterThan(base);
-  });
+      expect(run.status).toBe('passed');
+      expect(Number(run.outputTail.trim())).toBeGreaterThan(base);
+    },
+  );
 
-  it.each(['dirty', 'new-head'] as const)(
+  itPosix.each(['dirty', 'new-head'] as const)(
     'holds queued automatic checks when the tree becomes %s',
     async (change) => {
       const { repo, head } = initRepo();
-      const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+      const r = createVerificationRunner({ shell: defaultShell, maxConcurrent: 1 });
       let started: (() => void) | undefined;
       const ready = new Promise<void>((resolve) => {
         started = resolve;
@@ -118,7 +138,7 @@ describe('verification runner', () => {
     },
   );
 
-  it('runs automatic checks when the expected commit is still clean', async () => {
+  itPosix('runs automatic checks when the expected commit is still clean', async () => {
     const { repo, head } = initRepo();
     const result = await runner().start({
       key: 'evidence',
@@ -130,7 +150,7 @@ describe('verification runner', () => {
     expect(result.outputTail).toContain('checked');
   });
 
-  it('reports a failing command with its exit code and stderr', async () => {
+  itPosix('reports a failing command with its exit code and stderr', async () => {
     const run = await runner().start({
       key: 't1',
       worktreePath: tmpDir(),
@@ -142,7 +162,7 @@ describe('verification runner', () => {
     expect(run.outputTail).toContain('boom');
   });
 
-  it('strips ANSI colour codes from the captured tail', async () => {
+  itPosix('strips ANSI colour codes from the captured tail', async () => {
     const run = await runner().start({
       key: 't1',
       worktreePath: tmpDir(),
@@ -152,7 +172,7 @@ describe('verification runner', () => {
     expect(run.outputTail).toBe('red');
   });
 
-  it('times out and kills the process tree', async () => {
+  itPosix('times out and kills the process tree', async () => {
     const run = await runner().start({
       key: 't1',
       worktreePath: tmpDir(),
@@ -164,7 +184,7 @@ describe('verification runner', () => {
     expect(run.message).toBe('Timed out after 0 s.');
   });
 
-  it('cancels a running command by key', async () => {
+  itPosix('cancels a running command by key', async () => {
     const r = runner();
     const pending = r.start({ key: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
     await sleep(100);
@@ -178,7 +198,7 @@ describe('verification runner', () => {
     expect(r.cancel('t1')).toBe(false);
   });
 
-  it('starting a run for the same key cancels the previous one', async () => {
+  itPosix('starting a run for the same key cancels the previous one', async () => {
     const r = runner();
     const first = r.start({ key: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
     await sleep(100);
@@ -190,8 +210,8 @@ describe('verification runner', () => {
     expect(secondRun.outputTail).toContain('second');
   });
 
-  it('queues runs beyond the concurrency cap in FIFO order', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+  itPosix('queues runs beyond the concurrency cap in FIFO order', async () => {
+    const r = createVerificationRunner({ shell: defaultShell, maxConcurrent: 1 });
     const order: string[] = [];
     const a = r.start({
       key: 'a',
@@ -211,7 +231,7 @@ describe('verification runner', () => {
   });
 
   it('cancelling a queued run settles it at once, not when a slot frees up', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+    const r = createVerificationRunner({ shell: defaultShell, maxConcurrent: 1 });
     const blocker = r.start({ key: 'a', worktreePath: tmpDir(), command: 'sleep 30' });
     const queued = r.start({ key: 'b', worktreePath: tmpDir(), command: 'echo never' });
     expect(r.cancel('b')).toBe(true);
@@ -223,8 +243,22 @@ describe('verification runner', () => {
     await blocker;
   });
 
-  it('cancelAll stops running and queued runs', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+  it('does not spawn a run cancelled while its git snapshot is in flight', async () => {
+    let spawned = false;
+    const spawnImpl = (() => {
+      spawned = true;
+      throw new Error('should not spawn');
+    }) as unknown as typeof spawn;
+    const r = createVerificationRunner({ shell: defaultShell, spawnImpl });
+    const run = r.start({ key: 'a', worktreePath: tmpDir(), command: 'echo never' });
+    r.cancel('a');
+
+    expect(await run).toMatchObject({ status: 'cancelled', exitCode: null });
+    expect(spawned).toBe(false);
+  });
+
+  itPosix('cancelAll stops running and queued runs', async () => {
+    const r = createVerificationRunner({ shell: defaultShell, maxConcurrent: 1 });
     const a = r.start({ key: 'a', worktreePath: tmpDir(), command: 'sleep 30' });
     const b = r.start({ key: 'b', worktreePath: tmpDir(), command: 'echo never' });
     await sleep(100);
@@ -237,7 +271,7 @@ describe('verification runner', () => {
     expect(r.isRunning('b')).toBe(false);
   });
 
-  it("cancelPrefix stops one task's suite checks and leaves other runs alone", async () => {
+  itPosix("cancelPrefix stops one task's suite checks and leaves other runs alone", async () => {
     const r = runner();
     const unit = r.start({ key: 't1:suite:unit', worktreePath: tmpDir(), command: 'sleep 30' });
     const e2e = r.start({ key: 't1:suite:e2e', worktreePath: tmpDir(), command: 'sleep 30' });
@@ -276,7 +310,7 @@ describe('verification runner', () => {
     expect(run.message).toContain('Worktree directory is missing');
   });
 
-  it('pins the run to HEAD and records a dirty tree inside a git checkout', async () => {
+  itPosix('pins the run to HEAD and records a dirty tree inside a git checkout', async () => {
     const { repo, head } = initRepo();
 
     const clean = await runner().start({ key: 't1', worktreePath: repo, command: 'true' });
@@ -287,7 +321,7 @@ describe('verification runner', () => {
     expect(dirty).toMatchObject({ status: 'passed', headSha: head, dirty: true });
   });
 
-  it('records the git state after the run so a commit during the run is visible', async () => {
+  itPosix('records the git state after the run so a commit during the run is visible', async () => {
     const { repo, head } = initRepo();
 
     const run = await runner().start({
@@ -302,7 +336,7 @@ describe('verification runner', () => {
     expect(run.headShaAfter).not.toBe(head);
   });
 
-  it('keeps the HEAD pin and counts the tree as dirty when git status fails', async () => {
+  itPosix('keeps the HEAD pin and counts the tree as dirty when git status fails', async () => {
     const { repo, head } = initRepo();
     fs.writeFileSync(path.join(repo, '.git', 'index'), 'not an index');
 
@@ -330,5 +364,51 @@ describe('verify helpers', () => {
       'too long',
     );
     expect(() => validateVerifyCommand('npm test')).not.toThrow();
+  });
+});
+
+describe('shellSpawnArgs', () => {
+  it('uses -c for POSIX shells', () => {
+    expect(shellSpawnArgs('/bin/sh', 'echo hi')).toEqual(['-c', 'echo hi']);
+    expect(shellSpawnArgs('/bin/bash', 'echo hi')).toEqual(['-c', 'echo hi']);
+  });
+
+  // cmd.exe has no -c flag: it would treat "-c" as a file name and fail.
+  it('uses /d /s /c for cmd.exe', () => {
+    expect(shellSpawnArgs('cmd.exe', 'echo hi')).toEqual(['/d', '/s', '/c', 'echo hi']);
+    expect(shellSpawnArgs('C:\\Windows\\System32\\cmd.exe', 'echo hi')).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      'echo hi',
+    ]);
+  });
+
+  it('uses -Command for PowerShell', () => {
+    expect(shellSpawnArgs('powershell.exe', 'echo hi')).toEqual([
+      '-NoLogo',
+      '-NoProfile',
+      '-Command',
+      'echo hi',
+    ]);
+    expect(shellSpawnArgs('pwsh', 'echo hi')).toEqual([
+      '-NoLogo',
+      '-NoProfile',
+      '-Command',
+      'echo hi',
+    ]);
+  });
+
+  // The POSIX-heavy runner tests above need /bin/sh; this one runs the real
+  // platform shell with a command both shells understand.
+  it('runs a trivial command through the platform shell', async () => {
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+    const run = await createVerificationRunner({ shell }).start({
+      key: 't1',
+      worktreePath: tmpDir(),
+      command: 'echo hello',
+    });
+    expect(run.status).toBe('passed');
+    expect(run.outputTail).toContain('hello');
   });
 });

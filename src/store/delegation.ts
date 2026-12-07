@@ -15,6 +15,7 @@ import { isLandedTaskState } from './landing';
 import { isHiddenAgentTaskId } from '../documents/task-id';
 import type { AgentDef } from '../ipc/types';
 import type { PersistedTask, Project, Task } from './types';
+import { commandName } from '../../electron/shared/command-name';
 
 export const [delegationStates, setDelegationStates] = createStore<Record<string, DelegationState>>(
   {},
@@ -84,11 +85,18 @@ export async function registerTaskAuthority(task: Task, agent?: AgentDef): Promi
   });
   if (!registeredTask || store.tasks[task.id] !== registeredTask) return;
   void refreshDelegationState(task.id).catch((error: unknown) => {
+    if (isClosing(task.id)) return;
     logWarn('delegation.hydration', 'Delegation state hydration failed', {
       taskId: task.id,
       error: String(error),
     });
   });
+}
+
+/** The main process rejects state reads for a closing task; that is expected, not a failure. */
+function isClosing(taskId: string): boolean {
+  const status = store.tasks[taskId]?.closingStatus;
+  return status === 'closing' || status === 'removing';
 }
 
 let nextStateRevision = 0;
@@ -170,7 +178,7 @@ export function startDelegationStateHydration(): () => void {
         for (const [taskId, task] of tasks) {
           if (previous.get(taskId) === task) continue;
           void loadDelegationState(taskId, () => !disposed).catch((error: unknown) => {
-            if (!disposed && store.tasks[taskId] === task)
+            if (!disposed && store.tasks[taskId] === task && !isClosing(taskId))
               logWarn('delegation.hydration', 'Delegation state hydration failed', {
                 taskId,
                 error: String(error),
@@ -306,7 +314,7 @@ export function startPeerMessageDelivery(onDelivered: (message: PeerMessage) => 
 }
 
 export function isSupportedDelegationAgent(agent: AgentDef): boolean {
-  return ['claude', 'codex', 'copilot'].includes(agent.command.split('/').pop() ?? '');
+  return ['claude', 'codex', 'copilot'].includes(commandName(agent.command));
 }
 
 export function hasUserMcpConfiguration(args: string[]): boolean {

@@ -9,11 +9,20 @@ import { stopAgentChat, stopAllAgentChats, runningAgentChatIds } from '../chat/s
 import { execFileSync, execFile, spawn as cpSpawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
+import { EventEmitter } from 'events';
+import * as os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Notify } from './notify.js';
 import { RingBuffer } from '../remote/ring-buffer.js';
-import { resolveUserShell } from '../user-shell.js';
+import { interactiveShellArgs, resolveTerminalShell } from '../user-shell.js';
+import { launchProgram, locateWindowsCommand } from '../windows-launch.js';
+import {
+  bindMount,
+  isWindowsDrivePath,
+  toContainerArgs,
+  toContainerPath,
+} from '../docker-paths.js';
 import {
   detectRepoGitPaths,
   ensureClaudeSandboxFiles,
@@ -38,6 +47,8 @@ import {
 } from '../agent-hooks/observations.js';
 import { HOOK_PTY_ENV_KEYS } from '../agent-hooks/hook-script.js';
 import { isClaudeCommand, withClaudeHookSettings } from '../agent-hooks/launch-args.js';
+import { commandExistsOnPath, isExplicitCommandPath } from './command-path.js';
+import { signalProcessGroup, terminatePid } from '../process-group.js';
 import { hasCodexHookOverride, isCodexCommand } from '../agent-hooks/codex-hooks.js';
 import { createProgramStatusReporter } from '../agent-hooks/program-status.js';
 import {
@@ -46,7 +57,7 @@ import {
   recordSessionOutput,
   startSessionRecording,
 } from '../agent-hooks/session-recorder.js';
-import { debug as logDebug, warn as logWarn } from '../log.js';
+import { debug as logDebug, warn as logWarn, errMessage } from '../log.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,6 +70,7 @@ interface PtySession {
   taskId: string;
   agentId: string;
   isShell: boolean;
+  killed?: boolean;
   /** This terminal exits with its program or run/setup script. */
   runsCommand: boolean;
   shellCommandSubmitted?: boolean;
@@ -441,8 +453,8 @@ export function validateCommand(command: string): void {
   if (!command || !command.trim()) {
     throw new Error('Command must not be empty.');
   }
-  // Absolute paths: check directly via filesystem
-  if (command.startsWith('/')) {
+  // Paths (absolute or relative): check directly via filesystem
+  if (isExplicitCommandPath(command)) {
     try {
       fs.accessSync(command, fs.constants.X_OK);
       return;
@@ -452,14 +464,75 @@ export function validateCommand(command: string): void {
       );
     }
   }
-  // Bare names: resolve via `which` (execFileSync — no shell interpolation)
-  try {
-    execFileSync('which', [command], { encoding: 'utf8', timeout: 3000 });
-  } catch {
-    throw new Error(
-      `Command '${command}' not found in PATH. Make sure it is installed and available in your terminal.`,
-    );
+  // Bare names: PATH lookup without spawning `which` — a subprocess per agent
+  // launch stalls the main thread, worst on Windows where process creation is
+  // expensive (and `which` may not even exist there).
+  if (commandExistsOnPath(command)) return;
+  throw new Error(
+    `Command '${command}' not found in PATH. Make sure it is installed and available in your terminal.`,
+  );
+}
+
+/** What node-pty should actually launch. `args` is a string only for the cmd.exe shim case. */
+export interface SpawnTarget {
+  file: string;
+  args: string[] | string;
+}
+
+/**
+ * Quote one argument for a Windows command line the way `CommandLineToArgvW`
+ * expects, so node-pty's own escaping is not applied twice.
+ */
+function quoteWinArg(value: string): string {
+  if (!/[\s"]/.test(value)) return value;
+  return `"${value.replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Build the `cmd.exe /d /s /c` invocation used to run a `.cmd`/`.bat` shim.
+ *
+ * conpty calls CreateProcessW, which cannot execute a batch file directly —
+ * that needs the command interpreter, hence the 193 (`ERROR_BAD_EXE_FORMAT`)
+ * "Cannot create process" failure. `/d` skips AutoRun registry commands and `/s`
+ * makes cmd strip one outer quote pair and use the rest verbatim, so wrapping
+ * the whole line keeps a shim path containing spaces intact.
+ */
+function cmdShimTarget(shimPath: string, args: string[], env: Record<string, string>): SpawnTarget {
+  const comspec = env.ComSpec || env.COMSPEC || process.env.ComSpec || 'cmd.exe';
+  const inner = [shimPath, ...args].map(quoteWinArg).join(' ');
+  return { file: comspec, args: `/d /s /c "${inner}"` };
+}
+
+/**
+ * Resolve what to actually spawn for an agent command.
+ *
+ * POSIX passes through unchanged: node-pty's Unix backend uses execvp, which
+ * does its own PATH search. On Windows the conpty backend calls CreateProcessW
+ * directly, so it needs a real image and cannot search PATH. An npm shim is
+ * replaced by the program it wraps (shared with the non-terminal launches), so
+ * arguments never pass through cmd.exe; only a batch file that is not an npm
+ * shim still runs through `cmd.exe`.
+ */
+export function resolveSpawnTarget(
+  command: string,
+  args: string[] = [],
+  env: Record<string, string> = {},
+): SpawnTarget {
+  if (process.platform !== 'win32') return { file: command, args };
+
+  const lookupEnv = { ...process.env, ...env };
+  const located = locateWindowsCommand(command, lookupEnv);
+  if (located.program) {
+    const launch = launchProgram(located.program, args);
+    // conpty cannot search PATH for `node` either.
+    if (launch.file === 'node')
+      launch.file = locateWindowsCommand('node', lookupEnv).program ?? 'node';
+    return launch;
   }
+  if (located.batch) return cmdShimTarget(located.batch, args, env);
+  // Nothing launchable (e.g. only the extensionless bash shim). Keep the bare
+  // name so the spawn fails with the usual "not found" rather than a 193.
+  return { file: command, args };
 }
 
 function copyProcessEnv(): Record<string, string> {
@@ -469,6 +542,15 @@ function copyProcessEnv(): Record<string, string> {
     if (v !== undefined && !HOOK_PTY_ENV_KEYS.some((key) => key === k)) env[k] = v;
   }
   return env;
+}
+
+/** Last-resort spawn cwd when HOME/USERPROFILE are unset. Never throws. */
+function safeHomedir(): string {
+  try {
+    return os.homedir();
+  } catch {
+    return process.platform === 'win32' ? 'C:\\' : '/';
+  }
 }
 
 export function buildPtySpawnEnv(
@@ -497,7 +579,7 @@ export function buildPtySpawnEnv(
   return spawnEnv;
 }
 
-/** Returns `-v mainGitDir:mainGitDir` mount args so git works inside the container.
+/** Returns the mount for the main git dir so git works inside the container.
  *  Walks up from startPath to find the .git file (worktrees may be nested directories). */
 function resolveWorktreeGitDirMount(startPath: string): string[] {
   try {
@@ -514,7 +596,7 @@ function resolveWorktreeGitDirMount(startPath: string): string[] {
         let candidate = path.resolve(match[1].trim());
         while (true) {
           if (fs.existsSync(path.join(candidate, 'objects'))) {
-            return ['-v', `${candidate}:${candidate}`];
+            return bindMount(candidate);
           }
           const parent = path.dirname(candidate);
           if (parent === candidate) return [];
@@ -528,6 +610,42 @@ function resolveWorktreeGitDirMount(startPath: string): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * Env overrides a Windows host needs inside the container, where host paths do
+ * not exist. A worktree's `.git` file points at the main repo with a Windows
+ * path (`gitdir: C:/…`), which git in the container cannot follow, so the git
+ * dir is named explicitly once it is mounted. `-e` flags given later override
+ * the forwarded ones.
+ */
+function windowsContainerEnvFlags(
+  cwd: string,
+  env: Record<string, string>,
+  gitDirMounted: boolean,
+): string[] {
+  if (process.platform !== 'win32') return [];
+  const flags: string[] = [];
+  const credentials = env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (credentials && isWindowsDrivePath(credentials))
+    flags.push('-e', `GOOGLE_APPLICATION_CREDENTIALS=${toContainerPath(credentials)}`);
+  if (!gitDirMounted) return flags;
+  try {
+    const gitFile = path.join(cwd, '.git');
+    if (fs.statSync(gitFile).isFile()) {
+      const gitDir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(gitFile, 'utf8'))?.[1]?.trim();
+      if (gitDir && isWindowsDrivePath(gitDir))
+        flags.push(
+          '-e',
+          `GIT_DIR=${toContainerPath(path.resolve(gitDir))}`,
+          '-e',
+          `GIT_WORK_TREE=${toContainerPath(cwd)}`,
+        );
+    }
+  } catch {
+    // No .git file (not a linked worktree): git finds the repo itself.
+  }
+  return flags;
 }
 
 interface PtySpawnSpec {
@@ -558,6 +676,10 @@ function buildPtySpawnSpec(
 
   const name = containerName as string;
   const image = args.dockerImage || DOCKER_DEFAULT_IMAGE;
+  // Docker Desktop on Windows (and macOS) has no `--network host`, and
+  // `process.getuid` does not exist on Windows — both flags would make every
+  // Docker-mode spawn fail there.
+  const isLinuxHost = process.platform === 'linux';
   return {
     spawnCommand: 'docker',
     spawnArgs: [
@@ -568,23 +690,23 @@ function buildPtySpawnSpec(
       name,
       '--label',
       'parallel-code=true',
-      '--network',
-      'host',
+      ...(isLinuxHost ? ['--network', 'host'] : []),
       '--memory',
       '8g',
       '--pids-limit',
       '512',
-      '--user',
-      `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-      ...(args.dockerMountWorktreeParent
-        ? ['-v', `${path.dirname(cwd)}:${path.dirname(cwd)}`, ...resolveWorktreeGitDirMount(cwd)]
+      ...(isLinuxHost
+        ? ['--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`]
         : []),
       ...(args.dockerReadOnlyMounts ?? []).flatMap((dir) => ['-v', `${dir}:${dir}:ro`]),
-      '-v',
-      `${cwd}:${cwd}`,
+      ...(args.dockerMountWorktreeParent
+        ? [...bindMount(path.dirname(cwd)), ...resolveWorktreeGitDirMount(cwd)]
+        : []),
+      ...bindMount(cwd),
       '-w',
-      cwd,
+      toContainerPath(cwd),
       ...buildDockerEnvFlags(spawnEnv),
+      ...windowsContainerEnvFlags(cwd, spawnEnv, args.dockerMountWorktreeParent === true),
       '-e',
       `HOME=${DOCKER_CONTAINER_HOME}/agent-${args.agentId}`,
       ...buildDockerCredentialMounts(
@@ -599,7 +721,7 @@ function buildPtySpawnSpec(
       'mkdir -p "$HOME" && exec "$@"',
       '--',
       command,
-      ...args.args,
+      ...toContainerArgs(args.args),
     ],
     cwd: undefined,
     // The docker client needs the same env the `-e KEY` flags name, so it can
@@ -635,8 +757,113 @@ function cleanupExistingSession(agentId: string, existing: PtySession | undefine
   existing.subscribers.clear();
   existing.resizeSubscribers.clear();
   retireAgentLaunch(agentId, existing.launchId);
-  existing.proc.kill();
+  killPtyProc(existing);
   sessions.delete(agentId);
+}
+
+/**
+ * End a PTY's process. On Windows `proc.kill()` only ends the console wrapper —
+ * grandchildren (agent CLIs, git, node) survive and keep the task worktree's
+ * files locked, so closing the task later fails with EPERM/EBUSY. End the whole
+ * tree with `taskkill /T /F` via `signalProcessGroup`, falling back to `proc.kill()`.
+ * Do NOT invoke `proc.kill()` after `taskkill /T /F`: in node-pty on Windows,
+ * calling native kill on an already-terminated ConPTY process causes access
+ * violation crashes or uncaught exceptions.
+ */
+function killPtyProc(session: PtySession): void {
+  if (session.killed) return;
+  session.killed = true;
+
+  logDebug('pty', `killPtyProc pid=${session.proc.pid} platform=${process.platform}`);
+
+  if (
+    process.platform === 'win32' &&
+    typeof session.proc.pid === 'number' &&
+    session.proc.pid > 0
+  ) {
+    try {
+      signalProcessGroup(session.proc, 'SIGKILL');
+      logDebug('pty', `killPtyProc started taskkill for pid=${session.proc.pid}`);
+      return;
+    } catch (err) {
+      logDebug(
+        'pty',
+        `killPtyProc signalProcessGroup failed for pid=${session.proc.pid}, falling back to proc.kill()`,
+        { err: errMessage(err) },
+      );
+    }
+  }
+  try {
+    session.proc.kill();
+    logDebug('pty', `killPtyProc proc.kill() called for pid=${session.proc.pid}`);
+  } catch (err) {
+    logDebug('pty', `killPtyProc proc.kill() failed or already dead for pid=${session.proc.pid}`, {
+      err: errMessage(err),
+    });
+  }
+}
+
+/**
+ * Resolve once the agent's PTY session has exited (its `onExit` cleanup ran),
+ * or after `timeoutMs` — whichever comes first. Never rejects: callers treat a
+ * timeout as "proceed anyway" because worktree removal retries on its own.
+ */
+export function waitForAgentExit(agentId: string, timeoutMs = 8000): Promise<void> {
+  if (!sessions.has(agentId) && !pendingSpawns.has(agentId)) return Promise.resolve();
+  logDebug('pty', `waitForAgentExit starting for ${agentId} timeoutMs=${timeoutMs}`);
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (!sessions.has(agentId) || Date.now() - started >= timeoutMs) {
+        clearInterval(timer);
+        logDebug(
+          'pty',
+          `waitForAgentExit finished for ${agentId} elapsed=${Date.now() - started}ms stillRunning=${sessions.has(agentId)}`,
+        );
+        resolve();
+      }
+    }, 100);
+  });
+}
+
+/**
+ * Keystrokes that make a terminal agent quit by itself, each preceded by the
+ * given pause. Ctrl+C interrupts a turn and a second one exits the CLIs this
+ * app runs; Claude Code also takes `/exit` at its prompt.
+ */
+export function agentExitKeys(command: string): { data: string; afterMs: number }[] {
+  const keys = [
+    { data: '\x03', afterMs: 0 },
+    { data: '\x03', afterMs: 300 },
+  ];
+  if (/(^|[\\/])claude(\.exe)?$/i.test(command)) keys.push({ data: '/exit\r', afterMs: 600 });
+  return keys;
+}
+
+/**
+ * Ask an agent to quit by itself, for one that cannot be killed from here (it
+ * runs with higher rights than this app). Console input is not subject to that
+ * limit, so typing the exit keys works where `taskkill` is refused. It must run
+ * before `killAgent`, which closes the console. Resolves true once the agent has
+ * exited, false when it is still running after `timeoutMs`.
+ */
+export async function requestAgentExit(agentId: string, timeoutMs = 4000): Promise<boolean> {
+  const session = sessions.get(agentId);
+  if (!session || session.killed) return true;
+  logDebug('pty', `requestAgentExit ${agentId}`, { pid: session.proc.pid });
+  for (const key of agentExitKeys(session.command)) {
+    if (key.afterMs > 0) await new Promise((resolve) => setTimeout(resolve, key.afterMs));
+    if (!sessions.has(agentId)) return true;
+    try {
+      // Straight to the PTY: this is not user input and must not look like a draft.
+      session.proc.write(key.data);
+    } catch (err) {
+      logDebug('pty', `requestAgentExit write failed for ${agentId}`, { err: errMessage(err) });
+      break;
+    }
+  }
+  await waitForAgentExit(agentId, timeoutMs);
+  return !sessions.has(agentId);
 }
 
 function attachPtyOutputHandlers(
@@ -730,7 +957,25 @@ function attachPtyOutputHandlers(
     }
   });
 
+  // node-pty on Windows throws an unhandled exception if fewer than 2 error
+  // listeners exist on the socket when a process is killed (ECONNRESET/EPIPE).
+  // Registering error handlers prevents uncaught exceptions from terminating the process.
+  const handlePtyError = (err: unknown) => {
+    logDebug('pty', 'PTY process socket error', { agentId: args.agentId, err });
+  };
+  try {
+    const emitter = session.proc as unknown as EventEmitter;
+    emitter.on?.('error', handlePtyError);
+    emitter.on?.('error', handlePtyError);
+  } catch {
+    /* best effort */
+  }
+
   session.proc.onExit(({ exitCode, signal }) => {
+    logDebug(
+      'pty',
+      `agent PTY onExit agentId=${args.agentId} code=${exitCode} signal=${signal ?? 'none'}`,
+    );
     session.queries.dispose();
     retireAgentLaunch(args.agentId, session.launchId);
     finishSessionRecording(session.launchId);
@@ -860,8 +1105,12 @@ export async function spawnAgent(
 ): Promise<void> {
   if (handingOff.has(args.agentId)) throw new Error('Wait for the view switch to finish.');
   const channelId = args.onOutput.__CHANNEL_ID__;
-  const command = args.command || resolveUserShell();
-  const cwd = args.cwd || process.env.HOME || '/';
+  const command = args.command || resolveTerminalShell();
+  // A terminal panel passes `-l` for a login shell; PowerShell and cmd.exe would run it as a command.
+  if (!args.command) args = { ...args, args: interactiveShellArgs(command, args.args) };
+  // HOME is frequently unset on Windows and '/' is drive-relative there;
+  // fall back to USERPROFILE / the OS home directory instead.
+  const cwd = args.cwd || process.env.HOME || process.env.USERPROFILE || safeHomedir();
 
   // Renderer reloads should reattach to still-running PTYs before validating
   // the launch command. The process already exists; a missing binary after
@@ -955,19 +1204,26 @@ export async function spawnAgent(
   beforeSpawn?.();
   registerAgentLaunch(args.agentId, args.taskId, launchId);
   let proc: pty.IPty;
+  const spawnTarget = resolveSpawnTarget(spawnSpec.spawnCommand, spawnSpec.spawnArgs, spawnEnv);
   try {
     // A cmd.exe setup script needs its command line passed through verbatim;
     // node-pty would re-quote an argument array and break `/s /c "…"`.
     const ptyArgs =
       args.windowsVerbatimArgs && !args.dockerMode && process.platform === 'win32'
-        ? spawnSpec.spawnArgs.join(' ')
-        : spawnSpec.spawnArgs;
-    proc = pty.spawn(spawnSpec.spawnCommand, ptyArgs, {
+        ? Array.isArray(spawnTarget.args)
+          ? spawnTarget.args.join(' ')
+          : spawnTarget.args
+        : spawnTarget.args;
+    proc = pty.spawn(spawnTarget.file, ptyArgs, {
       name: 'xterm-256color',
       cols: args.cols,
       rows: args.rows,
       cwd: spawnSpec.cwd,
       env: spawnSpec.env,
+      // Use node-pty's bundled ConPTY (conpty.dll + OpenConsole) instead of the
+      // one in the OS: it forwards output without the system conhost's added
+      // latency and stalls, and behaves the same on every Windows version.
+      ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     });
   } catch (err) {
     retireAgentLaunch(args.agentId, launchId);
@@ -1256,11 +1512,15 @@ export function resumeAgent(agentId: string): void {
 }
 
 export function killAgent(agentId: string): void {
+  const session = sessions.get(agentId);
+  logDebug('pty', `killAgent ${agentId}`, {
+    hasSession: Boolean(session),
+    pid: session?.proc.pid,
+  });
   pendingSpawns.delete(agentId);
   codexExitIds.delete(agentId);
   carriedScrollback.delete(agentId);
   stopAgentChat(agentId);
-  const session = sessions.get(agentId);
   if (session) {
     if (session.flushTimer) {
       clearTimeout(session.flushTimer);
@@ -1277,7 +1537,7 @@ export function killAgent(agentId: string): void {
     if (session.containerName) {
       stopDockerContainer(session.containerName);
     }
-    session.proc.kill();
+    killPtyProc(session);
   }
 }
 
@@ -1329,6 +1589,25 @@ export function listRunningAgentIds(): string[] {
   return [...new Set([...sessions.keys(), ...runningAgentChatIds()])];
 }
 
+/** Process id of a running agent, or undefined when it has none. */
+export function getAgentPid(agentId: string): number | undefined {
+  const pid = sessions.get(agentId)?.proc.pid;
+  return typeof pid === 'number' ? pid : undefined;
+}
+
+/**
+ * Second attempt for an agent that outlived `killAgent` (taskkill was blocked or
+ * failed): end its process directly. Returns false when it has already exited.
+ */
+export function forceKillSurvivingAgent(agentId: string): boolean {
+  const session = sessions.get(agentId);
+  const pid = session?.proc.pid;
+  if (!session || typeof pid !== 'number') return false;
+  logWarn('pty', `agent ${agentId} outlived killAgent, ending pid ${pid} directly`);
+  terminatePid(pid);
+  return true;
+}
+
 export function countRunningAgents(): number {
   return listRunningAgentIds().length;
 }
@@ -1353,7 +1632,7 @@ export function killAllAgents(): void {
         // Intentionally ignore: container may not exist or may have already stopped.
       }
     }
-    session.proc.kill();
+    killPtyProc(session);
     // The app may quit before onExit runs; write the recording while we can.
     finishSessionRecording(session.launchId);
   }
@@ -1642,8 +1921,7 @@ function buildDockerCredentialMounts(
   containerHome: string,
 ): string[] {
   const mounts: string[] = [];
-  const home = process.env.HOME;
-  if (!home) return mounts;
+  const home = os.homedir();
 
   /** Mount a host path read-only into the container home. Skips if absent. */
   const mountIfExists = (hostPath: string, containerPath: string): void => {
@@ -1674,7 +1952,7 @@ function buildDockerCredentialMounts(
   // at its original path since the env var points there.
   const googleCredsFile = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   if (googleCredsFile) {
-    mountIfExists(googleCredsFile, googleCredsFile);
+    mountIfExists(googleCredsFile, toContainerPath(googleCredsFile));
   }
 
   // When "Share agent auth across Linux containers" is enabled, bind-mount a
@@ -1703,7 +1981,7 @@ function buildDockerCredentialMounts(
           fs.writeFileSync(hostFile, '{}', { mode: 0o600 });
         }
         if (baseCommand === 'claude' && relFile === '.claude.json') {
-          seedClaudeProjectTrust(hostFile, worktreePath);
+          seedClaudeProjectTrust(hostFile, toContainerPath(worktreePath));
         }
         mounts.push('-v', `${hostFile}:${containerHome}/${relFile}`);
       } catch {

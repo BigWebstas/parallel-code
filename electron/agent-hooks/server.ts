@@ -5,6 +5,8 @@ import path from 'path';
 import {
   buildClaudeHookSettings,
   buildStatusLineSetting,
+  detectWindowsHookShell,
+  type WindowsHookShell,
   type StatusLineSetting,
 } from './claude-settings.js';
 import {
@@ -14,10 +16,11 @@ import {
   HOOK_ENV_TASK_ID,
   HOOK_ENV_LAUNCH_ID,
   HOOK_LAUNCH_ID_HEADER,
-  HOOK_TASK_ID_HEADER,
   HOOK_TOKEN_HEADER,
+  HOOK_TASK_ID_HEADER,
   buildEndpointFile,
   buildHookScript,
+  buildHookScriptCmd,
   buildStatusLineScript,
 } from './hook-script.js';
 import { createHookPayloadMapper } from './hook-pipeline.js';
@@ -110,22 +113,45 @@ interface HookFiles {
 function writeFiles(dir: string, port: number, token: string): HookFiles {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const endpointPath = path.join(dir, 'endpoint.env');
-  const hookScriptPath = path.join(dir, 'hook.sh');
-  const codexHookScriptPath = path.join(dir, 'codex-hook.sh');
+  // Windows has no /bin/sh, so hooks there run a batch script instead.
+  const isWindows = process.platform === 'win32';
+  const hookScriptPath = path.join(dir, isWindows ? 'hook.cmd' : 'hook.sh');
+  const codexHookScriptPath = path.join(dir, isWindows ? 'codex-hook.cmd' : 'codex-hook.sh');
   const statusLineScriptPath = path.join(dir, 'statusline.sh');
   const hooksOnlySettingsPath = path.join(dir, 'claude-settings.json');
   fs.writeFileSync(endpointPath, buildEndpointFile(port, token), { mode: 0o600 });
-  fs.writeFileSync(hookScriptPath, buildHookScript('claude'), { mode: 0o755 });
-  fs.writeFileSync(codexHookScriptPath, buildHookScript('codex'), { mode: 0o755 });
+  fs.writeFileSync(
+    hookScriptPath,
+    isWindows ? buildHookScriptCmd('claude') : buildHookScript('claude'),
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    codexHookScriptPath,
+    isWindows ? buildHookScriptCmd('codex') : buildHookScript('codex'),
+    { mode: 0o755 },
+  );
   fs.writeFileSync(statusLineScriptPath, buildStatusLineScript(), { mode: 0o755 });
   fs.writeFileSync(
     hooksOnlySettingsPath,
-    JSON.stringify(buildClaudeHookSettings(hookScriptPath), null, 2) + '\n',
+    JSON.stringify(
+      buildClaudeHookSettings(
+        hookScriptPath,
+        process.platform,
+        isWindows ? detectWindowsHookShell() : undefined,
+      ),
+      null,
+      2,
+    ) + '\n',
   );
   // `mode` only applies on creation; a directory or token file left over from
   // an older build (or loosened by hand) must be tightened again every launch.
-  fs.chmodSync(dir, 0o700);
-  fs.chmodSync(endpointPath, 0o600);
+  // Mode bits are meaningless on Windows ACLs — never let that fail startup.
+  try {
+    fs.chmodSync(dir, 0o700);
+    fs.chmodSync(endpointPath, 0o600);
+  } catch {
+    if (process.platform !== 'win32') throw new Error('Failed to tighten hook file permissions');
+  }
   return { hookScriptPath, codexHookScriptPath, statusLineScriptPath, hooksOnlySettingsPath };
 }
 
@@ -137,11 +163,14 @@ function writeFiles(dir: string, port: number, token: string): HookFiles {
 function statusLineSettings(
   dir: string,
   files: HookFiles,
+  windowsShell: WindowsHookShell | undefined,
 ): (user: StatusLineSetting | null) => string {
   const written = new Set<string>();
   return (user) => {
     const settings = buildClaudeHookSettings(
       files.hookScriptPath,
+      process.platform,
+      windowsShell,
       buildStatusLineSetting(files.statusLineScriptPath, user),
     );
     const json = JSON.stringify(settings, null, 2) + '\n';
@@ -224,7 +253,8 @@ export function startAgentHookServer(options: AgentHookServerOptions): Promise<A
         return;
       }
       const endpointPath = path.join(options.dir, 'endpoint.env');
-      const withStatusLine = statusLineSettings(options.dir, files);
+      const windowsShell = process.platform === 'win32' ? detectWindowsHookShell() : undefined;
+      const withStatusLine = statusLineSettings(options.dir, files, windowsShell);
       resolve({
         port,
         hookScriptPath: files.hookScriptPath,
@@ -233,7 +263,10 @@ export function startAgentHookServer(options: AgentHookServerOptions): Promise<A
         claudeSettingsPath: (cwd, env) => {
           const user = readUserStatusLine(cwd, env);
           // Unreadable settings: register no status line rather than replace one we cannot see.
-          if (user === undefined) return files.hooksOnlySettingsPath;
+          // The status line script is /bin/sh only. Windows has it when Claude Code runs
+          // commands through Git Bash; under PowerShell launches get hooks alone.
+          if (user === undefined || (windowsShell !== undefined && windowsShell !== 'bash'))
+            return files.hooksOnlySettingsPath;
           try {
             return withStatusLine(user);
           } catch (err) {

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ResourceGroup } from '../ipc/types';
-import { formatBytes, formatCpu, groupLabel, snapshotTotals } from './resources-format';
+import {
+  formatBytes,
+  formatCpu,
+  groupLabel,
+  runawayGroup,
+  snapshotTotals,
+} from './resources-format';
 
 const group = (over: Partial<ResourceGroup>): ResourceGroup => ({
   kind: 'agent',
@@ -60,5 +66,32 @@ describe('snapshotTotals', () => {
       sampledAt: 0,
     };
     expect(snapshotTotals(snapshot)).toEqual({ cpuPercent: 12, memoryBytes: 6 });
+  });
+});
+
+describe('runawayGroup', () => {
+  const procs = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ pid: i, name: 'bash', cpuPercent: 0, memoryBytes: 0 }));
+  const snap = (groups: ResourceGroup[]) => ({
+    groups,
+    cpuCount: 8,
+    totalMemoryBytes: 1,
+    sampledAt: 0,
+  });
+
+  it('is null while every tree is small', () => {
+    expect(runawayGroup(snap([group({ processes: procs(40) })]))).toBeNull();
+  });
+
+  it('picks the agent or shell tree with the most processes past the limit', () => {
+    const big = group({ agentId: 'big', processes: procs(300) });
+    const mid = group({ agentId: 'mid', kind: 'shell', processes: procs(200) });
+    expect(runawayGroup(snap([mid, big]))).toBe(big);
+  });
+
+  it('ignores the app and other-subprocess groups', () => {
+    expect(
+      runawayGroup(snap([group({ kind: 'other', agentId: null, processes: procs(500) })])),
+    ).toBeNull();
   });
 });

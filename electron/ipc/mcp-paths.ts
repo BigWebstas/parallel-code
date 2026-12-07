@@ -6,9 +6,9 @@ import { fileURLToPath } from 'url';
  * `app.asar.unpacked`, because a child process cannot execute from inside the archive.
  * Keep this file in `electron/ipc/`: the path is relative to its build output.
  */
-export function hostMcpServerPath(): string {
+export function hostMcpServerPath(moduleUrl: string = import.meta.url): string {
   return unpackedAsarPath(
-    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp-server.cjs'),
+    path.join(path.dirname(fileURLToPath(moduleUrl)), '..', 'mcp-server.cjs'),
   );
 }
 

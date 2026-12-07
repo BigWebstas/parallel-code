@@ -5,6 +5,10 @@ import os from 'os';
 import path from 'path';
 import type { BrowserWindow } from 'electron';
 import { acceptDocumentCandidate, dispatchDocumentRun, listDocumentRuns } from './runs.js';
+import { writeFakeAgent } from './fake-agent-harness.js';
+
+// Process spawns cost ~0.5 s each on a Windows machine with endpoint security.
+const SLOW = process.platform === 'win32' ? 4 : 1;
 
 const roots: string[] = [];
 afterEach(() => {
@@ -15,7 +19,8 @@ function git(root: string, ...args: string[]) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 }
 
-describe('candidate refinement', () => {
+// Each test runs agents in git worktrees; Windows runners take several times the default 5 s.
+describe('candidate refinement', { timeout: 30_000 * SLOW }, () => {
   it('starts from the proposal, keeps canonical edits untouched, and accepts the complete revision', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-refine-'));
     roots.push(root);
@@ -29,8 +34,11 @@ describe('candidate refinement', () => {
     // A deterministic agent: each invocation adds a revision to the file it sees.
     const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-refine-agent-'));
     roots.push(bin);
-    const command = path.join(bin, 'agent.sh');
-    fs.writeFileSync(command, '#!/bin/sh\nprintf "\\nRevision.\\n" >> plan.md\n', { mode: 0o755 });
+    const command = writeFakeAgent(
+      bin,
+      'agent',
+      "fs.appendFileSync('plan.md', '\\nRevision.\\n');",
+    );
     const win = { isDestroyed: () => true } as unknown as BrowserWindow;
     const args = {
       projectRoot: root,
@@ -43,7 +51,9 @@ describe('candidate refinement', () => {
     };
     const first = await dispatchDocumentRun(win, args);
     await expect
-      .poll(async () => (await listDocumentRuns(root)).find((r) => r.id === first.id)?.status)
+      .poll(async () => (await listDocumentRuns(root)).find((r) => r.id === first.id)?.status, {
+        timeout: 8_000 * SLOW,
+      })
       .toBe('finished');
     const original = fs.readFileSync(path.join(root, 'plan.md'), 'utf8');
     fs.writeFileSync(path.join(root, 'plan.md'), original.replace('# Plan', '# Local title'));
@@ -54,7 +64,9 @@ describe('candidate refinement', () => {
       refinement,
     });
     await expect
-      .poll(async () => (await listDocumentRuns(root)).find((r) => r.id === next.id)?.status)
+      .poll(async () => (await listDocumentRuns(root)).find((r) => r.id === next.id)?.status, {
+        timeout: 8_000 * SLOW,
+      })
       .toBe('finished');
     const finished = (await listDocumentRuns(root)).find((r) => r.id === next.id);
     if (!finished) throw new Error('Refinement run not found');

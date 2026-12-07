@@ -44,10 +44,12 @@ function isCodeFile(file: string): boolean {
   return CODE_MARKERS.has(base) || CODE_RE.test(base);
 }
 
+// Paths are compared through the native realpath: on Windows it is the only one
+// that expands 8.3 short names (RUNNER~1) the way git reports the toplevel.
 export async function repoToplevel(folder: string): Promise<string | null> {
   try {
     const out = await git(folder, ['rev-parse', '--show-toplevel']);
-    return fs.realpathSync(out.trim());
+    return fs.realpathSync.native(out.trim());
   } catch {
     return null;
   }
@@ -144,7 +146,7 @@ export async function inspectDocumentFolder(folder: string): Promise<DocumentFol
       files: [],
     };
   const toplevel = await repoToplevel(folder);
-  const isRepo = toplevel !== null && toplevel === fs.realpathSync(folder);
+  const isRepo = toplevel !== null && toplevel === fs.realpathSync.native(folder);
   if (!isRepo) {
     const scan = scanFolder(folder);
     const files = scan.documents.map((p): DocumentFileInfo => ({ path: p, committed: false }));
@@ -227,7 +229,7 @@ export async function prepareDocumentProject(
   }
 
   const toplevel = await repoToplevel(folder);
-  if (toplevel !== null && toplevel !== fs.realpathSync(folder))
+  if (toplevel !== null && toplevel !== fs.realpathSync.native(folder))
     throw new Error(
       `That folder sits inside the Git repository at ${toplevel}. Pick that repository instead, ` +
         'so proposals and history stay in one place.',

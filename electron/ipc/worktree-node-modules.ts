@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { symlinkCrossPlatform, unlinkSymlinkCrossPlatform } from './symlink.js';
 
 /**
  * Worktrees share the main checkout's `node_modules` via symlinks. A single
@@ -66,6 +67,25 @@ export function realpathOrNull(p: string): string | null {
   }
 }
 
+export function pathsEqual(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === 'win32') {
+    const normA = path.win32
+      .resolve(a)
+      .replace(/^\\\\\?\\/, '')
+      .toLowerCase();
+    const normB = path.win32
+      .resolve(b)
+      .replace(/^\\\\\?\\/, '')
+      .toLowerCase();
+    return normA === normB;
+  }
+  return path.resolve(a) === path.resolve(b);
+}
+
 /**
  * Whether the symlink at `linkPath` is one of ours: a link to the entry
  * `name` inside the source `node_modules`. Compares lexically first, then via
@@ -85,8 +105,14 @@ function isEntryLinkInto(
   if (dest === null) return false;
   const resolved = resolveLinkDest(linkPath, dest);
   if (path.basename(resolved) !== name) return false;
-  if (path.dirname(resolved) === lexicalSource) return true;
-  return canonicalSource !== null && realpathOrNull(path.dirname(resolved)) === canonicalSource;
+  const resolvedDir = path.dirname(resolved);
+  if (pathsEqual(resolvedDir, lexicalSource)) return true;
+  if (canonicalSource !== null) {
+    if (pathsEqual(resolvedDir, canonicalSource)) return true;
+    const realDir = realpathOrNull(resolvedDir);
+    if (realDir !== null && pathsEqual(realDir, canonicalSource)) return true;
+  }
+  return false;
 }
 
 /**
@@ -119,7 +145,7 @@ export function ensureNodeModulesEntryLinks(sourceDir: string, targetDir: string
 
   if (lstatOrNull(targetDir)?.isSymbolicLink()) {
     try {
-      fs.unlinkSync(targetDir);
+      unlinkSymlinkCrossPlatform(targetDir);
     } catch (err) {
       console.warn(`Failed to remove node_modules symlink at ${targetDir}:`, err);
       return false;
@@ -147,9 +173,10 @@ export function ensureNodeModulesEntryLinks(sourceDir: string, targetDir: string
     if (present.has(name)) continue;
     try {
       // Relative links survive the repo being moved or reached through a
-      // different path alias.
+      // different path alias. On Windows this falls back to a junction
+      // (which needs an absolute target) when dir symlinks lack privilege.
       const dest = path.relative(targetDir, path.join(sourceDir, name));
-      fs.symlinkSync(dest, path.join(targetDir, name));
+      symlinkCrossPlatform(dest, path.join(targetDir, name));
     } catch (err) {
       console.warn(`Failed to link node_modules entry '${name}':`, err);
     }
@@ -182,7 +209,7 @@ function pruneRemovedEntryLinks(
     const linkPath = path.join(targetDir, entry.name);
     if (!isEntryLinkInto(lexicalSource, canonicalSource, linkPath, entry.name)) continue;
     try {
-      fs.unlinkSync(linkPath);
+      unlinkSymlinkCrossPlatform(linkPath);
     } catch (err) {
       console.warn(`Failed to prune node_modules entry '${entry.name}':`, err);
     }
@@ -207,8 +234,13 @@ export function isManagedNodeModules(sourceDir: string, targetDir: string): bool
     const dest = readlinkOrNull(targetDir);
     if (dest === null) return false;
     const resolved = resolveLinkDest(targetDir, dest);
-    if (resolved === lexicalSource) return true;
-    return canonicalSource !== null && realpathOrNull(resolved) === canonicalSource;
+    if (pathsEqual(resolved, lexicalSource)) return true;
+    if (canonicalSource !== null) {
+      if (pathsEqual(resolved, canonicalSource)) return true;
+      const real = realpathOrNull(resolved);
+      if (real !== null && pathsEqual(real, canonicalSource)) return true;
+    }
+    return false;
   }
   if (!stat.isDirectory()) return false;
 

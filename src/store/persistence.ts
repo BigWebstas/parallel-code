@@ -121,6 +121,7 @@ import { restoreVisualizations } from './visualizations';
 import { showNotification, NOTIFICATION_ERROR_MS } from './notification';
 import { errMessage, warn as logWarn } from '../lib/log';
 import { canvasTabKey } from '../lib/canvas-tabs';
+import { pathBasename } from '../lib/path';
 import { restoreReviewModel } from '../lib/task-review';
 import {
   hiddenAgentTaskIds,
@@ -328,6 +329,13 @@ function validPromptedAgentIndexes(value: unknown): number[] | undefined {
   return valid.length > 0 ? valid : undefined;
 }
 
+/** A close that failed before the last exit stays failed, with its Retry button. */
+function restoredCloseFailure(pt: PersistedTask): Pick<Task, 'closingStatus' | 'closingError'> {
+  return typeof pt.closeError === 'string' && pt.closeError
+    ? { closingStatus: 'error', closingError: pt.closeError }
+    : {};
+}
+
 function restoredPromptHistory(value: unknown): Task['promptHistory'] {
   if (!Array.isArray(value)) return undefined;
   // Drop the malformed entries before capping, so junk at the tail of an old save cannot
@@ -384,11 +392,15 @@ function restoredCanvas(pt: PersistedTask): Pick<Task, 'canvasTabs' | 'canvasAct
 
 function restoreSuperProductivityLink(value: unknown): SuperProductivityLink | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  const { taskId, syncedTitle, groupTaskId, offToday } = value as Record<string, unknown>;
+  const { taskId, syncedTitle, syncedNotes, groupTaskId, offToday } = value as Record<
+    string,
+    unknown
+  >;
   if (!isValidSpId(taskId) || typeof syncedTitle !== 'string') return undefined;
   return {
     taskId,
     syncedTitle,
+    ...(typeof syncedNotes === 'string' ? { syncedNotes } : {}),
     ...(isValidSpId(groupTaskId) ? { groupTaskId } : {}),
     ...(typeof offToday === 'boolean' ? { offToday } : {}),
   };
@@ -453,6 +465,7 @@ function toPersistedTask(task: Task, agentDefs: AgentDef[], collapsed?: boolean)
     projectId: task.projectId,
     branchName: task.branchName,
     worktreePath: task.worktreePath,
+    closeError: task.closingStatus === 'error' ? (task.closingError ?? 'Close failed') : undefined,
     notes: task.notes,
     promptDraft: task.promptDraft,
     lastPrompt: task.lastPrompt,
@@ -630,6 +643,7 @@ export async function saveState(): Promise<void> {
     agentEnvFiles:
       Object.keys(store.agentEnvFiles).length > 0 ? { ...store.agentEnvFiles } : undefined,
     keybindingMigrationDismissed: store.keybindingMigrationDismissed || undefined,
+    defenderNoticeDismissed: store.defenderNoticeDismissed || undefined,
     // Always stored: a missing value marks an install that predates the tips.
     featureHintsEnabled: store.featureHintsEnabled,
     seenFeatureHints: store.seenFeatureHints.length > 0 ? [...store.seenFeatureHints] : undefined,
@@ -869,6 +883,7 @@ interface LegacyPersistedState {
   agentEnvFiles?: unknown;
   terminals?: unknown;
   keybindingMigrationDismissed?: unknown;
+  defenderNoticeDismissed?: unknown;
   featureHintsEnabled?: unknown;
   superProductivityGroupTasks?: unknown;
   superProductivityMinFocusMs?: unknown;
@@ -1004,8 +1019,7 @@ export async function loadState(): Promise<void> {
   }
 
   if (projects.length === 0 && raw.projectRoot) {
-    const segments = raw.projectRoot.split('/');
-    const name = segments[segments.length - 1] || raw.projectRoot;
+    const name = pathBasename(raw.projectRoot) || raw.projectRoot;
     const id = crypto.randomUUID();
     projects = [{ id, name, path: raw.projectRoot, color: randomPastelColor() }];
     lastProjectId = id;
@@ -1353,6 +1367,8 @@ export async function loadState(): Promise<void> {
         s.keybindingMigrationDismissed = raw.keybindingMigrationDismissed;
       }
 
+      s.defenderNoticeDismissed = raw.defenderNoticeDismissed === true;
+
       // Users who set the app up before feature tips existed already found
       // their way around; they can turn the tips on in Settings.
       s.featureHintsEnabled = raw.featureHintsEnabled === true;
@@ -1407,6 +1423,7 @@ export async function loadState(): Promise<void> {
           worktreePath: hiddenTaskIds.includes(taskId)
             ? (projects.find((project) => project.id === pt.projectId)?.path ?? pt.worktreePath)
             : pt.worktreePath,
+          ...restoredCloseFailure(pt),
           agentIds,
           agentSessionIds: restoredAgentSessionIds(pt, agentIds),
           selectedAgentId: validAgentId(pt.selectedAgentId, agentIds) ?? agentIds[0],

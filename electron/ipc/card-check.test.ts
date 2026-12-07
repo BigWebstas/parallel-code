@@ -30,7 +30,8 @@ function request(command: string, extra: Partial<CardCheckRequest> = {}): CardCh
 
 const runner = createVerificationRunner({ shell: '/bin/sh' });
 
-describe('runCardCheck', () => {
+// The checks are POSIX shell scripts: skip where /bin/sh is absent (Windows), as verify.test.ts does.
+describe.skipIf(!fs.existsSync('/bin/sh'))('runCardCheck', () => {
   it('reads the JSON a check writes to PC_OUT_FILE, past noisy output', async () => {
     const result = await runCardCheck(
       runner,

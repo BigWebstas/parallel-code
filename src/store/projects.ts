@@ -11,12 +11,12 @@ import { sanitizeProjectIcon } from '../lib/project-icon';
 import { projectHiddenAgentTaskIds } from '../documents/task-id';
 import { closeProjectPages } from './project-pages';
 import { forgetBlockEdits } from '../documents/block-edit-state';
-import { folderName } from '../documents/add-project-plan';
 import { forgetGitHubLists } from './github-list-storage';
 import { clearAgentActivity } from './taskStatus';
 import { assignFreshSessionId } from './session-ids';
 import { forgetAgentPrompts } from '../lib/prompt-history';
 import { delegationRequest, registerTaskAuthority } from './delegation';
+import { pathBasename } from '../lib/path';
 
 // Pastels, plus one deeper blue so two blue projects stay distinguishable.
 export const PROJECT_COLORS = [
@@ -386,7 +386,8 @@ export async function pickAndAddProject(): Promise<string | null> {
 
     const isGitRepo = await invoke<boolean>(IPC.CheckIsGitRepo, { path });
 
-    return addProject(folderName(path), path, isGitRepo);
+    const name = pathBasename(path) || path;
+    return addProject(name, path, isGitRepo);
   } finally {
     picking = false;
   }

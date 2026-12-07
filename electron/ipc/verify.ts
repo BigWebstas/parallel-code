@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'child_process';
 import { existsSync } from 'fs';
 import { promisify } from 'util';
-import { resolveUserShell } from '../user-shell.js';
+import { resolveUserShell, shellSpawnArgs } from '../user-shell.js';
+import { OWN_PROCESS_GROUP, signalProcessGroup } from '../process-group.js';
 import { stripAnsi } from '../shared/prompt-detect.js';
 import { HELD_RUN_MESSAGE, pendingVerificationRun } from '../shared/verification-run.js';
 import type { VerificationRun, VerificationRunStatus } from './shared-types.js';
@@ -115,17 +116,18 @@ function appendTail(tail: string, chunk: string): string {
 }
 
 function killProcessTree(child: Child): void {
-  const pid = child.pid;
-  const signalGroup = (signal: NodeJS.Signals) => {
+  try {
+    signalProcessGroup(child, 'SIGTERM');
+  } catch {
+    /* already gone */
+  }
+  const hardKill = setTimeout(() => {
     try {
-      if (pid && process.platform !== 'win32') process.kill(-pid, signal);
-      else child.kill(signal);
+      signalProcessGroup(child, 'SIGKILL');
     } catch {
       /* already gone */
     }
-  };
-  signalGroup('SIGTERM');
-  const hardKill = setTimeout(() => signalGroup('SIGKILL'), KILL_GRACE_MS);
+  }, KILL_GRACE_MS);
   hardKill.unref?.();
   child.once('close', () => clearTimeout(hardKill));
 }
@@ -140,7 +142,7 @@ function exitOutcome(code: number | null, signal: NodeJS.Signals | null): EndRea
 }
 
 function spawnCommand(request: VerifyRequest, deps: SpawnDeps): Child {
-  const shellArgs = [deps.shell, '-c', request.command];
+  const shellArgs = [deps.shell, ...shellSpawnArgs(deps.shell, request.command)];
   // Started under `nice` rather than reniced after spawn, so nothing the shell
   // forks early runs at full priority. Both desktop targets ship `nice`.
   const [file, ...args] =
@@ -151,8 +153,7 @@ function spawnCommand(request: VerifyRequest, deps: SpawnDeps): Child {
     cwd: request.worktreePath,
     env: { ...process.env, ...request.env, NO_COLOR: '1', FORCE_COLOR: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
-    // Own process group so `npm test` and every child it forks die together.
-    detached: process.platform !== 'win32',
+    detached: OWN_PROCESS_GROUP,
   });
 }
 
@@ -210,6 +211,17 @@ function runCommand(
   // Spawning in a missing cwd reports ENOENT for the shell, which misleads.
   if (!existsSync(request.worktreePath)) {
     return Promise.resolve(failedToStart(`Worktree directory is missing: ${request.worktreePath}`));
+  }
+  // Cancelled while the git snapshot ran: spawning now would start a process
+  // only to kill it, and on Windows the kill can miss a child the shell
+  // launches afterwards, leaving the run open until that child exits.
+  if (signal.aborted) {
+    return Promise.resolve({
+      status: 'cancelled',
+      exitCode: null,
+      outputTail: '',
+      message: 'Cancelled.',
+    });
   }
   let child: Child;
   try {

@@ -4,8 +4,8 @@ import { render } from 'solid-js/web';
 import { AgentDetail } from './AgentDetail';
 import type { FinishStep } from './TaskActionsDialog';
 import { fetchMergeReadiness, fetchNotes, fetchTaskDiff, mergeTask, closeTask } from './api';
-import { agents, scrollAgent, sendInput } from './ws';
 import type { RemoteAgent } from '../../electron/remote/protocol';
+import { agents, scrollAgent, sendInput } from './ws';
 
 const terminalMocks = vi.hoisted(() => ({
   scrollLines: vi.fn(),

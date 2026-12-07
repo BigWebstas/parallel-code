@@ -1,9 +1,9 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
+import { unlinkSymlinkCrossPlatform } from './symlink.js';
+import { appExecFile } from './git-exec.js';
 
-const exec = promisify(execFile);
+const exec = appExecFile;
 
 /** Stop scanning once this many foreign-owned entries are known — enough to explain the failure. */
 const MAX_REPORTED = 5;
@@ -163,4 +163,66 @@ export function foreignOwnedRemovalError(
 function firstLine(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
   return msg.split('\n')[0].trim() || 'unknown error';
+}
+
+/**
+ * Safely prepare a directory tree for deletion by recursively:
+ * 1. Clearing read-only attributes (NTFS FILE_ATTRIBUTE_READONLY causes EPERM on Windows;
+ *    Node's chmod clears that attribute when the write bit is set).
+ * 2. Unlinking all symlinks and directory junctions without following them into target directories.
+ * Never traverses into symbolic links or junctions. Asynchronous so a large worktree does not
+ * freeze the main process while a task closes.
+ */
+export async function prepareTreeForRemoval(dirPath: string): Promise<void> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(dirPath);
+  } catch {
+    return;
+  }
+
+  if (stat.isSymbolicLink()) {
+    try {
+      unlinkSymlinkCrossPlatform(dirPath);
+    } catch {
+      /* already unlinked or gone */
+    }
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    await fs.promises.chmod(dirPath, 0o777).catch(() => {
+      /* best-effort chmod */
+    });
+  }
+
+  if (!stat.isDirectory()) {
+    return;
+  }
+
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  await Promise.all(
+    entries.map(async (entry) => {
+      const fullPath = path.join(dirPath, entry.name);
+      try {
+        if (entry.isSymbolicLink()) {
+          unlinkSymlinkCrossPlatform(fullPath);
+        } else if (entry.isDirectory()) {
+          await prepareTreeForRemoval(fullPath);
+        } else if (process.platform === 'win32') {
+          await fs.promises.chmod(fullPath, 0o666).catch(() => {
+            /* best-effort chmod */
+          });
+        }
+      } catch {
+        /* best-effort cleanup per entry */
+      }
+    }),
+  );
 }

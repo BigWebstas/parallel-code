@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Electron-47848F?logo=electron&logoColor=white" alt="Electron">
   <img src="https://img.shields.io/badge/SolidJS-2C4F7C?logo=solid&logoColor=white" alt="SolidJS">
   <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript">
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS | Linux | Windows">
   <img src="https://img.shields.io/github/license/johannesjo/parallel-code" alt="License">
 </p>
 
@@ -95,6 +95,9 @@ That is the core loop. Everything else is optional and stays out of the way unti
 1. **Download** the latest release from the [releases page](https://github.com/johannesjo/parallel-code/releases/latest):
    - **macOS** — `.dmg` (universal, signed and notarized)
    - **Linux** — `.AppImage` or `.deb`
+   - **Windows** — `-setup-*.exe` (nsis installer), or install from PowerShell: `powershell -ExecutionPolicy Bypass -File install.ps1`
+   - Or run `./install.sh` (macOS/Linux) from a checkout
+
 2. **Install at least one agent CLI** — Claude Code, Codex CLI, OpenCode, Copilot CLI or Antigravity CLI. The welcome screen shows which ones it found.
 3. **Open Parallel Code**, choose a folder with your code (a git repository works best), and start a task.
 

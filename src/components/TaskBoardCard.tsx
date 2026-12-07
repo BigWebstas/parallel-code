@@ -12,6 +12,7 @@ import { ClockIcon } from './icons';
 import { ProjectSwatch } from './ProjectSwatch';
 import { getTaskOpenQuestion, isTaskTerminalBusy } from '../store/taskStatus';
 import { retryCloseTask } from '../store/tasks';
+import { isWindowsPlatform } from '../lib/keybindings/match';
 import type { Task } from '../store/types';
 import { createPromptPeek } from '../store/promptPeek';
 import { CardAnswers, questionText } from './board/CardAnswers';
@@ -45,6 +46,16 @@ function CloseFailed(props: { task: Task }) {
       >
         Retry
       </button>
+      <Show when={isWindowsPlatform}>
+        <button
+          type="button"
+          class="task-board-act"
+          title="Close the task now and delete its locked folder later"
+          onClick={() => void retryCloseTask(props.task.id, { keepLockedFolder: true })}
+        >
+          Keep folder
+        </button>
+      </Show>
     </div>
   );
 }

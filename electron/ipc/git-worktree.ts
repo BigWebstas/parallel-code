@@ -6,7 +6,14 @@
 import fs from 'fs';
 import path from 'path';
 import { exec, execFileSync, MAX_BUFFER } from './git-exec.js';
-import { detectRepoLockKey, findLocalBranchPrefixConflict } from './git-diff-base.js';
+import {
+  detectRepoLockKey,
+  findLocalBranchPrefixConflict,
+  getCurrentBranchName,
+} from './git-diff-base.js';
+import { debug as logDebug, warn as logWarn } from '../log.js';
+import { deferWorktreeRemoval } from './deferred-worktree-removals.js';
+import { resolveGitCommonDirSync } from './git-refs.js';
 import {
   appendGitInfoExcludeBlockAtPath,
   gitInfoExcludePath,
@@ -17,6 +24,7 @@ import {
 import {
   findForeignOwnedEntries,
   foreignOwnedRemovalError,
+  prepareTreeForRemoval,
   reclaimOwnership,
 } from './worktree-cleanup.js';
 import {
@@ -25,6 +33,13 @@ import {
   linkNestedNodeModules,
   realpathOrNull,
 } from './worktree-node-modules.js';
+import { symlinkCrossPlatform, unlinkSymlinkCrossPlatform } from './symlink.js';
+import {
+  findWorktreeLockers,
+  killWorktreeLockers,
+  lockedRemovalError,
+  partitionLockers,
+} from './worktree-lockers.js';
 import type { GitIgnoredEntry } from './shared-types.js';
 
 const worktreeLocks = new Map<string, Promise<void>>();
@@ -185,7 +200,9 @@ export function safeRealpath(p: string): string {
   try {
     return fs.realpathSync(p);
   } catch {
-    return p;
+    // A missing folder cannot be resolved; at least agree on separators, since
+    // `git worktree list` prints forward slashes on Windows.
+    return path.normalize(p);
   }
 }
 
@@ -217,15 +234,39 @@ async function forceRemoveWorktreeDir(repoRoot: string, worktreePath: string): P
 }
 
 async function removeWorktreeDir(repoRoot: string, worktreePath: string): Promise<void> {
+  logDebug('git', `removeWorktreeDir starting for ${worktreePath}`);
+  // On Windows, prepare the tree first by clearing read-only attributes and unlinking node_modules junctions
+  // so git worktree remove does not fail on directory junctions or read-only files.
+  if (process.platform === 'win32') await prepareTreeForRemoval(worktreePath);
+
   try {
-    await exec('git', ['worktree', 'remove', '--force', worktreePath], { cwd: repoRoot });
+    // Bounded: a git that never returns (a held handle, a stuck hook) would
+    // otherwise keep the task in its closing state forever, and the direct
+    // removal below never got its turn. A timeout falls through to it.
+    await exec('git', ['worktree', 'remove', '--force', worktreePath], {
+      cwd: repoRoot,
+      timeout: GIT_REMOVE_TIMEOUT_MS,
+    });
+    logDebug('git', `removeWorktreeDir: git worktree remove succeeded for ${worktreePath}`);
     return;
-  } catch {
-    // Fall through to direct removal.
+  } catch (err) {
+    logDebug(
+      'git',
+      `removeWorktreeDir: git worktree remove failed, falling back to direct removal for ${worktreePath}`,
+      { err: String(err) },
+    );
   }
 
   const rmError = await removeDirWithRetries(worktreePath);
-  if (!rmError) return;
+  if (!rmError) {
+    logDebug('git', `removeWorktreeDir: direct removal succeeded for ${worktreePath}`);
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    await removeLockedWorktreeDir(worktreePath, rmError);
+    return;
+  }
 
   const uid = process.getuid?.() ?? -1;
   const gid = process.getgid?.() ?? -1;
@@ -248,23 +289,92 @@ async function removeWorktreeDir(repoRoot: string, worktreePath: string): Promis
 
 /** Delete a directory tree, retrying with backoff. Returns the last error, or undefined on success. */
 async function removeDirWithRetries(dirPath: string): Promise<unknown> {
-  const delays = [0, 500, 1500, 3000];
+  // On Windows, killed processes, antivirus scanners, file watchers and Explorer can hold file
+  // handles for seconds after the agents exit — retry with backoff.
+  const delays =
+    process.platform === 'win32' ? [150, 300, 600, 1200, 2000, 3000, 4000] : [0, 500, 1500, 3000];
   let lastErr: unknown;
-  for (const delay of delays) {
+  for (const [index, delay] of delays.entries()) {
     if (delay > 0) await new Promise((r) => setTimeout(r, delay));
     try {
-      fs.rmSync(dirPath, { recursive: true, force: true });
-      return undefined;
+      await prepareTreeForRemoval(dirPath);
+      await fs.promises.rm(dirPath, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100,
+      });
+      if (!fs.existsSync(dirPath)) {
+        logDebug('git', `removeDirWithRetries succeeded on attempt ${index + 1} for ${dirPath}`);
+        return undefined;
+      }
     } catch (e) {
+      if (!fs.existsSync(dirPath)) return undefined;
       lastErr = e;
+      logDebug('git', `removeDirWithRetries attempt ${index + 1} failed for ${dirPath}`, {
+        err: e instanceof Error ? e.message : String(e),
+      });
+    }
+
+    // On Windows, if fs.rmSync failed, try native Windows rmdir fallback
+    if (process.platform === 'win32' && fs.existsSync(dirPath)) {
+      try {
+        // Separate args: execFile escapes embedded quotes as \", which cmd.exe
+        // rejects ("syntax is incorrect") and so made this fallback never work.
+        await exec('cmd.exe', ['/d', '/c', 'rmdir', '/s', '/q', dirPath], {
+          timeout: GIT_REMOVE_TIMEOUT_MS,
+        });
+        if (!fs.existsSync(dirPath)) {
+          logDebug(
+            'git',
+            `removeDirWithRetries native rmdir succeeded on attempt ${index + 1} for ${dirPath}`,
+          );
+          return undefined;
+        }
+      } catch (cmdErr) {
+        logDebug(
+          'git',
+          `removeDirWithRetries native rmdir attempt ${index + 1} failed for ${dirPath}`,
+          {
+            err: cmdErr instanceof Error ? cmdErr.message : String(cmdErr),
+          },
+        );
+      }
     }
   }
   return lastErr;
 }
 
+/**
+ * Last resort on Windows when the worktree cannot be deleted: processes left
+ * with their working directory inside it (an orphaned helper whose parent died,
+ * which `taskkill /T` cannot reach) block the delete although no agent runs.
+ * The task is being deleted, so end them and retry; anything protected, or
+ * still holding on afterwards, goes into the error so the user can act on it.
+ */
+async function removeLockedWorktreeDir(worktreePath: string, rmError: unknown): Promise<void> {
+  const { killable, kept } = partitionLockers(await findWorktreeLockers(worktreePath));
+  logWarn('git', 'Worktree removal blocked', {
+    worktreePath,
+    err: rmError instanceof Error ? rmError.message : String(rmError),
+    killable,
+    kept,
+  });
+  if (killable.length === 0) throw lockedRemovalError(worktreePath, rmError, kept);
+
+  await killWorktreeLockers(killable);
+  const retryError = await removeDirWithRetries(worktreePath);
+  if (!retryError) {
+    logDebug('git', `removeWorktreeDir: removal succeeded after ending holders of ${worktreePath}`);
+    return;
+  }
+  const remaining = await findWorktreeLockers(worktreePath);
+  throw lockedRemovalError(worktreePath, retryError, remaining.length > 0 ? remaining : kept);
+}
+
 /** Where `createWorktree` puts the worktree for a branch. */
 export function worktreePathFor(repoRoot: string, branchName: string): string {
-  return `${repoRoot}/.worktrees/${branchName}`;
+  return path.join(repoRoot, '.worktrees', branchName);
 }
 
 export async function createWorktree(
@@ -364,7 +474,7 @@ export async function createWorktree(
         if (!ensureNodeModulesEntryLinks(source, target)) continue;
         linkNestedNodeModules(repoRoot, worktreePath);
       } else {
-        fs.symlinkSync(source, target);
+        symlinkCrossPlatform(source, target);
       }
       createdSymlinks.push(name);
     } catch (err) {
@@ -474,7 +584,7 @@ async function seedClaudeSandboxFiles(
   for (const entry of existing) {
     if (!entry.isSymbolicLink()) continue;
     try {
-      fs.unlinkSync(path.join(claudeDir, entry.name));
+      unlinkSymlinkCrossPlatform(path.join(claudeDir, entry.name));
     } catch (err) {
       console.warn(`Failed to unlink ${path.join(claudeDir, entry.name)}:`, err);
     }
@@ -623,20 +733,26 @@ function syncClaudeSettingsExcludes(worktreePath: string, repoRoot: string | nul
  * keeps a nested `foo/.worktrees/` visible. Also runs as a backfill on agent
  * spawn, for worktrees created before this rule existed. `pathInRepo` may be
  * the repo root or any worktree — both resolve to the shared exclude file.
+ * Memoized per common git dir so agent spawn avoids redundant subprocesses.
  */
+const seededWorktreeContainerExcludes = new Set<string>();
 export function ensureWorktreeContainerExclude(pathInRepo: string): void {
-  const excludePath = resolveGitInfoExcludePath(pathInRepo);
+  const excludePath = worktreeExcludePath(pathInRepo);
   if (excludePath) ensureWorktreeContainerExcludeAt(excludePath);
 }
 
 /** `ensureWorktreeContainerExclude` for a caller that already resolved the exclude file. */
 export function ensureWorktreeContainerExcludeAt(excludePath: string): void {
-  appendGitInfoExcludeBlockAtPath(
+  if (seededWorktreeContainerExcludes.has(excludePath)) return;
+  const result = appendGitInfoExcludeBlockAtPath(
     excludePath,
     WORKTREE_CONTAINER_EXCLUDE,
     `${WORKTREE_CONTAINER_EXCLUDE_HEADER}\n${WORKTREE_CONTAINER_EXCLUDE}\n`,
     (err) => console.warn(`Failed to git-exclude ${WORKTREE_CONTAINER_EXCLUDE}:`, err),
   );
+  if (result === 'appended' || result === 'present') {
+    seededWorktreeContainerExcludes.add(excludePath);
+  }
 }
 
 /**
@@ -648,7 +764,7 @@ export function ensureWorktreeContainerExcludeAt(excludePath: string): void {
  * process lifetime.
  */
 export function ensureSandboxExcludes(worktreePath: string): void {
-  const excludePath = resolveGitInfoExcludePath(worktreePath, execFileSync);
+  const excludePath = worktreeExcludePath(worktreePath);
   if (excludePath) ensureSandboxExcludesAt(excludePath);
 }
 
@@ -682,7 +798,7 @@ export function ensureSymlinkExcludes(worktreePath: string, symlinkNames: string
   });
   if (validNames.length === 0) return;
 
-  const excludePath = resolveGitInfoExcludePath(worktreePath);
+  const excludePath = worktreeExcludePath(worktreePath);
   if (!excludePath) return;
   let existing = '';
   try {
@@ -723,6 +839,39 @@ export function ensureSymlinkExcludes(worktreePath: string, symlinkNames: string
   );
 }
 
+// A worktree's repository never changes, and the lookup is a blocking subprocess
+// on every agent launch. Only found directories are remembered.
+const commonDirs = new Map<string, string>();
+
+/** Absolute `git rev-parse --git-common-dir` for a worktree, or null outside a repo. */
+function gitCommonDir(worktreePath: string): string | null {
+  const known = commonDirs.get(worktreePath);
+  if (known !== undefined) return known;
+  const direct = resolveGitCommonDirSync(worktreePath);
+  if (direct) {
+    commonDirs.set(worktreePath, direct);
+    return direct;
+  }
+  try {
+    const out = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim();
+    const abs = path.isAbsolute(out) ? out : path.join(worktreePath, out);
+    commonDirs.set(worktreePath, abs);
+    return abs;
+  } catch {
+    return null;
+  }
+}
+
+function worktreeExcludePath(worktreePath: string): string | null {
+  const commonDir = gitCommonDir(worktreePath);
+  return commonDir ? gitInfoExcludePath(commonDir) : null;
+}
+
 /**
  * Find the main repository root for a worktree via `git rev-parse
  * --git-common-dir`. Returns null when the cwd isn't inside a git repo.
@@ -733,24 +882,15 @@ export function detectRepoRoot(worktreePath: string): string | null {
 
 /**
  * The main repository root and the shared `.git/info/exclude` file from one
- * `git rev-parse --git-common-dir`. Agent spawn needs both, and each sync
- * subprocess blocks the main thread that pumps every PTY.
+ * lookup of the git common dir (cached per worktree). Agent spawn needs both.
  */
 export function detectRepoGitPaths(
   worktreePath: string,
 ): { repoRoot: string; excludePath: string } | null {
-  try {
-    const out = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-      cwd: worktreePath,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 3000,
-    }).trim();
-    const commonDir = path.isAbsolute(out) ? out : path.join(worktreePath, out);
-    return { repoRoot: path.dirname(commonDir), excludePath: gitInfoExcludePath(commonDir) };
-  } catch {
-    return null;
-  }
+  const commonDir = gitCommonDir(worktreePath);
+  return commonDir
+    ? { repoRoot: path.dirname(commonDir), excludePath: gitInfoExcludePath(commonDir) }
+    : null;
 }
 
 /**
@@ -767,6 +907,11 @@ export function detectRepoGitPaths(
  * Pass `repoRoot` when the caller already resolved it (null meaning "not a
  * repo") to avoid a redundant `git rev-parse` subprocess.
  */
+// Remember when a worktree's node_modules was last synchronized against the source
+// directory mtime, so repeated agent/terminal spawns in the same worktree don't
+// readdir and relink hundreds of packages synchronously when nothing changed.
+const nodeModulesLastSync = new Map<string, number>();
+
 export function refreshWorktreeNodeModules(worktreePath: string, repoRoot?: string | null): void {
   const root = repoRoot === undefined ? detectRepoRoot(worktreePath) : repoRoot;
   if (!root) return;
@@ -778,8 +923,127 @@ export function refreshWorktreeNodeModules(worktreePath: string, repoRoot?: stri
   const source = path.join(root, 'node_modules');
   const target = path.join(worktreePath, 'node_modules');
   if (!isManagedNodeModules(source, target)) return;
-  ensureNodeModulesEntryLinks(source, target);
+
+  try {
+    const sourceMtime = fs.statSync(source).mtimeMs;
+    if (nodeModulesLastSync.get(target) !== sourceMtime) {
+      ensureNodeModulesEntryLinks(source, target);
+      nodeModulesLastSync.set(target, sourceMtime);
+    }
+  } catch {
+    ensureNodeModulesEntryLinks(source, target);
+  }
   linkNestedNodeModules(root, worktreePath);
+}
+
+export interface RemoveWorktreeOptions {
+  /**
+   * Windows only. Asked when the folder could not be deleted; answering true
+   * closes the task anyway and leaves the folder to a background retry.
+   */
+  deferIfLocked?: (err: unknown) => Promise<boolean>;
+  /** Windows: stop waiting for the folder after this long (default 25 s). Tests only. */
+  budgetMs?: number;
+}
+
+/**
+ * The delete ladder (retries, holder scans, kills) can run for minutes, and the
+ * task shows "Closing..." the whole time. Past this budget the close gives up
+ * waiting; the ladder keeps going in the background and may still succeed.
+ */
+const REMOVAL_BUDGET_MS = 25_000;
+/** Longest a single git or rmdir call may run while removing a worktree. */
+const GIT_REMOVE_TIMEOUT_MS = 20_000;
+
+async function withRemovalBudget(
+  removal: Promise<void>,
+  worktreePath: string,
+  budgetMs: number,
+): Promise<void> {
+  if (process.platform !== 'win32' || budgetMs <= 0) return removal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new Error(
+          `EBUSY: resource busy or locked, still waiting after ${Math.round(budgetMs / 1000)} s: '${worktreePath}'`,
+        ),
+      );
+    }, budgetMs);
+  });
+  // The ladder may fail after we stopped listening; that must not be unhandled.
+  removal.catch(() => undefined);
+  try {
+    await Promise.race([removal, expired]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Let a close succeed although Windows keeps the worktree folder locked: take it
+ * out of git's list (so the branch can go), queue the folder for deletion in the
+ * background, and report whether that happened.
+ */
+async function deferLockedRemoval(
+  target: { repoRoot: string; worktreePath: string; branchName?: string; err: unknown },
+  opts: RemoveWorktreeOptions | undefined,
+): Promise<boolean> {
+  if (process.platform !== 'win32' || !opts?.deferIfLocked) return false;
+  if (!(await opts.deferIfLocked(target.err))) return false;
+  const queued = deferWorktreeRemoval({
+    worktreePath: target.worktreePath,
+    projectRoot: target.repoRoot,
+    branchName: target.branchName,
+    reason: target.err instanceof Error ? target.err.message : String(target.err),
+  });
+  if (!queued) return false;
+  logWarn('git', 'Worktree folder is locked; task closed, folder queued for removal', {
+    worktreePath: target.worktreePath,
+    err: target.err instanceof Error ? target.err.message : String(target.err),
+  });
+  // Without its `.git` pointer file the folder is no longer a worktree, so
+  // `git worktree prune` drops it. Only ever a file: a `.git` directory is a repository.
+  const dotGit = path.join(target.worktreePath, '.git');
+  try {
+    if (fs.lstatSync(dotGit).isFile()) await fs.promises.rm(dotGit, { force: true });
+  } catch {
+    /* already gone, or locked too; the retry handles it */
+  }
+  return true;
+}
+
+/**
+ * One light attempt at a queued folder: no holder scan and no killing, since it
+ * runs unattended. True once the folder, its worktree entry and its branch are gone.
+ */
+export async function retryDeferredWorktreeRemoval(entry: {
+  worktreePath: string;
+  projectRoot: string;
+  branchName?: string;
+}): Promise<boolean> {
+  if (!fs.existsSync(entry.projectRoot)) return true;
+  if (fs.existsSync(entry.worktreePath)) {
+    try {
+      await prepareTreeForRemoval(entry.worktreePath);
+      await fs.promises.rm(entry.worktreePath, {
+        recursive: true,
+        force: true,
+        maxRetries: 2,
+        retryDelay: 100,
+      });
+    } catch {
+      /* still locked */
+    }
+    if (fs.existsSync(entry.worktreePath)) return false;
+  }
+  await exec('git', ['worktree', 'prune'], { cwd: entry.projectRoot }).catch(() => undefined);
+  if (entry.branchName) {
+    await exec('git', ['branch', '-D', '--', entry.branchName], { cwd: entry.projectRoot }).catch(
+      () => undefined,
+    );
+  }
+  return true;
 }
 
 export async function removeWorktree(
@@ -787,6 +1051,7 @@ export async function removeWorktree(
   branchName: string,
   deleteBranch: boolean,
   explicitWorktreePath?: string,
+  opts?: RemoveWorktreeOptions,
 ): Promise<void> {
   // After the user adopts a branch the agent switched the worktree to, the
   // folder keeps its original branch-derived name — callers that know the real
@@ -795,8 +1060,28 @@ export async function removeWorktree(
 
   if (!fs.existsSync(repoRoot)) return;
 
+  const resolvedWorktree = path.resolve(worktreePath);
+  const resolvedRepo = path.resolve(repoRoot);
+  if (resolvedWorktree === resolvedRepo || resolvedWorktree === path.resolve(process.cwd())) {
+    return;
+  }
+
+  let deferred = false;
   if (fs.existsSync(worktreePath)) {
-    await forceRemoveWorktreeDir(repoRoot, worktreePath);
+    try {
+      await withRemovalBudget(
+        forceRemoveWorktreeDir(repoRoot, worktreePath),
+        worktreePath,
+        opts?.deferIfLocked ? (opts.budgetMs ?? REMOVAL_BUDGET_MS) : 0,
+      );
+    } catch (err) {
+      deferred = await deferLockedRemoval(
+        { repoRoot, worktreePath, branchName: deleteBranch ? branchName : undefined, err },
+        opts,
+      );
+      if (!deferred) throw err;
+    }
+    nodeModulesLastSync.delete(path.join(worktreePath, 'node_modules'));
   }
 
   // Prune stale worktree entries
@@ -807,11 +1092,54 @@ export async function removeWorktree(
   }
 
   if (deleteBranch) {
+    // The main checkout's own branch belongs to the user; git refuses to
+    // delete it, and that refusal must not block closing the task.
+    const mainBranch = await getCurrentBranchName(repoRoot).catch(() => '');
+    if (mainBranch === branchName) {
+      logWarn('git', 'Kept task branch checked out in the main checkout', { branchName });
+      return;
+    }
     try {
+      const { stdout: rootBranch } = await exec('git', ['symbolic-ref', '--short', '-q', 'HEAD'], {
+        cwd: repoRoot,
+      }).catch(() => ({ stdout: '' }));
+      if (rootBranch.trim() && rootBranch.trim() === branchName) {
+        logDebug(
+          'git',
+          `Skipping branch deletion for '${branchName}' because it is checked out in repoRoot`,
+        );
+        return;
+      }
       await exec('git', ['branch', '-D', '--', branchName], { cwd: repoRoot });
     } catch (e: unknown) {
       const msg = String(e);
-      if (!msg.toLowerCase().includes('not found')) throw e;
+      const lower = msg.toLowerCase();
+      if (lower.includes('not found')) {
+        return;
+      }
+      // If git refuses because the branch is checked out in repoRoot (e.g. main/windows),
+      // skip deletion cleanly without failing the task removal. Other worktree leaks still throw.
+      if (lower.includes('used by worktree') || lower.includes('checked out at')) {
+        const match = msg.match(/used by worktree at ['"]?([^'"\r\n]+)['"]?/i);
+        if (match) {
+          const usedPath = safeRealpath(path.resolve(match[1].trim()));
+          const rootPath = safeRealpath(path.resolve(repoRoot));
+          if (usedPath.toLowerCase() === rootPath.toLowerCase()) {
+            logDebug(
+              'git',
+              `Skipping branch deletion for '${branchName}' because it is checked out in repoRoot (${match[1]})`,
+            );
+            return;
+          }
+        }
+      }
+      if (deferred) {
+        // The folder is still registered with git until it can be deleted; the
+        // background retry deletes the branch once it is gone.
+        logWarn('git', 'Kept task branch while its worktree folder is locked', { branchName });
+        return;
+      }
+      throw e;
     }
   }
 }

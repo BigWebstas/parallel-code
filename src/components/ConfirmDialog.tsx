@@ -1,3 +1,4 @@
+import { InlineSpinner } from './InlineSpinner';
 import { Show, createEffect, createUniqueId, useContext, type JSX } from 'solid-js';
 import { Dialog } from './Dialog';
 import { DialogsHiddenContext } from '../lib/dialog-stack';
@@ -141,7 +142,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
           title={props.confirmLabel}
         >
           <Show when={props.confirmLoading} fallback={props.confirmIcon}>
-            <span class="inline-spinner" aria-hidden="true" />
+            <InlineSpinner aria-hidden="true" />
           </Show>
           <span class="dialog-footer-label">{props.confirmLabel ?? 'Confirm'}</span>
         </button>

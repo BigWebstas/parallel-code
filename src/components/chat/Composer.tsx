@@ -1,4 +1,4 @@
-import { For, Show } from 'solid-js';
+import { For, Show, createEffect } from 'solid-js';
 import type { AgentChatState, ChatPermissionMode } from '../../../electron/shared/agent-chat-types';
 import { ChatContext } from './ChatContext';
 import { ContextMeter } from './ContextMeter';
@@ -159,6 +159,18 @@ export function Composer(props: ComposerProps) {
       : !!props.draft.trim() || c.images().length > 0 || c.files().length > 0;
   const busy = () => c.sending() || c.readingImages() || c.stopping();
   let textarea: HTMLTextAreaElement | undefined;
+  createEffect(() => {
+    // What the field displays: the command alone in shell mode, else the draft.
+    const val = shown();
+    if (textarea && textarea.value !== val) {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      textarea.value = val;
+      if (document.activeElement === textarea && start !== null && end !== null) {
+        textarea.setSelectionRange(Math.min(start, val.length), Math.min(end, val.length));
+      }
+    }
+  });
   const mention = createFileMention({
     textarea: () => textarea,
     draft: () => props.draft,
@@ -237,6 +249,7 @@ export function Composer(props: ComposerProps) {
           <textarea
             ref={(element) => {
               textarea = element;
+              element.value = props.draft;
               props.textarea(element);
             }}
             aria-label={c.shellMode() ? 'Shell command' : `Message ${props.agentName}`}
@@ -248,7 +261,6 @@ export function Composer(props: ComposerProps) {
             aria-controls={commands.matches().length ? commands.listId : undefined}
             aria-activedescendant={commands.activeId()}
             disabled={props.disabled}
-            value={shown()}
             onInput={onInput}
             onKeyDown={(event) => {
               if (commands.onKeyDown(event) || history.onKeyDown(event)) return;

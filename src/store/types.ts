@@ -18,12 +18,12 @@ import type { CanvasView } from '../../electron/shared/canvas-view';
 import type { CanvasTaskLink, CanvasTaskSource } from '../lib/canvas-task-links';
 import type {
   AgentDef,
-  CreditUsage,
   UsageProvider,
-  UsageWindow,
+  UsageState,
   VerificationRun,
   WorktreeStatus,
 } from '../ipc/types';
+export type { UsageState } from '../ipc/types';
 import type { ChatPermissionMode, ChatSession } from '../../electron/shared/agent-chat-types';
 import type { AskCodeProvider } from '../../electron/shared/ask-code-models';
 import type { BriefModelId, TaskNameModelId } from '../../electron/shared/task-name-model';
@@ -232,6 +232,8 @@ export interface SuperProductivityLink {
   taskId: string;
   /** Last title both apps agreed on — the base for the three-way title sync. */
   syncedTitle: string;
+  /** Last notes pushed to or pulled from Super Productivity. */
+  syncedNotes?: string;
   /** The project's group task the linked task was created under, if any. */
   groupTaskId?: string;
   /** Set while the task is set aside (minimized or snoozed) once that was
@@ -509,6 +511,8 @@ export interface Terminal {
 }
 
 export interface PersistedTask {
+  /** Set while a failed close is pending, so a restart does not bring the task's agents back. */
+  closeError?: string;
   mainAgentView?: 'terminal' | 'chat';
   codexChatThreadId?: string;
   codexChatHandoff?: {
@@ -713,6 +717,7 @@ export interface PersistedState {
   customAgents?: AgentDef[];
   agentEnvFiles?: Record<string, string>;
   keybindingMigrationDismissed?: boolean;
+  defenderNoticeDismissed?: boolean;
   featureHintsEnabled?: boolean;
   seenFeatureHints?: FeatureHintId[];
   superProductivityGroupTasks?: boolean;
@@ -760,17 +765,6 @@ export interface MCPStatus {
   port: number | null;
   coordinatorTaskId: string | null;
   mcpConfigPath: string | null;
-}
-
-export interface UsageState {
-  fiveHour: UsageWindow | null;
-  sevenDay: UsageWindow | null;
-  creditUsage?: CreditUsage | null;
-  /** When the current windows were fetched; null until the first success. */
-  fetchedAt: number | null;
-  /** `unavailable` means no subscription login — the bar hides. `error` keeps the last snapshot. */
-  status: 'idle' | 'ok' | 'error' | 'unavailable';
-  error: string | null;
 }
 
 // Panel cell IDs. Shell terminals use "shell:0", "shell:1", etc.
@@ -902,6 +896,7 @@ export interface AppStore {
     prompt: string;
     projectId: string | null;
     name?: string;
+    notes?: string;
     /** URL that supplied an automatic dropped-link name; absent for a custom name. */
     droppedNameUrl?: string;
     baseBranch?: string;
@@ -947,6 +942,8 @@ export interface AppStore {
   /** Per-preset user overrides. Outer key = preset ID, inner = binding ID → override. */
   keybindingOverridesByPreset: Record<string, Record<string, KeybindingOverride>>;
   keybindingMigrationDismissed: boolean;
+  /** The Windows Defender exclusion tip was dismissed. */
+  defenderNoticeDismissed: boolean;
   /** One-time feature tips; on for new installs, off for installs that predate them. */
   featureHintsEnabled: boolean;
   seenFeatureHints: FeatureHintId[];

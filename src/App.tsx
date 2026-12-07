@@ -1,3 +1,4 @@
+import { InlineSpinner } from './components/InlineSpinner';
 import { GitHubIssuesPage } from './components/GitHubIssuesPage';
 import { KanbanPage } from './components/KanbanPage';
 import { TaskBoard } from './components/TaskBoard';
@@ -134,6 +135,7 @@ import {
 } from './store/keybindings';
 import { switcherActions } from './lib/switcher-actions';
 import { openItemName } from './store/navigation';
+import { WindowsDefenderNotice } from './components/WindowsDefenderNotice';
 import { setupAutosave } from './store/autosave';
 import { closeVizSidePanel, toggleVisualizations, vizSidePanelOpen } from './store/visualizations';
 import { buildCustomThemeCss } from './lib/custom-theme';
@@ -449,9 +451,10 @@ function App() {
     window.electron.setZoomFactor(store.globalScale);
   });
 
-  // Sync the renderer logger's verbose state with the persisted setting.
+  // Sync the renderer logger's verbose state with the persisted setting and main process.
   createEffect(() => {
     log.setVerbose(store.verboseLogging);
+    log.syncLevelToMain();
   });
 
   onMount(async () => {
@@ -482,10 +485,10 @@ function App() {
           // The compositor can throttle the window's WebGL surface while it's
           // backgrounded, leaving a corrupt glyph atlas (issue #121). Repaint
           // every terminal on refocus so the corruption clears reliably.
-          // macOS-only: the corruption has never been reported on Linux, so
-          // Linux users don't pay the per-refocus repaint. The manual
-          // redrawTerminals shortcut stays cross-platform as an escape hatch.
-          if (focused && isMac) redrawAllTerminals();
+          // Enabled on macOS and Windows (D3D11/ANGLE), where compositors
+          // throttle background surfaces and drop presentation frames.
+          const isLinux = navigator.userAgent.includes('Linux');
+          if (focused && !isLinux) redrawAllTerminals();
         });
       } catch {
         unlistenFocusChanged = null;
@@ -1102,6 +1105,7 @@ function App() {
             </button>
           </div>
         </Show>
+        <WindowsDefenderNotice />
         <Show
           when={
             !bare() &&
@@ -1223,7 +1227,7 @@ function App() {
               }}
             >
               <Show when={store.notificationBusy}>
-                <span class="inline-spinner" aria-hidden="true" />
+                <InlineSpinner aria-hidden="true" />
               </Show>
               <Show when={store.notificationTone === 'success'}>
                 <span class="app-notice-check" aria-hidden="true">

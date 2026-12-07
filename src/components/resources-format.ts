@@ -51,6 +51,27 @@ export function snapshotTotals(snapshot: ResourceSnapshot): {
   );
 }
 
+/**
+ * A normal agent tree is a few dozen processes. Past this, something inside it
+ * (a looping script, a watcher that never waits for its last run) is starting
+ * processes faster than they exit, which can swamp the machine.
+ */
+export const RUNAWAY_PROCESS_COUNT = 150;
+
+/** The agent or shell tree with the most processes, when it is past the runaway limit. */
+export function runawayGroup(
+  snapshot: ResourceSnapshot,
+  limit = RUNAWAY_PROCESS_COUNT,
+): ResourceGroup | null {
+  let worst: ResourceGroup | null = null;
+  for (const group of snapshot.groups) {
+    if (group.kind !== 'agent' && group.kind !== 'shell') continue;
+    if (group.processes.length < limit) continue;
+    if (!worst || group.processes.length > worst.processes.length) worst = group;
+  }
+  return worst;
+}
+
 export function formatBytes(bytes: number): string {
   const mb = bytes / 1024 ** 2;
   if (mb < 1024) return `${Math.round(mb)} MB`;

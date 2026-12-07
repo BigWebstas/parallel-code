@@ -29,6 +29,7 @@ import {
 } from '../lib/theme';
 import { matchesGlobalShortcut } from '../lib/shortcuts';
 import { isMac } from '../lib/platform';
+import { isAbsolutePath } from '../lib/path';
 import { resolvedBindings } from '../store/keybindings';
 import { matchesKeyEvent } from '../lib/keybindings';
 import {
@@ -79,6 +80,7 @@ import type { FileLinkMenu } from './file-link-menu';
 import './AgentHandoffComposer.css';
 
 let windowUnloading = false;
+const isWindows = typeof navigator !== 'undefined' && navigator.userAgent.includes('Win');
 if (typeof window !== 'undefined') {
   const markWindowUnloading = () => {
     windowUnloading = true;
@@ -308,7 +310,9 @@ export function TerminalView(props: TerminalViewProps) {
    */
   function resolveLinkPath(text: string): string {
     const filePath = terminalLinkFilePath(text);
-    return /^~?\//.test(filePath) ? filePath : `${props.cwd}/${filePath}`;
+    return isAbsolutePath(filePath) || filePath.startsWith('~/')
+      ? filePath
+      : `${props.cwd}/${filePath}`;
   }
   const [hasHandoffSelection, setHasHandoffSelection] = createSignal(false);
   const [selectionActive, setSelectionActive] = createSignal(false);
@@ -541,6 +545,9 @@ export function TerminalView(props: TerminalViewProps) {
       screenReaderMode: store.terminalScreenReaderMode,
       theme: activeTerminalTheme(),
       allowProposedApi: true,
+      // Right-click pastes (see handleContextMenu); selecting a word first
+      // would also copy it over the clipboard contents about to be pasted.
+      rightClickSelectsWord: false,
       // TUIs that capture the mouse (Claude Code's fullscreen mode) keep their
       // own selection, so Cmd+C and Edit > Copy find nothing in xterm. Shift+drag
       // forces a terminal selection elsewhere; on macOS the convention, and what
@@ -550,6 +557,7 @@ export function TerminalView(props: TerminalViewProps) {
       macOptionClickForcesSelection: true,
       ...TERMINAL_SCROLL_OPTIONS,
       disableStdin: taskPtyDetached(),
+      ...(isWindows ? { windowsPty: { backend: 'conpty', buildNumber: 22621 } } : {}),
       linkHandler: {
         activate: openTerminalHttpLinkWithModifier,
         allowNonHttpProtocols: false,
@@ -785,6 +793,31 @@ export function TerminalView(props: TerminalViewProps) {
 
     props.onBufferReady?.(() => (term ? terminalBufferText(term.buffer.active) : ''));
 
+    function pasteFromClipboard() {
+      (async () => {
+        // Single round-trip resolver — main process picks the most useful
+        // representation: a file path (Finder copy), then a saved image
+        // (screenshot), then plain text. Pasting an image-file copy as
+        // its bare basename was the bug we're avoiding here.
+        //
+        // We funnel the result through term.paste() rather than writing
+        // to the PTY directly so xterm wraps the payload in bracketed
+        // paste markers (\x1b[200~ … \x1b[201~) when the agent has
+        // bracketed-paste mode on. CLI agents like Claude Code use that
+        // wrapper to recognise "the user pasted a file path", which is
+        // what triggers automatic image attachment instead of treating
+        // the path as literal typed text.
+        const paste = await invoke<ClipboardPaste>(IPC.ResolveClipboardPaste);
+        if (paste.kind === 'file' || paste.kind === 'image') {
+          term?.paste(escapePath(paste.path));
+          return;
+        }
+        if (paste.kind === 'text') term?.paste(paste.text);
+      })().catch((err: unknown) => {
+        logWarn('terminal.paste', 'paste handler failed', { err });
+      });
+    }
+
     // eslint-disable-next-line solid/reactivity -- key handler reads current signal/binding values intentionally on each keypress
     term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
       if (e.type !== 'keydown') {
@@ -815,28 +848,7 @@ export function TerminalView(props: TerminalViewProps) {
         }
 
         if (binding.action === 'paste') {
-          (async () => {
-            // Single round-trip resolver — main process picks the most useful
-            // representation: a file path (Finder copy), then a saved image
-            // (screenshot), then plain text. Pasting an image-file copy as
-            // its bare basename was the bug we're avoiding here.
-            //
-            // We funnel the result through term.paste() rather than writing
-            // to the PTY directly so xterm wraps the payload in bracketed
-            // paste markers (\x1b[200~ … \x1b[201~) when the agent has
-            // bracketed-paste mode on. CLI agents like Claude Code use that
-            // wrapper to recognise "the user pasted a file path", which is
-            // what triggers automatic image attachment instead of treating
-            // the path as literal typed text.
-            const paste = await invoke<ClipboardPaste>(IPC.ResolveClipboardPaste);
-            if (paste.kind === 'file' || paste.kind === 'image') {
-              term?.paste(escapePath(paste.path));
-              return;
-            }
-            if (paste.kind === 'text') term?.paste(paste.text);
-          })().catch((err: unknown) => {
-            logWarn('terminal.paste', 'paste handler failed', { err });
-          });
+          pasteFromClipboard();
           return false;
         }
 
@@ -925,7 +937,32 @@ export function TerminalView(props: TerminalViewProps) {
     }
     containerRef.addEventListener('copy', handleCopy, true);
 
+    // Terminal-style mouse clipboard: finishing a selection copies it, and
+    // right-click pastes. The mouseup listener goes on the window because a
+    // selection drag often ends outside the pane.
+    function copySelectionOnMouseUp() {
+      const sel = term?.getSelection();
+      if (!sel) return;
+      navigator.clipboard.writeText(cleanCopiedTerminalText(sel)).catch((err: unknown) => {
+        logWarn('terminal.copy', 'copy on select failed', { err });
+      });
+    }
+    function handleMouseDown(event: MouseEvent) {
+      if (event.button !== 0) return;
+      window.addEventListener('mouseup', copySelectionOnMouseUp, { once: true });
+    }
+    function handleContextMenu(event: MouseEvent) {
+      event.preventDefault();
+      term?.focus();
+      pasteFromClipboard();
+    }
+    containerRef.addEventListener('mousedown', handleMouseDown, true);
+    containerRef.addEventListener('contextmenu', handleContextMenu, true);
+
     onCleanup(() => {
+      containerRef.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('mouseup', copySelectionOnMouseUp);
+      containerRef.removeEventListener('contextmenu', handleContextMenu, true);
       containerRef.removeEventListener('dragover', handleDragOver, true);
       containerRef.removeEventListener('drop', handleDrop, true);
       containerRef.removeEventListener('copy', handleCopy, true);
@@ -1051,8 +1088,11 @@ export function TerminalView(props: TerminalViewProps) {
         });
       }
 
-      // Flush large bursts promptly to keep perceived latency low.
-      if (outputQueuedBytes >= 64 * 1024) {
+      // For idle terminals or single interactive keystrokes, flush immediately
+      // without waiting for requestAnimationFrame so echo latency is minimized.
+      if (!outputWriteInFlight && outputQueuedBytes <= 1024 && outputRaf === undefined) {
+        flushOutputQueue();
+      } else if (outputQueuedBytes >= 64 * 1024) {
         flushOutputQueue();
       } else {
         scheduleOutputFlush();
@@ -1109,12 +1149,18 @@ export function TerminalView(props: TerminalViewProps) {
         flushPendingInput();
         return;
       }
-      if (inputFlushTimer !== undefined) return;
-      // eslint-disable-next-line solid/reactivity
-      inputFlushTimer = window.setTimeout(() => {
-        inputFlushTimer = undefined;
-        flushPendingInput();
-      }, 8);
+      if (inputFlushTimer === undefined) {
+        // Leading edge: dispatch interactive keystroke immediately so typing has 0ms latency.
+        if (ptyReady) {
+          flushPendingInput();
+        }
+        // eslint-disable-next-line solid/reactivity
+        inputFlushTimer = window.setTimeout(() => {
+          inputFlushTimer = undefined;
+          flushPendingInput();
+        }, 8);
+        return;
+      }
     }
 
     function noteUserTerminalInput(data: string, inDialog: boolean) {
@@ -1319,7 +1365,7 @@ export function TerminalView(props: TerminalViewProps) {
           // widths when WebGL takes over. loadAddon → setRenderer already
           // repaints this pane in full.
           attachWebgl();
-        } else if (isMac && prevOnScreen === false) {
+        } else if (prevOnScreen === false) {
           redrawAllTerminals();
         }
       } else if (webglDetachTimer === undefined) {
@@ -1339,6 +1385,9 @@ export function TerminalView(props: TerminalViewProps) {
       if (!term || spawnStarted) return;
       const landingState = store.tasks[taskId]?.landingState;
       if (isLandedTaskState(landingState)) return;
+      // A task that is closing, or whose close failed (even before a restart),
+      // must not get a fresh agent: it would keep the worktree it is losing open.
+      if (store.tasks[taskId]?.closingStatus) return;
       spawnStarted = true;
       invoke<{
         canvasTools: boolean;

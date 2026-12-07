@@ -1,4 +1,5 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
+import { once } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -401,7 +402,8 @@ describe('createWorktree', () => {
       return result;
     });
     try {
-      await vi.waitFor(() => expect(copySpy).toHaveBeenCalled());
+      // Worktree creation runs several git commands first; give a slow machine time.
+      await vi.waitFor(() => expect(copySpy).toHaveBeenCalled(), { timeout: 60_000 });
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(finished).toBe(false);
     } finally {
@@ -730,6 +732,71 @@ describe('sandbox setup lifecycle', () => {
     }
     expect(fs.existsSync(worktree)).toBe(false);
     expect(git(root, ['branch', '--list', branch])).toBe('');
+  });
+
+  it('removes a worktree containing node_modules and read-only files', async () => {
+    const root = initRepository();
+    const sourceNm = path.join(root, 'node_modules');
+    fs.mkdirSync(path.join(sourceNm, 'pkg-a'), { recursive: true });
+    fs.writeFileSync(path.join(sourceNm, 'pkg-a', 'index.js'), 'export const a = 1;\n');
+
+    const branch = 'task-remove-with-ro-files';
+    const worktree = (await createWorktree(root, branch, ['node_modules'])).path;
+    expect(fs.existsSync(path.join(worktree, 'node_modules', 'pkg-a'))).toBe(true);
+
+    // Create a read-only file in the worktree
+    const roFile = path.join(worktree, 'readonly.txt');
+    fs.writeFileSync(roFile, 'cannot write');
+    fs.chmodSync(roFile, 0o444);
+
+    await removeWorktree(root, branch, true);
+
+    expect(fs.existsSync(worktree)).toBe(false);
+    expect(git(root, ['branch', '--list', branch])).toBe('');
+    // The main checkout's node_modules is completely intact
+    expect(fs.existsSync(path.join(sourceNm, 'pkg-a', 'index.js'))).toBe(true);
+    expect(fs.readFileSync(path.join(sourceNm, 'pkg-a', 'index.js'), 'utf8')).toBe(
+      'export const a = 1;\n',
+    );
+  });
+
+  // An orphan whose parent died is outside any process tree `taskkill /T` walks,
+  // yet its working directory keeps the folder from being deleted.
+  it.runIf(process.platform === 'win32')(
+    'ends a stray process whose working directory is the worktree',
+    async () => {
+      const root = initRepository();
+      const branch = 'task-remove-with-stray-process';
+      const worktree = (await createWorktree(root, branch, [])).path;
+      const stray = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        cwd: worktree,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      try {
+        await once(stray, 'spawn');
+
+        await removeWorktree(root, branch, true);
+
+        expect(fs.existsSync(worktree)).toBe(false);
+        expect(git(root, ['branch', '--list', branch])).toBe('');
+      } finally {
+        stray.kill();
+        if (stray.exitCode === null && stray.signalCode === null) await once(stray, 'exit');
+      }
+    },
+    90_000,
+  );
+
+  it('does not throw and skips branch deletion when deleteBranch is true for repo root active branch', async () => {
+    const root = initRepository();
+    const taskBranch = 'task-root-branch-protection';
+    const worktree = (await createWorktree(root, taskBranch, [])).path;
+    expect(fs.existsSync(worktree)).toBe(true);
+
+    // Attempting to remove worktree while passing 'main' with deleteBranch: true must not throw or delete main
+    await expect(removeWorktree(root, 'main', true, worktree)).resolves.not.toThrow();
+    expect(git(root, ['branch', '--list', 'main'])).toContain('main');
   });
 });
 

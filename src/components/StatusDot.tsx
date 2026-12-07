@@ -6,9 +6,11 @@ import {
   type TaskAttentionState,
   type TaskDotStatus,
 } from '../store/taskStatus';
+import { untrack, type JSX } from 'solid-js';
 import { getCiGlyphState, type CiGlyphState } from '../store/pr-checks-state';
 import { taskLeadWatchId } from '../store/task-prs';
 import { StatusCheckIcon } from './icons';
+import { createSpinnerAngle } from '../lib/spinner-clock';
 import { theme } from '../lib/theme';
 
 const SIZES = { sm: 6, md: 8 } as const;
@@ -135,6 +137,16 @@ export function getStatusGlyph(
   return 'dot';
 }
 
+/** Ticks (100 ms each) per full turn: the agent ring and the slower CI ring. */
+const RING_TICKS = 12;
+const CI_RING_TICKS = 32;
+
+/** A glyph turned by the shared spinner clock; CSS reads the angle from `--spin`. */
+function Turning(props: { class: string; ticks: number; style: () => JSX.CSSProperties }) {
+  const angle = createSpinnerAngle(untrack(() => props.ticks));
+  return <span class={props.class} style={{ ...props.style(), '--spin': `${angle()}deg` }} />;
+}
+
 export function StatusDot(props: {
   status: TaskDotStatus;
   size?: 'sm' | 'md';
@@ -205,9 +217,10 @@ export function StatusDot(props: {
       }}
     >
       {glyph() === 'spinner' ? (
-        <span
+        <Turning
           class="status-glyph-spinner"
-          style={{ width: `${SPINNERS[size()]}px`, height: `${SPINNERS[size()]}px` }}
+          ticks={RING_TICKS}
+          style={() => ({ width: `${SPINNERS[size()]}px`, height: `${SPINNERS[size()]}px` })}
         />
       ) : glyph() === 'shell' ? (
         <span class="status-glyph-shell" style={{ height: `${SPINNERS[size()]}px` }} />
@@ -234,13 +247,14 @@ export function StatusDot(props: {
       ) : glyph() === 'ci_failed' ? (
         badge('×', halo(theme.error))
       ) : glyph() === 'ci_running' ? (
-        <span
+        <Turning
           class="status-glyph-ci"
-          style={{
+          ticks={CI_RING_TICKS}
+          style={() => ({
             width: `${SPINNERS[size()]}px`,
             height: `${SPINNERS[size()]}px`,
             '--ci-sweep': `${ciSweep()}%`,
-          }}
+          })}
         />
       ) : (
         <span

@@ -14,7 +14,26 @@ const GOTO_ARGS: Record<string, (target: string) => string[]> = {
   windsurf: (target) => ['--goto', target],
   zed: (target) => [target],
   subl: (target) => [target],
+  // Notepad++ takes the line as a separate `-n` flag rather than `path:line`.
+  'notepad++': (target) => {
+    const match = target.match(/^(.*):(\d+)$/);
+    return match ? [`-n${match[2]}`, match[1]] : [target];
+  },
 };
+
+/**
+ * Normalizes an editor executable for GOTO_ARGS lookup: strips a Windows
+ * `.cmd`/`.exe`/`.bat` wrapper suffix and folds case, so `C:\…\code.cmd`
+ * resolves to the `code` entry.
+ */
+export function editorLookupKey(editorCommand: string): string {
+  // win32.basename understands both `\` and `/`, so Windows paths resolve on
+  // any host while POSIX paths are unaffected.
+  return path.win32
+    .basename(editorCommand)
+    .replace(/\.(cmd|exe|bat)$/i, '')
+    .toLowerCase();
+}
 
 /** Rejects commands that could smuggle shell syntax; spawn runs them without a shell. */
 export function validateEditorCommand(editorCommand: unknown): string {
@@ -22,6 +41,8 @@ export function validateEditorCommand(editorCommand: unknown): string {
     throw new Error('editorCommand must be a non-empty string');
   }
   const trimmed = editorCommand.trim();
+  // A Windows drive path (`C:\tools\code.cmd`) is passed with forward slashes, which
+  // Windows accepts, so a backslash stays banned as shell syntax everywhere else.
   const cmd = /^[a-z]:[\\/]/i.test(trimmed) ? trimmed.replace(/\\/g, '/') : trimmed;
   if (/[;&|`$(){}[\]<>\\'"*?!#~]/.test(cmd)) {
     throw new Error('editorCommand must not contain shell metacharacters');
@@ -38,9 +59,7 @@ export function editorGotoArgs(
   absolutePath: string,
   line: number,
 ): string[] | null {
-  const executable = path.basename(editorCommand);
-  const name = /\.exe$/i.test(executable) ? executable.slice(0, -4).toLowerCase() : executable;
-  const build = GOTO_ARGS[name];
+  const build = GOTO_ARGS[editorLookupKey(editorCommand)];
   return build ? build(`${absolutePath}:${line}`) : null;
 }
 
@@ -57,7 +76,11 @@ export function editorLineArgs(
 export function spawnDetached(cmd: string, args: string[]): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const child = spawn(cmd, args, {
+      detached: true,
+      stdio: 'ignore',
+      shell: process.platform === 'win32',
+    });
     child.on('error', (err) => {
       if (!settled) {
         settled = true;

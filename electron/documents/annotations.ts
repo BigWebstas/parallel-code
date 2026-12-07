@@ -10,11 +10,13 @@ import { randomUUID } from 'crypto';
 import type { BrowserWindow } from 'electron';
 import { IPC } from '../ipc/channels.js';
 import { errMessage } from '../log.js';
+import { OWN_PROCESS_GROUP, signalProcessGroup } from '../process-group.js';
+import { resolveWindowsLaunch } from '../windows-launch.js';
 import { atomicWriteFileSync } from '../mcp/atomic.js';
 import { buildPtySpawnEnv, validateCommand } from '../ipc/pty.js';
 import { loadEnvFile } from '../ipc/env-file.js';
 import { truncateBytes } from './prompt.js';
-import { buildHeadlessLaunch, createHeadlessParser } from './agents.js';
+import { buildHeadlessLaunch, createHeadlessParser, isSafeAgentCommand } from './agents.js';
 import { documentAgentSupport } from './shared.js';
 import { validateDocumentPath, validateSha } from './runs.js';
 import type {
@@ -370,11 +372,9 @@ export function buildAnnotationPrompt(
 }
 
 function killAsk(entry: ActiveAsk): void {
-  const pid = entry.proc.pid;
   const signal = (sig: NodeJS.Signals) => {
     try {
-      if (pid) process.kill(-pid, sig);
-      else entry.proc.kill(sig);
+      signalProcessGroup(entry.proc, sig);
     } catch {
       // Already gone.
     }
@@ -412,7 +412,7 @@ export async function askAnnotation(
     throw new Error(`Agent "${agentId}" has no headless mode for document questions.`);
   const agentName = text(args.agentName, 'agentName', 64);
   const command = text(args.command, 'command', 200);
-  if (!command.trim() || /[\s;&|<>$`'"\\]/.test(command)) throw new Error('command is invalid');
+  if (!isSafeAgentCommand(command)) throw new Error('command is invalid');
   const envFile = args.envFile === undefined ? undefined : text(args.envFile, 'envFile', 1_000);
   validateCommand(command);
 
@@ -443,11 +443,12 @@ export async function askAnnotation(
       readOnly: true,
     });
     const env = buildPtySpawnEnv({}, envFile?.trim() ? loadEnvFile(envFile) : {});
-    proc = spawn(launch.command, launch.args, {
+    const target = resolveWindowsLaunch(launch.command, launch.args, env);
+    proc = spawn(target.file, target.args, {
       cwd: projectRoot,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
+      detached: OWN_PROCESS_GROUP,
     });
   } catch (err) {
     // No process will settle this question, so it must not read as waiting.

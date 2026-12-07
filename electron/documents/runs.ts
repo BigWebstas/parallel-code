@@ -13,6 +13,8 @@ import { randomUUID } from 'crypto';
 import type { BrowserWindow } from 'electron';
 import { IPC } from '../ipc/channels.js';
 import { errMessage } from '../log.js';
+import { OWN_PROCESS_GROUP, signalProcessGroup } from '../process-group.js';
+import { resolveWindowsLaunch } from '../windows-launch.js';
 import { atomicWriteFileSync } from '../mcp/atomic.js';
 import { buildPtySpawnEnv, validateCommand } from '../ipc/pty.js';
 import { loadEnvFile } from '../ipc/env-file.js';
@@ -22,8 +24,9 @@ import {
   parseStatusV2,
   removeWorktree,
 } from '../ipc/git.js';
+import { pathsEqual } from '../ipc/worktree-node-modules.js';
 import { git, gitCommit, gitOk } from './git.js';
-import { buildHeadlessLaunch, createHeadlessParser } from './agents.js';
+import { buildHeadlessLaunch, createHeadlessParser, isSafeAgentCommand } from './agents.js';
 import { buildDocumentPrompt, parseDocumentRationale, type MergeCandidateInput } from './prompt.js';
 import { appendCandidateLog, ensureDocumentLogsExclude } from './logs.js';
 import { MAX_DOCUMENT_CANDIDATES, documentAgentSupport } from './shared.js';
@@ -142,7 +145,7 @@ function validateCandidateSpecs(value: unknown): DocumentCandidateSpec[] {
     if (!documentAgentSupport(agentId).headless)
       throw new Error(`Agent "${agentId}" has no headless mode for document runs.`);
     const command = str('command');
-    if (/[\s;&|<>$`'"\\]/.test(command)) throw new Error('candidate.command is invalid');
+    if (!isSafeAgentCommand(command)) throw new Error('candidate.command is invalid');
     // Session ids and shas are handed to CLIs and git as positional values;
     // a leading dash would turn them into flags.
     const sessionId = optStr('sessionId');
@@ -212,7 +215,7 @@ const CONTENT_PATHSPEC = ['--', '.', ':(exclude).parallel'];
  */
 function documentFilePath(projectRoot: string, documentPath: string): string {
   const target = path.join(fs.realpathSync(projectRoot), documentPath);
-  if (fs.realpathSync(target) !== target || !fs.lstatSync(target).isFile())
+  if (!pathsEqual(fs.realpathSync(target), target) || !fs.lstatSync(target).isFile())
     throw new Error('Cannot use a document reached through a symbolic link.');
   return target;
 }
@@ -518,8 +521,8 @@ function killCandidate(entry: ActiveCandidate): void {
   if (!pid || entry.proc.exitCode !== null || entry.proc.signalCode !== null) return;
   const signal = (sig: NodeJS.Signals) => {
     try {
-      // Negative pid: the process group created by `detached: true`.
-      process.kill(-pid, sig);
+      // The process group created by `detached`, or the taskkill tree on Windows.
+      signalProcessGroup(entry.proc, sig);
     } catch {
       try {
         entry.proc.kill(sig);
@@ -1010,12 +1013,13 @@ function spawnCandidate(
   const env = buildPtySpawnEnv({}, fileEnv);
   const parser = createHeadlessParser(spec.agentId);
 
-  const proc = spawn(launch.command, launch.args, {
+  const target = resolveWindowsLaunch(launch.command, launch.args, env);
+  const proc = spawn(target.file, target.args, {
     cwd: candidate.worktreePath,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
     // Own process group, so cancelling reaches the CLI's children too.
-    detached: true,
+    detached: OWN_PROCESS_GROUP,
   });
   proc.stdout?.setEncoding('utf8');
   proc.stderr?.setEncoding('utf8');
@@ -1218,7 +1222,12 @@ export async function dispatchDocumentRun(
         prepared.push({ spec, candidate });
         if (sourceContent !== undefined) {
           const target = path.join(worktreePath, documentPath);
-          if (fs.realpathSync(target) !== path.join(fs.realpathSync(worktreePath), documentPath))
+          if (
+            !pathsEqual(
+              fs.realpathSync(target),
+              path.join(fs.realpathSync(worktreePath), documentPath),
+            )
+          )
             throw new Error('Cannot refine a document through a symbolic link.');
           atomicWriteFileSync(target, sourceContent);
         }

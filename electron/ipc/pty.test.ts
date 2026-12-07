@@ -6,69 +6,98 @@ import { PassThrough } from 'node:stream';
 import type { Notify } from './notify.js';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
-const { mockExecFileSync, mockExecFile, mockChildProcessSpawn, mockPtySpawn, mockLogDebug } =
-  vi.hoisted(() => {
-    const mockExecFileSync = vi.fn((command: string, args?: string[]) => {
-      if (command === 'which' && args?.[0] === 'nonexistent-binary-xyz') {
-        throw new Error('not found');
-      }
-      return '';
-    });
-
-    const mockExecFile = vi.fn();
-    const mockChildProcessSpawn = vi.fn(() => ({
-      stdout: { on: vi.fn() },
-      stderr: { on: vi.fn() },
-      on: vi.fn(),
-    }));
-
-    let nextPid = 1000;
-    const mockPtySpawn = vi.fn(
-      (_command: string, _args: string[], options: { cols: number; rows: number }) => {
-        let onDataHandler: ((data: string) => void) | undefined;
-        const exitHandlers = new Set<
-          (event: { exitCode: number; signal: number | undefined }) => void
-        >();
-
-        const proc = {
-          pid: nextPid++,
-          cols: options.cols,
-          rows: options.rows,
-          write: vi.fn(),
-          resize: vi.fn((cols: number, rows: number) => {
-            proc.cols = cols;
-            proc.rows = rows;
-          }),
-          pause: vi.fn(),
-          resume: vi.fn(),
-          kill: vi.fn(() => {
-            for (const handler of exitHandlers) handler({ exitCode: 0, signal: 15 });
-          }),
-          onData: vi.fn((handler: (data: string) => void) => {
-            onDataHandler = handler;
-          }),
-          onExit: vi.fn(
-            (handler: (event: { exitCode: number; signal: number | undefined }) => void) => {
-              exitHandlers.add(handler);
-              return { dispose: () => exitHandlers.delete(handler) };
-            },
-          ),
-          emitData(data: string) {
-            onDataHandler?.(data);
-          },
-          emitExit(event: { exitCode: number; signal: number | undefined }) {
-            for (const handler of exitHandlers) handler(event);
-          },
-        };
-
-        return proc;
-      },
-    );
-
-    const mockLogDebug = vi.fn();
-
-    return { mockExecFileSync, mockExecFile, mockChildProcessSpawn, mockPtySpawn, mockLogDebug };
+const {
+  mockExecFileSync,
+  mockWhere,
+  mockExecFile,
+  mockChildProcessSpawn,
+  mockPtySpawn,
+  mockLogDebug,
+  mockCommandExists,
+  mockIsExplicitCommandPath,
+} = vi.hoisted(() => {
+  const mockExecFileSync = vi.fn((command: string, args?: string[]) => {
+    if (command === 'which' && args?.[0] === 'nonexistent-binary-xyz') {
+      throw new Error('not found');
+    }
+    return '';
   });
+
+  const mockExecFile = vi.fn();
+  const mockChildProcessSpawn = vi.fn(() => ({
+    stdout: { on: vi.fn() },
+    stderr: { on: vi.fn() },
+    on: vi.fn(),
+  }));
+
+  // Read once: tests fake process.platform while spawning.
+  const hostIsWindows = process.platform === 'win32';
+  let nextPid = 1000;
+  const mockPtySpawn = vi.fn(
+    (_command: string, _args: string[], options: { cols: number; rows: number }) => {
+      let onDataHandler: ((data: string) => void) | undefined;
+      const exitHandlers = new Set<
+        (event: { exitCode: number; signal: number | undefined }) => void
+      >();
+
+      const proc = {
+        // On Windows a numeric pid makes killPtyProc run taskkill on a process that
+        // does not exist; without one it falls back to the mock's kill().
+        pid: (hostIsWindows ? undefined : nextPid++) as number,
+        cols: options.cols,
+        rows: options.rows,
+        write: vi.fn(),
+        resize: vi.fn((cols: number, rows: number) => {
+          proc.cols = cols;
+          proc.rows = rows;
+        }),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        kill: vi.fn(() => {
+          for (const handler of exitHandlers) handler({ exitCode: 0, signal: 15 });
+        }),
+        onData: vi.fn((handler: (data: string) => void) => {
+          onDataHandler = handler;
+        }),
+        onExit: vi.fn(
+          (handler: (event: { exitCode: number; signal: number | undefined }) => void) => {
+            exitHandlers.add(handler);
+            return { dispose: () => exitHandlers.delete(handler) };
+          },
+        ),
+        emitData(data: string) {
+          onDataHandler?.(data);
+        },
+        emitExit(event: { exitCode: number; signal: number | undefined }) {
+          for (const handler of exitHandlers) handler(event);
+        },
+      };
+
+      return proc;
+    },
+  );
+
+  const mockLogDebug = vi.fn();
+  // Stands in for the PATH scan that replaced `where.exe`: returns `where`-style text.
+  const mockWhere = vi.fn((_command: string, _env?: unknown): unknown => '');
+
+  // Command resolution is hermetic: everything resolves unless a test says
+  // otherwise, mirroring the old mocked-`which` behavior. Real PATH/filesystem
+  // behavior lives in command-path.test.ts.
+  const mockCommandExists = vi.fn((_command: string) => true);
+  const mockIsExplicitCommandPath = vi.fn((_command: string) => false);
+
+  return {
+    mockExecFileSync,
+    mockWhere,
+    mockExecFile,
+    mockChildProcessSpawn,
+    mockPtySpawn,
+    mockLogDebug,
+    mockCommandExists,
+    mockIsExplicitCommandPath,
+  };
+});
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
@@ -82,6 +111,25 @@ vi.mock('child_process', async () => {
 
 vi.mock('node-pty', () => ({
   spawn: mockPtySpawn,
+}));
+
+vi.mock('./command-path.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./command-path.js')>()),
+  findCommandPaths: (command: string, env?: unknown) => {
+    try {
+      const out = mockWhere(command, env);
+      return typeof out === 'string'
+        ? out
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
+    } catch {
+      return [];
+    }
+  },
+  commandExistsOnPath: mockCommandExists,
+  isExplicitCommandPath: mockIsExplicitCommandPath,
 }));
 
 vi.mock('../log.js', () => ({
@@ -115,16 +163,21 @@ import {
   setAgentRemoteSize,
   setRemoteHistory,
   resolveProjectDockerfile,
+  resolveSpawnTarget,
   scrollAgent,
   spawnAgent,
   setAgentHookRuntime,
   subscribeToAgent,
   subscribeToAgentRendered,
   validateCommand,
+  waitForAgentExit,
+  agentExitKeys,
+  requestAgentExit,
   writeToAgent,
   writeAgentPrompt,
   getAgentInputBlocker,
 } from './pty.js';
+import { clearWindowsCommandCache } from '../windows-launch.js';
 import { startAgentHookServer } from '../agent-hooks/server.js';
 import { setProjectAgentEnv } from './project-env.js';
 
@@ -197,6 +250,12 @@ function getSpawnCommandLogCtx(): { args: string[]; command: string } {
   );
   expect(call).toBeTruthy();
   return call?.[2] as { args: string[]; command: string };
+}
+
+/** os.homedir() reads HOME on POSIX and USERPROFILE on Windows. */
+function stubHome(home: string): void {
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
 }
 
 function makeTempHome(entries: string[]): string {
@@ -369,6 +428,16 @@ describe('spawnAgent project env', () => {
 });
 
 describe('spawnAgent docker mode', () => {
+  // Docker flags depend on the host platform (Windows has no --network host
+  // or --user); pin Linux so these assertions hold on every host.
+  const dockerDescribePlatform = process.platform;
+  beforeEach(() => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+  });
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: dockerDescribePlatform });
+  });
+
   it('uses --network host (not --add-host, which is incompatible with host networking on Linux)', async () => {
     await spawnAgent(createMockNotify(), buildSpawnArgs({ cwd: '/workspace/project' }));
     const { args } = getLastSpawnCall();
@@ -377,6 +446,18 @@ describe('spawnAgent docker mode', () => {
     expect(args[netIdx + 1]).toBe('host');
     // --add-host=host.docker.internal:host-gateway is invalid with --network host on Linux
     expect(args.join(' ')).not.toContain('--add-host');
+  });
+
+  it('omits --network host and --user on Windows, where Docker Desktop has neither', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      await spawnAgent(createMockNotify(), buildSpawnArgs({ cwd: 'C:\\work\\project' }));
+    } finally {
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+    }
+    const { args } = getLastSpawnCall();
+    expect(args).not.toContain('--network');
+    expect(args).not.toContain('--user');
   });
 
   it('sets -w to the worktree cwd so the container starts in the right directory', async () => {
@@ -396,7 +477,7 @@ describe('spawnAgent docker mode', () => {
   });
 
   it('injects a per-agent HOME under /tmp into docker run args', async () => {
-    vi.stubEnv('HOME', '/Users/tester');
+    stubHome('/Users/tester');
 
     const agentId = nextAgentId();
     await spawnAgent(createMockNotify(), buildSpawnArgs({ agentId }));
@@ -409,7 +490,7 @@ describe('spawnAgent docker mode', () => {
   it('does not forward host or renderer HOME as a generic docker env flag', async () => {
     const hostHome = '/Users/host-home';
     const rendererHome = '/Users/renderer-home';
-    vi.stubEnv('HOME', hostHome);
+    stubHome(hostHome);
 
     const agentId = nextAgentId();
     await spawnAgent(
@@ -522,13 +603,15 @@ describe('spawnAgent docker mode', () => {
 
   it('redirects credential mounts under per-agent /tmp/agent-<id> inside the container', async () => {
     const home = makeTempHome(['.ssh/', '.gitconfig', '.config/gh/']);
-    vi.stubEnv('HOME', home);
+    stubHome(home);
 
     const agentId = nextAgentId();
     await spawnAgent(createMockNotify(), buildSpawnArgs({ agentId }));
 
     const containerHome = `${DOCKER_CONTAINER_HOME}/agent-${agentId}`;
     const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
+    // The implementation joins these with `/` (valid for Docker on every
+    // host), so the expectations use the same form.
     expect(volumeFlags).toContain(`${home}/.ssh:${containerHome}/.ssh:ro`);
     expect(volumeFlags).toContain(`${home}/.gitconfig:${containerHome}/.gitconfig:ro`);
     expect(volumeFlags).toContain(`${home}/.config/gh:${containerHome}/.config/gh:ro`);
@@ -546,7 +629,7 @@ describe('spawnAgent docker mode', () => {
       '%s bind-mounts a user-owned host directory when shareDockerAgentAuth is enabled',
       async (command, relDir) => {
         const home = makeTempHome([]);
-        vi.stubEnv('HOME', home);
+        stubHome(home);
 
         const agentId = nextAgentId();
         await spawnAgent(
@@ -556,14 +639,20 @@ describe('spawnAgent docker mode', () => {
 
         const containerHome = `${DOCKER_CONTAINER_HOME}/agent-${agentId}`;
         const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
-        const expectedHostDir = `${home}/.parallel-code/agent-auth/${command}/${relDir}`;
+        const expectedHostDir = path.join(
+          home,
+          '.parallel-code',
+          'agent-auth',
+          command,
+          ...relDir.split('/'),
+        );
         expect(volumeFlags).toContain(`${expectedHostDir}:${containerHome}/${relDir}`);
       },
     );
 
     it('creates the host auth directory so it is user-owned before mounting', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -576,7 +665,7 @@ describe('spawnAgent docker mode', () => {
 
     it('bind-mounts .claude.json file for claude so auth persists across containers', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       const agentId = nextAgentId();
       await spawnAgent(
@@ -586,7 +675,13 @@ describe('spawnAgent docker mode', () => {
 
       const containerHome = `${DOCKER_CONTAINER_HOME}/agent-${agentId}`;
       const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
-      const expectedHostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
+      const expectedHostFile = path.join(
+        home,
+        '.parallel-code',
+        'agent-auth',
+        'claude',
+        '.claude.json',
+      );
       expect(volumeFlags).toContain(`${expectedHostFile}:${containerHome}/.claude.json`);
       expect(JSON.parse(fs.readFileSync(expectedHostFile, 'utf8'))).toMatchObject({
         projects: {
@@ -600,7 +695,7 @@ describe('spawnAgent docker mode', () => {
 
     it('pre-seeds Claude folder trust for the mounted worktree path', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -626,7 +721,7 @@ describe('spawnAgent docker mode', () => {
 
     it('preserves existing Claude project config when pre-seeding folder trust', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
       const hostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
       fs.mkdirSync(path.dirname(hostFile), { recursive: true });
       fs.writeFileSync(
@@ -672,7 +767,7 @@ describe('spawnAgent docker mode', () => {
 
     it('does not mount agent auth directory when shareDockerAgentAuth is disabled', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -685,7 +780,7 @@ describe('spawnAgent docker mode', () => {
 
     it('does not mount agent auth directory for an unknown agent command', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -698,7 +793,7 @@ describe('spawnAgent docker mode', () => {
 
     it('does not crash spawn when .claude.json contains malformed JSON', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
       const hostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
       fs.mkdirSync(path.dirname(hostFile), { recursive: true });
       fs.writeFileSync(hostFile, '{invalid json');
@@ -714,7 +809,7 @@ describe('spawnAgent docker mode', () => {
 
     it('preserves existing project config for other paths after trust seeding', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
       const hostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
       fs.mkdirSync(path.dirname(hostFile), { recursive: true });
       fs.writeFileSync(
@@ -750,7 +845,7 @@ describe('spawnAgent docker mode', () => {
 
     it('accumulates trust entries for multiple worktree paths', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -789,7 +884,7 @@ describe('spawnAgent docker mode', () => {
 
     it('does not write .claude.json trust file when shareDockerAgentAuth is disabled', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       await spawnAgent(
         createMockNotify(),
@@ -806,7 +901,7 @@ describe('spawnAgent docker mode', () => {
 
     it('trust entry persists in host .claude.json file between container spawns', async () => {
       const home = makeTempHome([]);
-      vi.stubEnv('HOME', home);
+      stubHome(home);
 
       // First container spawn — seeds trust
       await spawnAgent(
@@ -1980,18 +2075,22 @@ describe('peer prompt delivery', () => {
 
 describe('validateCommand', () => {
   it('does not throw for a command found in PATH', () => {
-    expect(() => validateCommand('/bin/sh')).not.toThrow();
+    // An absolute path guaranteed to exist and be executable on every platform.
+    expect(() => validateCommand(process.execPath)).not.toThrow();
   });
 
   it('throws a descriptive error for a missing command', () => {
+    mockCommandExists.mockReturnValueOnce(false);
     expect(() => validateCommand('nonexistent-binary-xyz')).toThrow(/not found in PATH/);
   });
 
   it('throws a descriptive error naming the command', () => {
+    mockCommandExists.mockReturnValueOnce(false);
     expect(() => validateCommand('nonexistent-binary-xyz')).toThrow(/nonexistent-binary-xyz/);
   });
 
   it('throws for a nonexistent absolute path', () => {
+    mockIsExplicitCommandPath.mockReturnValueOnce(true);
     expect(() => validateCommand('/nonexistent/path/binary')).toThrow(
       /not found or not executable/,
     );
@@ -2007,6 +2106,179 @@ describe('validateCommand', () => {
 
   it('throws for a whitespace-only command string', () => {
     expect(() => validateCommand('   ')).toThrow(/must not be empty/);
+  });
+});
+
+describe('resolveSpawnTarget', () => {
+  const WIN_ENV = { ComSpec: 'C:\\Windows\\system32\\cmd.exe' };
+
+  beforeEach(() => clearWindowsCommandCache());
+
+  it('remembers a found program instead of running `where` on every launch', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pty-where-'));
+    tempPaths.push(dir);
+    const exe = path.join(dir, 'claude.exe');
+    fs.writeFileSync(exe, '');
+    withPlatform('win32', () => {
+      mockWhere.mockImplementation(() => `${exe}\r\n`);
+      expect(resolveSpawnTarget('claude', []).file).toBe(exe);
+      expect(resolveSpawnTarget('claude', []).file).toBe(exe);
+      expect(mockWhere).toHaveBeenCalledTimes(1);
+      // Once the program is gone, the next launch looks again.
+      fs.rmSync(exe);
+      resolveSpawnTarget('claude', []);
+      expect(mockWhere).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('remembers missing programs briefly to avoid blocking on every launch', () => {
+    withPlatform('win32', () => {
+      mockWhere.mockImplementation(() => {
+        throw new Error('not found');
+      });
+      expect(resolveSpawnTarget('missing-agent', []).file).toBe('missing-agent');
+      expect(resolveSpawnTarget('missing-agent', []).file).toBe('missing-agent');
+      expect(mockWhere).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  function withPlatform(value: NodeJS.Platform, run: () => void): void {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value });
+    try {
+      run();
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+  }
+
+  it('returns an already-absolute path unchanged', () => {
+    expect(resolveSpawnTarget('C:\\tools\\claude.exe', ['--continue'])).toEqual({
+      file: 'C:\\tools\\claude.exe',
+      args: ['--continue'],
+    });
+  });
+
+  it('leaves bare commands unresolved on POSIX (execvp handles PATH itself)', () => {
+    withPlatform('linux', () => {
+      expect(resolveSpawnTarget('claude', ['--continue'])).toEqual({
+        file: 'claude',
+        args: ['--continue'],
+      });
+    });
+  });
+
+  it('resolves a bare command to its `where`-reported executable on Windows', () => {
+    // node-pty's conpty backend calls CreateProcess directly and cannot
+    // resolve bare names the way POSIX execvp does, so a name that
+    // `validateCommand` accepts still fails to launch unless resolved first.
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(() => 'C:\\Users\\me\\.local\\bin\\claude.exe\r\n');
+      expect(resolveSpawnTarget('claude', ['--continue'])).toEqual({
+        file: 'C:\\Users\\me\\.local\\bin\\claude.exe',
+        args: ['--continue'],
+      });
+    });
+  });
+
+  it('prefers a real executable over the extensionless npm shim', () => {
+    // `where` lists the extensionless bash shim npm writes next to the .cmd.
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(
+        () =>
+          'C:\\Users\\me\\AppData\\Roaming\\npm\\claude\r\n' +
+          'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd\r\n' +
+          'C:\\Users\\me\\.local\\bin\\claude.exe\r\n',
+      );
+      expect(resolveSpawnTarget('claude', ['--continue']).file).toBe(
+        'C:\\Users\\me\\.local\\bin\\claude.exe',
+      );
+    });
+  });
+
+  it('launches the program an npm shim wraps, keeping arguments out of cmd.exe', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pty-shim-'));
+    tempPaths.push(dir);
+    const shim = path.join(dir, 'claude.cmd');
+    fs.writeFileSync(
+      shim,
+      '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n',
+    );
+    withPlatform('win32', () => {
+      mockWhere
+        .mockImplementationOnce(() => `${shim}\r\n`)
+        .mockImplementationOnce(() => 'C:\\Program Files\\nodejs\\node.exe\r\n');
+      const prompt = 'line one\nline two with % and ^';
+      expect(resolveSpawnTarget('claude', ['-p', prompt], WIN_ENV)).toEqual({
+        file: 'C:\\Program Files\\nodejs\\node.exe',
+        args: [
+          path.win32.join(dir, 'node_modules\\@anthropic-ai\\claude-code\\cli.js'),
+          '-p',
+          prompt,
+        ],
+      });
+    });
+  });
+
+  it('runs a batch file that is not an npm shim through cmd.exe', () => {
+    // CreateProcessW cannot execute a batch file; spawning one directly is the
+    // "Cannot create process, error code: 193" (ERROR_BAD_EXE_FORMAT) failure.
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(
+        () =>
+          'C:\\Users\\me\\AppData\\Roaming\\npm\\claude\r\n' +
+          'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd\r\n',
+      );
+      expect(resolveSpawnTarget('claude', ['--continue'], WIN_ENV)).toEqual({
+        file: 'C:\\Windows\\system32\\cmd.exe',
+        args: '/d /s /c "C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd --continue"',
+      });
+    });
+  });
+
+  it('keeps a shim path containing spaces intact', () => {
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(() => 'C:\\Program Files\\npm\\claude.cmd\r\n');
+      expect(resolveSpawnTarget('claude', ['-p', 'hello world'], WIN_ENV)).toEqual({
+        file: 'C:\\Windows\\system32\\cmd.exe',
+        args: '/d /s /c ""C:\\Program Files\\npm\\claude.cmd" -p "hello world""',
+      });
+    });
+  });
+
+  it('wraps an explicitly configured .cmd path through cmd.exe', () => {
+    withPlatform('win32', () => {
+      expect(resolveSpawnTarget('C:\\Users\\me\\npm\\claude.cmd', ['--continue'], WIN_ENV)).toEqual(
+        {
+          file: 'C:\\Windows\\system32\\cmd.exe',
+          args: '/d /s /c "C:\\Users\\me\\npm\\claude.cmd --continue"',
+        },
+      );
+    });
+  });
+
+  it('keeps the bare command when only an extensionless shim exists', () => {
+    // Spawning the bash script is what produced the 193; a plain "not found"
+    // is the more honest failure.
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(() => 'C:\\Users\\me\\npm\\bin\\claude\r\n');
+      expect(resolveSpawnTarget('claude', ['--continue'])).toEqual({
+        file: 'claude',
+        args: ['--continue'],
+      });
+    });
+  });
+
+  it('falls back to the bare command on Windows when resolution fails', () => {
+    withPlatform('win32', () => {
+      mockWhere.mockImplementationOnce(() => {
+        throw new Error('not found');
+      });
+      expect(resolveSpawnTarget('claude', ['--continue'])).toEqual({
+        file: 'claude',
+        args: ['--continue'],
+      });
+    });
   });
 });
 
@@ -2159,6 +2431,102 @@ describe('killAgent — Docker container lifecycle', () => {
   });
 });
 
+describe('waitForAgentExit', () => {
+  it('resolves immediately for an unknown agent', async () => {
+    await expect(waitForAgentExit('no-such-agent', 50)).resolves.toBeUndefined();
+  });
+
+  it('resolves once a killed agent exits', async () => {
+    const agentId = nextAgentId();
+    await spawnAgent(createMockNotify(), buildSpawnArgs({ agentId, dockerMode: false }));
+    killAgent(agentId);
+    // The mocked PTY fires its exit handlers synchronously inside kill, so the
+    // session is already gone — this must resolve well before the timeout.
+    await expect(waitForAgentExit(agentId, 2000)).resolves.toBeUndefined();
+  });
+
+  it('resolves after the timeout when the agent is still running', async () => {
+    const agentId = nextAgentId();
+    await spawnAgent(createMockNotify(), buildSpawnArgs({ agentId, dockerMode: false }));
+    try {
+      await expect(waitForAgentExit(agentId, 150)).resolves.toBeUndefined();
+    } finally {
+      killAgent(agentId);
+    }
+  });
+});
+
+describe('agentExitKeys', () => {
+  it('presses Ctrl+C twice for any agent', () => {
+    expect(agentExitKeys('codex').map((k) => k.data)).toEqual(['\x03', '\x03']);
+  });
+
+  it('also types /exit for Claude Code, by name or path', () => {
+    for (const command of ['claude', 'C:\\Users\\me\\.local\\bin\\claude.exe', '/usr/bin/claude']) {
+      expect(agentExitKeys(command).map((k) => k.data)).toEqual(['\x03', '\x03', '/exit\r']);
+    }
+    expect(agentExitKeys('claude-wrapper').map((k) => k.data)).toEqual(['\x03', '\x03']);
+  });
+});
+
+describe('requestAgentExit', () => {
+  afterEach(() => vi.useRealTimers());
+
+  type MockProc = {
+    write: Mock;
+    emitExit: (e: { exitCode: number; signal: number | undefined }) => void;
+  };
+  const lastProc = (): MockProc =>
+    mockPtySpawn.mock.results[mockPtySpawn.mock.results.length - 1].value as MockProc;
+
+  it('is done at once for an agent that is not running', async () => {
+    await expect(requestAgentExit('no-such-agent', 50)).resolves.toBe(true);
+  });
+
+  it('types the exit keys and reports the exit when the agent quits', async () => {
+    vi.useFakeTimers();
+    const agentId = nextAgentId();
+    await spawnAgent(
+      createMockNotify(),
+      buildSpawnArgs({ agentId, command: 'claude', dockerMode: false }),
+    );
+    const proc = lastProc();
+    const done = requestAgentExit(agentId, 5000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(proc.write.mock.calls.map((c) => c[0])).toEqual(['\x03', '\x03', '/exit\r']);
+    proc.emitExit({ exitCode: 0, signal: undefined });
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(done).resolves.toBe(true);
+  });
+
+  it('stops typing as soon as the agent has quit', async () => {
+    vi.useFakeTimers();
+    const agentId = nextAgentId();
+    await spawnAgent(
+      createMockNotify(),
+      buildSpawnArgs({ agentId, command: 'claude', dockerMode: false }),
+    );
+    const proc = lastProc();
+    const done = requestAgentExit(agentId, 5000);
+    await vi.advanceTimersByTimeAsync(50);
+    proc.emitExit({ exitCode: 0, signal: undefined });
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(done).resolves.toBe(true);
+    expect(proc.write.mock.calls.map((c) => c[0])).toEqual(['\x03']);
+  });
+
+  it('reports false when the agent ignores the keys', async () => {
+    vi.useFakeTimers();
+    const agentId = nextAgentId();
+    await spawnAgent(createMockNotify(), buildSpawnArgs({ agentId, dockerMode: false }));
+    const done = requestAgentExit(agentId, 1500);
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(done).resolves.toBe(false);
+    vi.useRealTimers();
+    killAgent(agentId);
+  });
+});
+
 describe('spawnAgent docker mode — same-path bind mounts', () => {
   it('workspace cwd and worktree-parent -v mounts use identical host:container paths', async () => {
     // Same-path mounts for workspace paths guarantee that absolute paths in MCP config /
@@ -2166,7 +2534,7 @@ describe('spawnAgent docker mode — same-path bind mounts', () => {
     // remapped workspace path would break MCP server invocations and .mcp.json references.
     // (Credential mounts intentionally redirect host ~/.ssh → /tmp/.ssh inside container.)
     const home = makeTempHome([]);
-    vi.stubEnv('HOME', home);
+    stubHome(home);
 
     await spawnAgent(
       createMockNotify(),
@@ -2190,6 +2558,46 @@ describe('spawnAgent docker mode — same-path bind mounts', () => {
   });
 });
 
+describe('spawnAgent docker mode — Windows host paths', () => {
+  async function spawnOnWindows(
+    overrides: Partial<Parameters<typeof spawnAgent>[1]>,
+  ): Promise<string[]> {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      await spawnAgent(createMockNotify(), buildSpawnArgs(overrides));
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+    return getLastSpawnCall().args;
+  }
+
+  it('mounts drive paths at Linux container paths and translates the agent arguments', async () => {
+    stubHome(makeTempHome([]));
+    // Forward slashes: the test host's POSIX `path` cannot split backslashes,
+    // while the real Windows build uses path.win32 for both spellings.
+    const args = await spawnOnWindows({
+      cwd: 'C:/Git/repo/.worktrees/task',
+      args: ['--mcp-config', 'C:\\Git\\repo\\.worktrees\\task\\.parallel-code\\mcp.json', 'hi'],
+      shareDockerAgentAuth: false,
+      dockerMountWorktreeParent: true,
+    });
+
+    expect(getFlagValues(args, '-v')).toEqual(
+      expect.arrayContaining([
+        'C:/Git/repo/.worktrees:/c/Git/repo/.worktrees',
+        'C:/Git/repo/.worktrees/task:/c/Git/repo/.worktrees/task',
+      ]),
+    );
+    expect(getFlagValues(args, '-w')).toEqual(['/c/Git/repo/.worktrees/task']);
+    expect(args.slice(-3)).toEqual([
+      '--mcp-config',
+      '/c/Git/repo/.worktrees/task/.parallel-code/mcp.json',
+      'hi',
+    ]);
+  });
+});
+
 // ─── Item 3: Concurrent Docker task spawns ────────────────────────────────────
 
 describe('seedClaudeProjectTrust — concurrent spawns', () => {
@@ -2198,7 +2606,7 @@ describe('seedClaudeProjectTrust — concurrent spawns', () => {
     // Since each worktree path is unique, there is no actual conflict — both paths end up
     // in the final .claude.json regardless of spawn order.
     const home = makeTempHome([]);
-    vi.stubEnv('HOME', home);
+    stubHome(home);
 
     await spawnAgent(
       createMockNotify(),
@@ -2371,7 +2779,7 @@ describe('spawnAgent docker mode — path edge cases', () => {
     // Non-Claude agent (e.g. codex) with shareDockerAgentAuth=true but different command
     // should not invoke seedClaudeProjectTrust. No .claude.json write for unknown commands.
     const home = makeTempHome([]);
-    vi.stubEnv('HOME', home);
+    stubHome(home);
 
     await spawnAgent(
       createMockNotify(),
@@ -2391,26 +2799,29 @@ describe('spawnAgent docker mode — path edge cases', () => {
 // ─── Auth file permission mode ────────────────────────────────────────────────
 
 describe('seedClaudeProjectTrust — file permissions', () => {
-  it('.claude.json is written with mode 0o600 (owner r/w only)', async () => {
-    const home = makeTempHome([]);
-    vi.stubEnv('HOME', home);
+  // Mode bits are emulated on Windows ACLs — the 0o600 check is meaningless there.
+  it.skipIf(process.platform === 'win32')(
+    '.claude.json is written with mode 0o600 (owner r/w only)',
+    async () => {
+      const home = makeTempHome([]);
+      stubHome(home);
 
-    await spawnAgent(
-      createMockNotify(),
-      buildSpawnArgs({
-        command: 'claude',
-        cwd: '/workspace/project',
-        shareDockerAgentAuth: true,
-      }),
-    );
+      await spawnAgent(
+        createMockNotify(),
+        buildSpawnArgs({
+          command: 'claude',
+          cwd: '/workspace/project',
+          shareDockerAgentAuth: true,
+        }),
+      );
 
-    const hostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
-    expect(fs.existsSync(hostFile)).toBe(true);
-    const stat = fs.statSync(hostFile);
-    // mode & 0o777 strips file-type bits; 0o600 = owner r/w, no group/other access
-    // Windows has no Unix permission bits; stat reports only 0o666 or 0o444.
-    if (process.platform !== 'win32') expect(stat.mode & 0o777).toBe(0o600);
-  });
+      const hostFile = `${home}/.parallel-code/agent-auth/claude/.claude.json`;
+      expect(fs.existsSync(hostFile)).toBe(true);
+      const stat = fs.statSync(hostFile);
+      // mode & 0o777 strips file-type bits; 0o600 = owner r/w, no group/other access
+      expect(stat.mode & 0o777).toBe(0o600);
+    },
+  );
 });
 
 // ─── Read-only auth dir warning ───────────────────────────────────────────────
@@ -2418,7 +2829,7 @@ describe('seedClaudeProjectTrust — file permissions', () => {
 describe('buildDockerCredentialMounts — read-only auth dir', () => {
   it('emits console.warn and continues when agent auth dir cannot be created', async () => {
     const home = makeTempHome([]);
-    vi.stubEnv('HOME', home);
+    stubHome(home);
 
     // Create the parent as a file to block mkdirSync
     const authBase = path.join(home, '.parallel-code');
