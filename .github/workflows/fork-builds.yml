@@ -1,7 +1,7 @@
 name: Fork builds
 
 # Installable builds for the fork, each taken from its own branch:
-#   Windows installer -> `windows`
+#   Windows installer and standalone (portable) exe -> `windows`
 #   Android APK       -> `android-native`
 #   Linux AppImage    -> `fork/extras`
 # A push to one of those branches builds that artifact. The manual run builds
@@ -9,7 +9,7 @@ name: Fork builds
 # checkout ref is still the artifact's own branch). Results are workflow
 # artifacts on the run page; nothing is published and no secrets are used.
 # fork-release.yml calls this workflow (workflow_call) when the version is
-# bumped on main, then publishes the artifacts as a release.
+# bumped on `windows`, then publishes the artifacts as a release.
 on:
   push:
     branches: [windows, android-native, fork/extras]
@@ -31,7 +31,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: fork-builds-${{ github.ref }}
+  # The workflow name keeps a run called by fork-release.yml from cancelling the
+  # push-triggered run for the same branch, and the other way round.
+  group: fork-builds-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -60,12 +62,12 @@ jobs:
 
       - run: npm ci
 
-      - name: Build installer
-        run: npm run build -- --publish never
+      - name: Build installer and standalone exe
+        run: npm run build -- --win nsis portable --publish never
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: parallel-code-windows-installer
+          name: parallel-code-windows
           path: release/*.exe
           if-no-files-found: error
           retention-days: 30
