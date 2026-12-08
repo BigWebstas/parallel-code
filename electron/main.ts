@@ -19,11 +19,13 @@ import {
   error as logError,
 } from './log.js';
 import { loadAppState } from './ipc/persistence.js';
+import { cancelAllConsults } from './ipc/ask-code.js';
 import { reconcileWorktreeIntents } from './ipc/worktree-intents.js';
 import { openDeferredRemovals } from './ipc/deferred-worktree-removals.js';
 import { retryDeferredWorktreeRemoval } from './ipc/git-worktree.js';
 import { getUserDataDir } from './user-data-dir.js';
 import { installIpcTracing } from './ipc/trace.js';
+import { acceptIpcOnlyFrom } from './ipc/sender-guard.js';
 import { startAgentHookRuntime, stopAgentHookRuntime } from './agent-hooks/runtime.js';
 import { killAllAgents } from './ipc/pty.js';
 import { stopAllTaskScreens } from './ipc/task-screens.js';
@@ -226,6 +228,8 @@ function createWindow() {
   // Order matters: register the LogFromRenderer handler BEFORE installing
   // the IPC tracing wrapper so log forwards don't themselves emit ipc/git
   // debug traces (which would triple log volume in dev/verbose).
+  // Before any handler: previews render sites in renderers of their own.
+  acceptIpcOnlyFrom(ipcMain, mainWindow.webContents);
   registerLogHandler(ipcMain);
   installIpcTracing(ipcMain);
   gateIpcHandlersOn(ipcMain, loginEnvReady);
@@ -419,6 +423,7 @@ app.on('will-quit', () => {
   removeAllCanvasConfigs();
   // Detached process groups would outlive Electron otherwise.
   verificationRunner.cancelAll();
+  cancelAllConsults();
   stopAllTaskScreens();
   stopAgentHookRuntime();
   stopAllPlanWatchers();

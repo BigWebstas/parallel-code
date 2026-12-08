@@ -443,13 +443,13 @@ describe('ChangedFilesList polling', () => {
         ),
       );
       await waitFor(() => observed.at(-1) === 60);
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(observed.at(-1)).toBe(60);
       report = second;
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(observed.at(-1)).toBe(90);
       report = null;
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(observed.at(-1)).toBeNull();
       expect(revisions).toEqual([undefined, 'first', 'first', 'second']);
     } finally {

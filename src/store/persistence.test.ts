@@ -1,4 +1,5 @@
 import { getLocalDateKey } from '../lib/date';
+import { scheduleFingerprint } from '../lib/schedules';
 import { produce, reconcile } from 'solid-js/store';
 import { createMindMap } from '../graph/model';
 import {
@@ -7,7 +8,7 @@ import {
 } from '../lib/coordinator-limits';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentDef } from '../ipc/types';
-import type { PersistedTask } from './types';
+import type { PersistedTask, Project } from './types';
 import { emptyWorkspace, updateDraft } from '../investigation/editing';
 
 const { mockInvoke } = vi.hoisted(() => ({
@@ -777,6 +778,244 @@ describe('completion report persistence', () => {
     }
   });
 
+  it('keeps project schedules and the schedule that started a task across a restart', async () => {
+    const schedule = {
+      id: 'sched_0123abcd',
+      name: 'Nightly',
+      preset: { kind: 'daily', time: '02:00' },
+      prompt: 'Check the build',
+      agentId: 'claude',
+      skipPermissions: false,
+      closeIfUnchanged: true,
+      enabled: true,
+      activeSince: '2026-12-01T00:00:00.000Z',
+      confirmed: scheduleFingerprint({
+        prompt: 'Check the build',
+        agentId: 'claude',
+        skipPermissions: false,
+      }),
+    };
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [
+          {
+            id: 'project-1',
+            name: 'Repo',
+            path: '/repo',
+            color: 'hsl(0, 70%, 75%)',
+            schedules: [schedule, { ...schedule, id: 'bad' }],
+          },
+        ],
+        taskOrder: ['task-1'],
+        collapsedTaskOrder: [],
+        tasks: { 'task-1': { ...persistedTask(agentDef()), scheduleId: 'sched_0123abcd' } },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    expect(store.projects[0].schedules).toEqual([schedule]);
+    expect(store.tasks['task-1'].scheduleId).toBe('sched_0123abcd');
+    await saveState();
+    const savedCall = [...mockInvoke.mock.calls]
+      .reverse()
+      .find(([channel]) => channel === IPC.SaveAppState);
+    const saved = JSON.parse(savedCall?.[1].json);
+    expect(saved.projects[0].schedules).toEqual([schedule]);
+    expect(saved.tasks['task-1'].scheduleId).toBe('sched_0123abcd');
+  });
+
+  it("keeps a project's Project chat choices across a restart, dropping malformed ones", async () => {
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [
+          {
+            id: 'project-1',
+            name: 'Repo',
+            path: '/repo',
+            color: 'hsl(0, 70%, 75%)',
+            projectChat: { closed: true, keepRunning: 'yes', confirmTasks: true, extra: true },
+          },
+          { id: 'project-2', name: 'Other', path: '/other', color: 'hsl(0, 70%, 75%)' },
+        ],
+        taskOrder: [],
+        collapsedTaskOrder: [],
+        tasks: {},
+        activeTaskId: null,
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    // Projects are kept sorted by name, so look them up by id.
+    const byId = (projects: Project[], id: string) => projects.find((p) => p.id === id);
+    expect(byId(store.projects, 'project-1')?.projectChat).toEqual({
+      closed: true,
+      confirmTasks: true,
+    });
+    expect(byId(store.projects, 'project-2')?.projectChat).toBeUndefined();
+    await saveState();
+    const savedCall = [...mockInvoke.mock.calls]
+      .reverse()
+      .find(([channel]) => channel === IPC.SaveAppState);
+    const saved = JSON.parse(savedCall?.[1].json);
+    expect(byId(saved.projects, 'project-1')?.projectChat).toEqual({
+      closed: true,
+      confirmTasks: true,
+    });
+  });
+
+  it("keeps what waits for a project's Project chat across a restart", async () => {
+    const at = '2026-12-08T10:00:00.000Z';
+    const scheduled = {
+      id: 's1',
+      kind: 'schedule',
+      scheduleId: 'sched_0123abcd',
+      name: 'Triage',
+      text: 'Triage new issues.',
+      createdAt: at,
+    };
+    const staged = {
+      createdAt: at,
+      reports: [{ key: 'task:a', taskId: 'a', name: 'Fix login', event: 'waiting', at }],
+    };
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [
+          {
+            id: 'project-1',
+            name: 'Repo',
+            path: '/repo',
+            color: 'hsl(0, 70%, 75%)',
+            projectChatOutbox: [scheduled, { id: 'x', kind: 'nope', createdAt: at }],
+            projectChatReports: staged,
+          },
+          {
+            id: 'project-2',
+            name: 'Other',
+            path: '/other',
+            color: 'hsl(0, 70%, 75%)',
+            projectChatOutbox: 'junk',
+            projectChatReports: { createdAt: at, reports: [] },
+          },
+        ],
+        taskOrder: [],
+        collapsedTaskOrder: [],
+        tasks: {},
+        activeTaskId: null,
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    const byId = (projects: Project[], id: string) => projects.find((p) => p.id === id);
+    expect(byId(store.projects, 'project-1')).toMatchObject({
+      projectChatOutbox: [scheduled],
+      projectChatReports: staged,
+    });
+    expect(byId(store.projects, 'project-2')?.projectChatOutbox).toBeUndefined();
+    expect(byId(store.projects, 'project-2')?.projectChatReports).toBeUndefined();
+  });
+
+  it('registers a restored task without a malformed creator rather than not at all', async () => {
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        taskOrder: ['task-1'],
+        tasks: { 'task-1': { ...persistedTask(agentDef()), createdByTaskId: '../not an id' } },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    const registered = mockInvoke.mock.calls.find(
+      ([channel, args]) =>
+        channel === IPC.DelegationRequest &&
+        (args as { action?: string } | undefined)?.action === 'register',
+    );
+    expect(registered?.[1]).toMatchObject({ task: { taskId: 'task-1' } });
+    expect(
+      (registered?.[1] as { task: { createdByTaskId?: string } }).task.createdByTaskId,
+    ).toBeUndefined();
+    expect(store.tasks['task-1'].createdByTaskId).toBeUndefined();
+  });
+
+  it('keeps who created a task across a restart, for active and collapsed tasks', async () => {
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        taskOrder: ['task-1'],
+        collapsedTaskOrder: ['task-2'],
+        tasks: {
+          'task-1': {
+            ...persistedTask(agentDef()),
+            createdByTaskId: 'kanban-agent-project-1',
+            coordinatorMessagesHeld: true,
+          },
+          'task-2': {
+            ...persistedTask(agentDef()),
+            id: 'task-2',
+            collapsed: true,
+            createdByTaskId: 'kanban-agent-project-1',
+            coordinatorMessagesHeld: true,
+          },
+        },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    for (const taskId of ['task-1', 'task-2']) {
+      expect(store.tasks[taskId].createdByTaskId).toBe('kanban-agent-project-1');
+      expect(store.tasks[taskId].coordinatorMessagesHeld).toBe(true);
+    }
+    await saveState();
+    const savedCall = [...mockInvoke.mock.calls]
+      .reverse()
+      .find(([channel]) => channel === IPC.SaveAppState);
+    const saved = JSON.parse(savedCall?.[1].json);
+    for (const taskId of ['task-1', 'task-2']) {
+      expect(saved.tasks[taskId].createdByTaskId).toBe('kanban-agent-project-1');
+      expect(saved.tasks[taskId].coordinatorMessagesHeld).toBe(true);
+    }
+  });
+
+  // Cleanup deletes an instruction file left blank once the rules are out, unless it was there before.
+  it('keeps whether the instruction file was there before the rules, for active and collapsed tasks', async () => {
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        taskOrder: ['task-1', 'task-3'],
+        collapsedTaskOrder: ['task-2'],
+        tasks: {
+          'task-1': { ...persistedTask(agentDef()), preambleFileExistedBefore: true },
+          'task-2': {
+            ...persistedTask(agentDef()),
+            id: 'task-2',
+            collapsed: true,
+            preambleFileExistedBefore: true,
+          },
+          'task-3': {
+            ...persistedTask(agentDef()),
+            id: 'task-3',
+            preambleFileExistedBefore: 'yes',
+          },
+        },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    expect(store.tasks['task-1'].preambleFileExistedBefore).toBe(true);
+    expect(store.tasks['task-2'].preambleFileExistedBefore).toBe(true);
+    expect(store.tasks['task-3'].preambleFileExistedBefore).toBeUndefined();
+    await saveState();
+    const saved = JSON.parse(
+      mockInvoke.mock.calls.findLast(([channel]) => channel === IPC.SaveAppState)?.[1].json,
+    );
+    expect(saved.tasks['task-1'].preambleFileExistedBefore).toBe(true);
+    expect(saved.tasks['task-2'].preambleFileExistedBefore).toBe(true);
+    expect(saved.tasks['task-3']).not.toHaveProperty('preambleFileExistedBefore');
+  });
+
   it.each([
     undefined,
     null,
@@ -1327,6 +1566,7 @@ describe('PR URL persistence', () => {
         lastPrompt: '',
         gitIsolation: 'worktree',
         prUrl: 'https://github.com/acme/app/pull/12',
+        cloudSessionId: 'session_abc',
       },
     });
     mockInvoke.mockResolvedValueOnce(undefined);
@@ -1335,6 +1575,7 @@ describe('PR URL persistence', () => {
 
     const saved = JSON.parse(mockInvoke.mock.calls[0][1].json);
     expect(saved.tasks['task-1'].prUrl).toBe('https://github.com/acme/app/pull/12');
+    expect(saved.tasks['task-1'].cloudSessionId).toBe('session_abc');
   });
 
   it('restores canvas tabs, turning a pre-tabs canvasPath into one tab', async () => {
@@ -1390,6 +1631,7 @@ describe('PR URL persistence', () => {
           'task-1': {
             ...persistedTask(def),
             prUrl: 'https://github.com/acme/app/pull/12',
+            cloudSessionId: 'session_abc',
           },
         },
         activeTaskId: 'task-1',
@@ -1400,6 +1642,27 @@ describe('PR URL persistence', () => {
     await loadState();
 
     expect(store.tasks['task-1'].prUrl).toBe('https://github.com/acme/app/pull/12');
+    expect(store.tasks['task-1'].cloudSessionId).toBe('session_abc');
+  });
+
+  it('drops a cloud session id that could be read as a CLI flag', async () => {
+    const def = agentDef();
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        lastProjectId: 'project-1',
+        lastAgentId: null,
+        taskOrder: ['task-1'],
+        collapsedTaskOrder: [],
+        tasks: { 'task-1': { ...persistedTask(def), cloudSessionId: '--dangerously' } },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+
+    await loadState();
+
+    expect(store.tasks['task-1'].cloudSessionId).toBeUndefined();
   });
 
   it('restores PR babysitting progress and repairs malformed values', async () => {
@@ -1441,6 +1704,35 @@ describe('PR URL persistence', () => {
     expect(store.tasks['task-3'].prBabysit).toBeUndefined();
     expect(store.tasks['task-1'].autoBabysatPrs).toEqual(['https://github.com/a/b/pull/1']);
     expect(store.tasks['task-2'].autoBabysatPrs).toBeUndefined();
+  });
+
+  it('restores PR babysitting on a collapsed task', async () => {
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        lastProjectId: 'project-1',
+        lastAgentId: null,
+        taskOrder: [],
+        collapsedTaskOrder: ['task-1'],
+        tasks: {
+          'task-1': {
+            ...persistedTask(agentDef()),
+            collapsed: true,
+            prBabysit: { attempts: 1, lastSentSha: 'abc' },
+            autoBabysatPrs: ['https://github.com/a/b/pull/1'],
+          },
+        },
+        activeTaskId: null,
+        sidebarVisible: true,
+      }),
+    );
+
+    await loadState();
+
+    expect(store.tasks['task-1'].collapsed).toBe(true);
+    expect(store.tasks['task-1'].prBabysit).toEqual({ attempts: 1, lastSentSha: 'abc' });
+    // Auto-babysitting must not start over on a PR it already looked after.
+    expect(store.tasks['task-1'].autoBabysatPrs).toEqual(['https://github.com/a/b/pull/1']);
   });
 });
 
@@ -3114,14 +3406,21 @@ describe('MCP orchestration policy persistence', () => {
       const saved = JSON.parse(stateJson(enabled));
       saved.projects[0].allowAgentTaskCreation = false;
       saved.projects[0].allowPeerAccess = true;
+      saved.projects[0].projectChat = { confirmTasks: true };
       mockInvoke.mockResolvedValueOnce(JSON.stringify(saved));
       await loadState();
       expect(store.mcpOrchestrationEnabled).toBe(enabled !== false);
       expect(store.projects[0]).not.toHaveProperty('allowAgentTaskCreation');
       expect(store.projects[0].allowPeerAccess).toBe(true);
+      // The whole policy, confirming Project chat's tasks included.
       expect(mockInvoke).toHaveBeenCalledWith(IPC.DelegationRequest, {
         action: 'projectPolicy',
-        policy: { projectId: 'project-1', projectName: 'Repo', allowPeerAccess: true },
+        policy: {
+          projectId: 'project-1',
+          projectName: 'Repo',
+          allowPeerAccess: true,
+          confirmTasks: true,
+        },
       });
       await saveState();
       const persisted = mockInvoke.mock.calls.find(([channel]) => channel === IPC.SaveAppState);

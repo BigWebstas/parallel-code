@@ -51,6 +51,7 @@ import {
   setTaskTerminalInputPendingFromQuestion,
 } from '../store/tasks';
 import { taskUsesAgentChat } from '../store/agent-chat';
+import { rememberFromPrompt } from '../store/memory';
 import { isLandedTaskState } from '../store/landing';
 import { processAutoFireTick } from './autofire-tick';
 import { ArrowUpIcon } from './icons';
@@ -927,7 +928,8 @@ export function PromptInput(props: PromptInputProps) {
       cleanupAutoSend = undefined;
     }
 
-    const val = text().trim();
+    const sentText = text();
+    const val = sentText.trim();
     if (!val && mode === 'auto') return;
     if (mode === 'manual') markTaskUserActivity(props.taskId);
     const initialPromptSnapshot = props.initialPrompt?.trim();
@@ -958,6 +960,8 @@ export function PromptInput(props: PromptInputProps) {
       // Snapshot tail before send for verification comparison.
       const preSendTail = getAgentOutputTail(props.agentId);
       await sendPrompt(taskId, agentId, val, { stopOnQuestion: true });
+      // Only what the user sends by hand: "remember that…" also saves a note.
+      if (mode === 'manual') void rememberFromPrompt(taskId, val);
 
       if (mode === 'auto') {
         cleanupAttempt?.();
@@ -1037,15 +1041,25 @@ export function PromptInput(props: PromptInputProps) {
         }).catch(() => {});
       }
       props.onSend?.(val);
-      setText('');
+      // The box stays editable while the prompt goes out: whatever was typed
+      // meanwhile is the next message, so only what was sent goes.
+      const current = untrack(text);
+      const left = current.startsWith(sentText)
+        ? current.slice(sentText.length).trimStart()
+        : current;
+      setText(left);
+      setTaskPromptDraftActive(props.taskId, hasUserPromptDraft());
       // A box shown only for a staged draft or a queued plan goes once it is
-      // sent, back to the terminal-only layout the user chose in Settings. The
+      // sent, back to the terminal-only layout the user chose in Settings,
+      // unless it holds the next message, which would vanish with it. The
       // reveal ends with the send whatever the setting, so turning the setting
       // off later hides this box too.
-      const wasRevealed = store.tasks[props.taskId]?.promptInputRevealed === true;
-      concealTaskPromptInput(props.taskId);
-      if (wasRevealed && !store.showPromptInput && isPanelFocused(props.taskId, 'prompt')) {
-        setTaskFocusedPanel(props.taskId, 'ai-terminal');
+      if (!left.trim()) {
+        const wasRevealed = store.tasks[props.taskId]?.promptInputRevealed === true;
+        concealTaskPromptInput(props.taskId);
+        if (wasRevealed && !store.showPromptInput && isPanelFocused(props.taskId, 'prompt')) {
+          setTaskFocusedPanel(props.taskId, 'ai-terminal');
+        }
       }
     } catch (e) {
       if (mode === 'auto') {
@@ -1136,7 +1150,8 @@ export function PromptInput(props: PromptInputProps) {
             setTaskPromptDraftActive(props.taskId, hasUserPromptDraft());
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            // Enter that confirms an IME conversion must not send the prompt.
+            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
               e.preventDefault();
               handleSend();
             }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IPC } from './channels.js';
 import {
+  ensurePlansDirectory,
   readPlanForWorktree,
   startPlanWatcher,
   stopAllPlanWatchers,
@@ -236,4 +237,50 @@ describe('stopPlanWatchersForPath', () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(send).not.toHaveBeenCalled();
   });
+});
+
+describe('ensurePlansDirectory', () => {
+  const settingsPath = () => path.join(worktreePath, '.claude', 'settings.local.json');
+
+  it('adds the plans directory and keeps the other settings', () => {
+    writeFile('.claude/settings.local.json', JSON.stringify({ permissions: { allow: ['x'] } }));
+    ensurePlansDirectory(worktreePath);
+    expect(JSON.parse(fs.readFileSync(settingsPath(), 'utf8'))).toEqual({
+      permissions: { allow: ['x'] },
+      plansDirectory: './.claude/plans',
+    });
+    expect(fs.statSync(path.join(worktreePath, '.claude', 'plans')).isDirectory()).toBe(true);
+  });
+
+  it.each(['{"permissions": {', '[]', 'null'])(
+    'leaves settings it cannot extend alone: %s',
+    (contents) => {
+      writeFile('.claude/settings.local.json', contents);
+      expect(() => ensurePlansDirectory(worktreePath)).not.toThrow();
+      expect(fs.readFileSync(settingsPath(), 'utf8')).toBe(contents);
+    },
+  );
+
+  // Creating symlinks on Windows needs Developer Mode or elevation.
+  it.skipIf(process.platform === 'win32')(
+    'never writes through a linked settings file or .claude directory',
+    () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-outside-'));
+      try {
+        const hostFile = path.join(outside, 'profile');
+        fs.writeFileSync(hostFile, 'keep');
+        fs.mkdirSync(path.join(worktreePath, '.claude'));
+        fs.symlinkSync(hostFile, settingsPath());
+        ensurePlansDirectory(worktreePath);
+        expect(fs.readFileSync(hostFile, 'utf8')).toBe('keep');
+
+        fs.rmSync(path.join(worktreePath, '.claude'), { recursive: true });
+        fs.symlinkSync(outside, path.join(worktreePath, '.claude'));
+        ensurePlansDirectory(worktreePath);
+        expect(fs.readdirSync(outside)).toEqual(['profile']);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
 });

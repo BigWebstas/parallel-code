@@ -22,11 +22,15 @@ describe('claudeProjectSlug', () => {
     expect(claudeProjectSlug('/home/u/www/marketing')).toBe('-home-u-www-marketing');
   });
 
-  it('flattens Windows drive letters, backslashes, and dots', () => {
-    expect(claudeProjectSlug('C:\\Users\\u\\parallel-code\\.worktrees\\task\\some-task')).toBe(
-      'C--Users-u-parallel-code--worktrees-task-some-task',
-    );
-    expect(claudeProjectSlug('C:/Users/u/marketing')).toBe('C--Users-u-marketing');
+  // Expected values come from the Agent SDK's own functions.
+  it('turns every other character into a dash, spaces and underscores too', () => {
+    expect(claudeProjectSlug('/Users/me/My Projects/app_v2')).toBe('-Users-me-My-Projects-app-v2');
+    expect(claudeProjectSlug('C:\\Users\\me\\proj')).toBe('C--Users-me-proj');
+  });
+
+  it('cuts a long name and ends it in a hash of the whole path', () => {
+    const cwd = `/home/u/${'deeply_nested/'.repeat(16)}repo`;
+    expect(claudeProjectSlug(cwd)).toBe(`-home-u-${'deeply-nested-'.repeat(13)}deeply-nes-r9cqk3`);
   });
 });
 

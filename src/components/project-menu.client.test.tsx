@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setStore, store } from '../store/core';
 import type { Project } from '../store/types';
+import { libraryView } from '../store/library-page';
 import { projectMenuItems } from './project-menu';
 
 vi.mock('../lib/ipc', () => ({ invoke: vi.fn(), fireAndForget: vi.fn() }));
@@ -15,15 +16,21 @@ beforeEach(() => {
   setStore('editorCommand', '');
   setStore('kanbanProjectId', null);
   setStore('githubIssuesProjectId', null);
+  setStore('libraryProjectId', null);
   setStore('showNewTaskPanel', false);
   setStore('newTaskPrefillPrompt', null);
 });
 
-it('offers a new task, the project views, its folder, settings and removal for a code project', () => {
+it('offers the overview, a new task, the project views, its folder, settings and removal for a code project', () => {
   expect(labels(code)).toEqual([
+    'Overview',
     'New task',
     'Plan board',
+    'Project chat',
     'GitHub issues',
+    'Library',
+    'Memory',
+    'Schedules',
     'Show in file manager',
     'Settings…',
     'Remove project…',
@@ -50,10 +57,23 @@ it('opens the chosen view and dialogs', () => {
   expect(store.githubIssuesProjectId).toBe('code');
   run('Plan board');
   expect(store.kanbanProjectId).toBe('code');
+  run('Overview');
+  expect(store.libraryProjectId).toBe('code');
+  expect(libraryView()).toBe('overview');
   run('Settings…');
   expect(dialogs.editSettings).toHaveBeenCalledWith(code);
   run('Remove project…');
   expect(dialogs.remove).toHaveBeenCalledWith('code');
+});
+
+it('opens Plan with Project chat, even after the user closed it there', () => {
+  setStore('projects', [{ ...code, projectChat: { closed: true } }]);
+  projectMenuItems(code, false, dialogs)
+    .find((item) => item.label === 'Project chat')
+    ?.run?.();
+  expect(store.kanbanProjectId).toBe('code');
+  expect(store.boardView).toBe(true);
+  expect(store.projects[0].projectChat).toBeUndefined();
 });
 
 it('opens a blank new-task form for the project', () => {

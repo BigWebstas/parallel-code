@@ -24,6 +24,7 @@ import {
   showNotification,
   retryTeleportInRepo,
   toggleAITerminalLayout,
+  runsInDocker,
 } from '../store/store';
 import { markDirty, redrawAllTerminals } from '../lib/terminalFitManager';
 import { forgetAgentOutput, isAgentAskingQuestion, isAgentSettled } from '../store/taskStatus';
@@ -974,13 +975,7 @@ function AgentTerminalPane(props: {
                     )}
                     cwd={props.task.worktreePath}
                     envFile={store.agentEnvFiles[a().def.id]}
-                    dockerMode={
-                      props.task.dockerMode ||
-                      Boolean(
-                        props.task.coordinatedBy &&
-                        store.tasks[props.task.coordinatedBy]?.dockerMode,
-                      )
-                    }
+                    dockerMode={runsInDocker(props.task)}
                     dockerImage={
                       props.task.dockerMode
                         ? props.task.dockerImage

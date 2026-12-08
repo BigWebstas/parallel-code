@@ -1,7 +1,7 @@
 import { render } from 'solid-js/web';
 import { Show, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RequestCard } from './RequestCard';
+import { RequestCard, focusRequestCard } from './RequestCard';
 import type { ChatRequest } from '../../../electron/shared/agent-chat-types';
 
 let host: HTMLDivElement;
@@ -172,6 +172,50 @@ describe('approval card keyboard handling', () => {
     await act(() => (document.activeElement as HTMLButtonElement).click());
     expect(respond).toHaveBeenCalledWith(approval(), 'accept', {});
     expect(onResolved).toHaveBeenCalled();
+  });
+
+  it('ignores a Space meant for the composer on the choice it focused itself', async () => {
+    composer.focus();
+    await show(approval());
+    const space = (type: 'keydown' | 'keyup') => {
+      const event = new KeyboardEvent(type, { key: ' ', bubbles: true, cancelable: true });
+      document.activeElement?.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    // The user started typing a message as the card arrived: no click may follow.
+    expect(space('keydown')).toBe(true);
+    expect(space('keyup')).toBe(true);
+    // Once the user moves through the choices, Space works as on any button.
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+    );
+    expect(focused()).toBe('Decline');
+    expect(space('keydown')).toBe(false);
+  });
+
+  it('ignores a stray Space on a choice the chat view focused, too', async () => {
+    // Switching to the task hands the keyboard to its pending request.
+    await show(approval(), false);
+    composer.focus();
+    expect(focusRequestCard(container.querySelector('.chat-request'))).toBe(true);
+    expect(focused()).toBe('Allow once');
+    const event = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    document.activeElement?.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    // Leaving the card ends it: a later visit by Tab is the user's own.
+    composer.focus();
+    button('Allow once')?.focus();
+    const later = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    document.activeElement?.dispatchEvent(later);
+    expect(later.defaultPrevented).toBe(false);
+  });
+
+  it('lets Space press a choice the user tabbed to', async () => {
+    await show(approval(), false);
+    button('Decline')?.focus();
+    const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    document.activeElement?.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
   });
 
   it('opens on Decline when the agent forbids a one-keystroke approval', async () => {

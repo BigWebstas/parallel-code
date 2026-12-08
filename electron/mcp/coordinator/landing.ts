@@ -5,6 +5,7 @@
 
 import { getMainBranch, mergeTask as gitMergeTask, rebaseTask } from '../../ipc/git.js';
 import { buildVerifyEnv, verificationRunner } from '../../ipc/verify.js';
+import { getAgentContainerName } from '../../ipc/pty.js';
 import { pendingVerificationRun } from '../../shared/verification-run.js';
 import type { VerificationRun } from '../../ipc/shared-types.js';
 import { IPC } from '../../ipc/channels.js';
@@ -141,9 +142,20 @@ export class CoordinatorLanding {
     task: CoordinatedTask,
     assertAllowed: () => void,
   ): Promise<void> {
-    const command = this.host.coordinators.get(task.coordinatorTaskId)?.verifyCommand;
+    const coordinator = this.host.coordinators.get(task.coordinatorTaskId);
+    const command = coordinator?.verifyCommand;
     const worktreePath = task.worktreePath;
     if (!command || !worktreePath) return;
+    // A Docker child writes its own worktree, `package.json` scripts included, so
+    // the check runs in the child's container: on the host it would let the child out.
+    const container = coordinator?.dockerContainerName
+      ? (getAgentContainerName(task.agentId) ?? null)
+      : undefined;
+    if (container === null) {
+      const reason = `\`${command}\` runs in this task's Docker container, which is not running. Restart the task's agent and land again, or verify and merge it from the desktop.`;
+      this.escalateLanding(task, 'landing_escalated', reason);
+      throw new Error(reason);
+    }
     // The merge replays the task onto its base, so a pass on the branch alone
     // says nothing about what lands. Verify the rebased branch instead; the
     // merge's own rebase is then a no-op and fast-forwards to the checked HEAD.
@@ -152,8 +164,12 @@ export class CoordinatorLanding {
     const baseBranch = task.baseBranch ?? (await getMainBranch(task.projectRoot));
     for (let attempt = 1; attempt <= LANDING_VERIFY_ATTEMPTS; attempt++) {
       assertAllowed();
-      await this.escalateOnError(task, () => rebaseTask(worktreePath, baseBranch));
-      await this.runLandingVerification(task, worktreePath, command);
+      // A task that merged its base before keeps those merge commits: the base is
+      // merged in again rather than rebased onto, which would drop them.
+      await this.escalateOnError(task, () =>
+        rebaseTask(worktreePath, baseBranch, { mergeIfMerged: true }),
+      );
+      await this.runLandingVerification(task, worktreePath, command, container);
       const settled = await this.escalateOnError(task, () =>
         containsBranch(worktreePath, baseBranch),
       );
@@ -181,6 +197,7 @@ export class CoordinatorLanding {
     task: CoordinatedTask,
     worktreePath: string,
     command: string,
+    container: string | undefined,
   ): Promise<void> {
     const pending = pendingVerificationRun(command);
     this.syncVerificationRun(task, pending);
@@ -189,6 +206,7 @@ export class CoordinatorLanding {
         key: task.id,
         worktreePath,
         command,
+        container,
         env: buildVerifyEnv({ taskId: task.id, branchName: task.branchName, worktreePath }),
       })
       // A rejected start means the runner could not even spawn. Report it as an

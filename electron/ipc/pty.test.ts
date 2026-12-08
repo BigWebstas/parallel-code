@@ -24,6 +24,11 @@ const {
   });
 
   const mockExecFile = vi.fn();
+  // Answers like a command that printed nothing; tests script other replies.
+  mockExecFile.mockImplementation((...args: unknown[]) => {
+    const callback = args[args.length - 1];
+    if (typeof callback === 'function') callback(null, '', '');
+  });
   const mockChildProcessSpawn = vi.fn(() => ({
     stdout: { on: vi.fn() },
     stderr: { on: vi.fn() },

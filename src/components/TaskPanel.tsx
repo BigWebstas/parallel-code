@@ -35,6 +35,7 @@ import {
   setDocTourCards,
   setAgentTourFocus,
   isTaskPromptInputShown,
+  runsInDocker,
 } from '../store/store';
 import { markFeatureHintSeen } from '../store/onboarding';
 import { useFocusRegistration } from '../lib/focus-registration';
@@ -59,6 +60,7 @@ import { TaskTitleBar } from './TaskTitleBar';
 import { TaskBranchInfoBar } from './TaskBranchInfoBar';
 import { TaskAttentionBadges, TaskRoutineBadges } from './TaskHeaderBadges';
 import { TaskBranchAdoptionBanner } from './TaskBranchAdoptionBanner';
+import { ConsultStrip } from './ConsultStrip';
 import { TaskSuperProductivityBanner } from './TaskSuperProductivityBanner';
 import { TaskSuggestionCards } from './TaskSuggestionCards';
 import { VisualizationOfferCard } from './VisualizationOfferCard';
@@ -1324,6 +1326,7 @@ function TaskPanelBody(props: TaskPanelProps) {
         }
       />
       <TaskBranchAdoptionBanner task={props.task} />
+      <ConsultStrip taskId={props.task.id} />
       <TaskSuperProductivityBanner taskId={props.task.id} />
       <div style={{ flex: '1', 'min-height': '0' }}>
         <ResizablePanel
@@ -1431,7 +1434,12 @@ function TaskPanelBody(props: TaskPanelProps) {
             setSelectedCommit(selection);
           }}
           gitIsolation={props.task.gitIsolation}
-          findingProvider={devQualityFindingProvider ?? eslintQualityFindingProvider}
+          findingProvider={
+            devQualityFindingProvider ??
+            // Linting runs the worktree's ESLint and its config on the host. A Docker
+            // task's agent writes both, so like its checks this never runs unasked.
+            (runsInDocker(props.task) ? undefined : eslintQualityFindingProvider)
+          }
         />
       </Show>
       <EditProjectDialog
