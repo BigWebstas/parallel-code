@@ -1,3 +1,4 @@
+import { CONSULT_LIMITS } from '../shared/consult.js';
 import { spawn, type ChildProcess } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
@@ -5,6 +6,7 @@ import { join } from 'path';
 import type { BrowserWindow } from 'electron';
 import { validateCommand, ENV_BLOCK_LIST } from './pty.js';
 import { loadEnvFile } from './env-file.js';
+import { utf8Text } from './utf8-text.js';
 import { projectAgentEnv } from './project-env.js';
 import { warn as logWarn } from '../log.js';
 import { defaultCodexEffort, defaultCodexModel, listCodexModels } from './codex-models.js';
@@ -17,6 +19,7 @@ import {
   askCodePromptLimit,
   askCodeSystemPrompt,
   askCodeTimeoutMs,
+  CONSULT_TIMEOUT_MS,
   isStructuredPurpose,
   readsWorktree,
   type AskCodePurpose,
@@ -56,6 +59,45 @@ const activeRequests = new RequestRegistry<ChildProcess>({
   maxConcurrent: ASK_CODE_MAX_CONCURRENT,
   timeoutMs: ASK_CODE_TIMEOUT_MS,
 });
+
+/** Agent consults get their own slots, so running ones never starve tours and reviews. */
+const consultRequests = new RequestRegistry<ChildProcess>({
+  maxConcurrent: CONSULT_LIMITS.runningTotal,
+  timeoutMs: CONSULT_TIMEOUT_MS,
+});
+
+/** One consult run: another agent's question, answered read-only in the caller's worktree. */
+export interface ConsultRun {
+  requestId: string;
+  prompt: string;
+  cwd: string;
+  provider: 'claude' | 'codex';
+  envFile?: string;
+  projectId?: string;
+}
+
+/**
+ * Runs a consult with the same CLI launch as a review, but with the CLI's own default
+ * model, a consult's deadline, and no saved session (a saved Codex session would be the
+ * one the user's next Codex pane resumes). `send` gets the ask-code channel messages.
+ */
+export function runConsult(run: ConsultRun, send: (msg: unknown) => void): void {
+  const args: AskCodeRequest = { ...run, channelId: '', purpose: 'consult' };
+  assertPromptWithinLimit(run.prompt, askCodePromptLimit('consult'));
+  assertCanStart(consultRequests, run.requestId);
+  consultRequests.cancel(run.requestId);
+  if (run.provider === 'codex') askAboutCodeCodex(args, send, consultRequests);
+  else askAboutCodeClaude(args, send, consultRequests);
+}
+
+export function cancelConsult(requestId: string): void {
+  consultRequests.cancel(requestId);
+}
+
+/** The app is quitting; a consult may run for minutes and must not outlive it. */
+export function cancelAllConsults(): void {
+  consultRequests.cancelAll();
+}
 
 /**
  * The environment an ask-code CLI runs in. It is the same CLI an agent
@@ -130,7 +172,7 @@ function reviewLogin(env: Record<string, string>): { args: string[]; env: Record
 }
 
 export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
-  const { requestId, channelId, prompt, cwd, provider, envFile } = args;
+  const { requestId, channelId, prompt, provider } = args;
 
   // Route to MiniMax backend when configured
   if (provider === 'minimax') {
@@ -142,8 +184,6 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
     return;
   }
 
-  // Structured purposes (tours) pipe their prompt over stdin and answer with JSON.
-  const isStructured = isStructuredPurpose(args.purpose);
   assertPromptWithinLimit(prompt, askCodePromptLimit(args.purpose));
   assertCanStart(activeRequests, requestId);
 
@@ -155,10 +195,21 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
   };
 
   if (provider === 'codex') {
-    askAboutCodeCodex(args, sendToChannel);
+    askAboutCodeCodex(args, sendToChannel, activeRequests);
     return;
   }
+  askAboutCodeClaude(args, sendToChannel, activeRequests);
+}
 
+function askAboutCodeClaude(
+  args: AskCodeRequest,
+  send: (msg: unknown) => void,
+  registry: RequestRegistry<ChildProcess>,
+): void {
+  const { requestId, prompt, cwd, envFile } = args;
+  const isStructured = isStructuredPurpose(args.purpose);
+  // Structured purposes (tours) pipe their prompt over stdin and answer with JSON.
+  const consult = args.purpose === 'consult';
   validateCommand('claude');
   const baseEnv = askCodeEnv(envFile, args.projectId);
   const reads = readsWorktree(args.purpose);
@@ -171,11 +222,16 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
       ...(isStructured ? [] : [prompt]),
       '--output-format',
       'text',
-      '--model',
-      args.model ?? ASK_CODE_MODELS.claude,
-      // Named even when none is chosen, so the level shown is the one that runs.
-      '--effort',
-      args.effort || ASK_CODE_CLAUDE_EFFORT,
+      // A consult runs the model the user's own Claude sessions use; there is no level to show.
+      ...(consult
+        ? []
+        : [
+            '--model',
+            args.model ?? ASK_CODE_MODELS.claude,
+            // Named even when none is chosen, so the level shown is the one that runs.
+            '--effort',
+            args.effort || ASK_CODE_CLAUDE_EFFORT,
+          ]),
       // Empty string disables all tool usage for quick Q&A responses. A review
       // reads callers and tests outside the diff, and a code check the files a
       // document describes, so they may read but not run or change anything.
@@ -198,13 +254,12 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
       cwd,
       env: login.env,
       stdio: [isStructured ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: consult,
     },
   );
 
-  const send = sendToChannel;
-
   const session = AskCodeSession.start(
-    activeRequests,
+    registry,
     requestId,
     proc,
     send,
@@ -212,13 +267,15 @@ export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
     askCodeTimeoutMs(args.purpose),
   );
 
-  proc.stdout?.on('data', (chunk: Buffer) => {
-    send({ type: 'chunk', text: chunk.toString('utf8') });
-  });
+  proc.stdout?.on(
+    'data',
+    utf8Text((text) => send({ type: 'chunk', text })),
+  );
 
-  proc.stderr?.on('data', (chunk: Buffer) => {
-    send({ type: 'error', text: chunk.toString('utf8') });
-  });
+  proc.stderr?.on(
+    'data',
+    utf8Text((text) => send({ type: 'error', text })),
+  );
 
   proc.on('close', (code) => {
     session.cleanup();
@@ -258,18 +315,39 @@ type ChannelMessage = { type: 'chunk' | 'error'; text: string };
  */
 class CodexJsonl {
   private partial = '';
+  private lastMessage = '';
+
+  /**
+   * `finalOnly` holds agent messages back and answers with the last one on close: over a
+   * long run Codex writes progress notes ("I'll read the tests first") as messages of
+   * their own, and only the final one answers the question, as `--output-last-message`.
+   */
+  constructor(private readonly finalOnly = false) {}
 
   push(chunk: string): ChannelMessage[] {
     const lines = (this.partial + chunk).split('\n');
     this.partial = lines.pop() ?? '';
-    return lines.flatMap((line) => this.event(line));
+    return lines.flatMap((line) => this.hold(this.event(line)));
   }
 
   /** The last line of output has no trailing newline, so it is parsed on close. */
   flush(): ChannelMessage[] {
     const rest = this.partial;
     this.partial = '';
-    return this.event(rest);
+    const messages = this.hold(this.event(rest));
+    if (!this.lastMessage) return messages;
+    const last: ChannelMessage = { type: 'chunk', text: this.lastMessage };
+    this.lastMessage = '';
+    return [...messages, last];
+  }
+
+  private hold(messages: ChannelMessage[]): ChannelMessage[] {
+    if (!this.finalOnly) return messages;
+    return messages.filter((message) => {
+      if (message.type !== 'chunk') return true;
+      this.lastMessage = message.text;
+      return false;
+    });
   }
 
   private event(line: string): ChannelMessage[] {
@@ -307,17 +385,25 @@ function asText(value: unknown): string {
  * read-only sandbox is the ceiling here — drop the tool itself once the CLI
  * supports it.
  */
-function askAboutCodeCodex(args: AskCodeRequest, send: (msg: unknown) => void): void {
+function askAboutCodeCodex(
+  args: AskCodeRequest,
+  send: (msg: unknown) => void,
+  registry: RequestRegistry<ChildProcess>,
+): void {
   validateCommand('codex');
+  const consult = args.purpose === 'consult';
   // Named even when the reader picked none, so the model shown is the one that runs.
-  const listed = listCodexModels();
-  const model = args.model || defaultCodexModel(listed);
-  const effort = args.effort || defaultCodexEffort(model, listed);
+  // A consult runs the model the user's own Codex sessions use.
+  const listed = consult ? [] : listCodexModels();
+  const model = consult ? '' : args.model || defaultCodexModel(listed);
+  const effort = consult ? '' : args.effort || defaultCodexEffort(model, listed);
   const proc = spawn(
     'codex',
     [
       'exec',
       '--json',
+      // Codex panes resume the folder's latest session; a consult's must not become it.
+      ...(consult ? ['--ephemeral'] : []),
       '--sandbox',
       'read-only',
       '--skip-git-repo-check',
@@ -334,26 +420,31 @@ function askAboutCodeCodex(args: AskCodeRequest, send: (msg: unknown) => void): 
       cwd: args.cwd,
       env: askCodeEnv(args.envFile, args.projectId),
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: consult,
     },
   );
 
   const session = AskCodeSession.start(
-    activeRequests,
+    registry,
     args.requestId,
     proc,
     send,
     (request) => request.kill('SIGTERM'),
     askCodeTimeoutMs(args.purpose),
   );
-  const parser = new CodexJsonl();
+  const parser = new CodexJsonl(consult);
 
-  proc.stdout?.on('data', (chunk: Buffer) => {
-    for (const message of parser.push(chunk.toString('utf8'))) send(message);
-  });
+  proc.stdout?.on(
+    'data',
+    utf8Text((text) => {
+      for (const message of parser.push(text)) send(message);
+    }),
+  );
 
-  proc.stderr?.on('data', (chunk: Buffer) => {
-    send({ type: 'error', text: chunk.toString('utf8') });
-  });
+  proc.stderr?.on(
+    'data',
+    utf8Text((text) => send({ type: 'error', text })),
+  );
 
   proc.on('close', (code) => {
     for (const message of parser.flush()) send(message);

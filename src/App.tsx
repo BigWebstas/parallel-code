@@ -1,5 +1,7 @@
 import { GitHubIssuesPage } from './components/GitHubIssuesPage';
+import { LibraryPage } from './components/LibraryPage';
 import { KanbanPage } from './components/KanbanPage';
+import { ProjectChatHost } from './components/ProjectChatHost';
 import { TaskBoard } from './components/TaskBoard';
 import { openBesideBoard } from './components/board/TaskStatus';
 import { navigateBoard, navigateBoardTask } from './components/task-board-keys';
@@ -114,6 +116,10 @@ import {
   triggerAction,
 } from './store/store';
 import { toggleGitHubIssues } from './store/github-issues-target';
+import { toggleProjectChat } from './store/project-chat';
+import { startProjectChatOutbox } from './store/project-chat-send';
+import { startProjectChatReports } from './store/project-chat-reports';
+import { startProjectChatKeeper } from './store/project-chat-host';
 import { isGitHubUrl } from './lib/github-url';
 import { isClaudeSessionUrl } from './lib/claude-session-url';
 import { withLinkScheme } from './lib/dropped-link';
@@ -172,6 +178,7 @@ import { startAutoBabysitWatcher } from './store/pr-auto-babysit';
 import { restartApp, startUpdateSubscription } from './store/updates';
 import { isStaleBuildError } from './lib/stale-build';
 import { startRemoteTaskHandlers } from './store/remoteTaskHandler';
+import { startScheduleRunner } from './store/schedules';
 import { startRemoteStatusSync } from './store/remoteStatusSync';
 import { startAgentHookStatusListener } from './store/agentHookStatus';
 import { startAgentBackgroundWorkListener } from './store/agent-background-work';
@@ -680,12 +687,16 @@ function App() {
     const stopBackgroundTaskWatcher = startBackgroundTaskWatcher();
     const stopTurnWatcher = startTurnWatcher();
     const stopKanbanAutomation = startKanbanAutomation();
+    const stopProjectChatOutbox = startProjectChatOutbox();
+    const stopProjectChatReports = startProjectChatReports();
+    const stopProjectChatKeeper = startProjectChatKeeper();
     const stopPrChecksSubscription = startPrChecksSubscription();
     const stopPrBabysitWatcher = startPrBabysitWatcher();
     const stopAutoBabysitWatcher = startAutoBabysitWatcher();
     const stopUpdateSubscription = startUpdateSubscription();
     const stopRemoteTaskHandlers = startRemoteTaskHandlers();
     const stopRemoteStatusSync = startRemoteStatusSync();
+    const stopScheduleRunner = startScheduleRunner();
 
     const handlePaste = (e: ClipboardEvent) => {
       if (store.showNewTaskPanel || store.showHelpDialog || store.showSettingsDialog) return;
@@ -839,6 +850,7 @@ function App() {
       },
       toggleBoardView: () => withViewTransition(toggleBoardView),
       toggleGitHubIssues: () => toggleGitHubIssues(),
+      toggleProjectChat: () => toggleProjectChat(),
       openNextAttentionTask: (e) => cycleForward(e),
       openPreviousTask: () => cycleBack(),
       switchDocument: () => {
@@ -951,12 +963,16 @@ function App() {
       stopBackgroundTaskWatcher();
       stopTurnWatcher();
       stopKanbanAutomation();
+      stopProjectChatOutbox();
+      stopProjectChatReports();
+      stopProjectChatKeeper();
       stopPrChecksSubscription();
       stopPrBabysitWatcher();
       stopAutoBabysitWatcher();
       stopUpdateSubscription();
       stopRemoteTaskHandlers();
       stopRemoteStatusSync();
+      stopScheduleRunner();
       stopAgentHookStatusListener();
       stopAgentBackgroundWorkListener();
       stopBackgroundChecks();
@@ -1121,6 +1137,8 @@ function App() {
         <Show when={welcome()}>
           <WelcomeScreen />
         </Show>
+        {/* Renders Project chat into Plan's pane, or off screen while kept running. */}
+        <ProjectChatHost />
         {/* Hidden rather than unmounted, so startup sees the workspace it always has. */}
         <main
           style={{ flex: '1', display: bare() ? 'none' : 'flex', overflow: 'hidden' }}
@@ -1162,6 +1180,7 @@ function App() {
             <TilingLayout />
           </div>
           <GitHubIssuesPage />
+          <LibraryPage />
         </main>
         <Show when={!bare()}>
           <UsageStatusBar />

@@ -4,7 +4,8 @@ import type { AppStore, KanbanNewTaskSource, SpNewTaskSource } from '../store/ty
 import { linkNewTaskToSp } from '../store/superProductivityOpen';
 import { linkNewTaskToKanbanCard } from '../store/kanban';
 import { removeTaskIdea } from '../store/ideas';
-import { holdTaskSuggestion, markTaskSuggestionStarted } from '../store/task-suggestions';
+import { holdTaskSuggestion } from '../store/task-suggestions';
+import { markSuggestionStarted, proposalCreatorFor } from '../store/task-proposals';
 import { nameTaskWithModel } from '../store/model-task-name';
 import { activeFeatureHint, markFeatureHintSeen } from '../store/onboarding';
 import { createTaskInBackground, registerOpenDraft } from '../store/task-creation';
@@ -1116,6 +1117,8 @@ export function NewTaskPanel(props: NewTaskPanelProps) {
         maxConcurrentTasks: orchestrationEnabled()
           ? clampCoordinatorConcurrentTasks(maxConcurrentTasks())
           : undefined,
+        // A Project chat proposal, edited first: Project chat follows the task as if it started it.
+        createdByTaskId: proposalCreatorFor(suggestionSource(), projectId),
       };
       const source = spSource();
       const card = kanbanSource();
@@ -1140,8 +1143,7 @@ export function NewTaskPanel(props: NewTaskPanelProps) {
           if (source) linkNewTaskToSp(taskId, source, projectId, spNotes());
           if (card) void linkNewTaskToKanbanCard(taskId, card, projectId);
           if (idea) removeTaskIdea(idea);
-          if (suggestion)
-            markTaskSuggestionStarted(suggestion.taskId, suggestion.suggestionId, taskId);
+          if (suggestion) markSuggestionStarted(suggestion.taskId, suggestion.suggestionId, taskId);
           if (!manualName && p) void nameTaskWithModel(taskId, p);
           // A prefill decided the link itself (null = deliberately none).
           const root = getProjectPath(projectId);
@@ -1239,7 +1241,8 @@ export function NewTaskPanel(props: NewTaskPanelProps) {
   createEffect(() => {
     if (!props.open) return;
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || topDialog() || !panelRef?.contains(e.target as Node)) return;
+      if (e.key !== 'Escape' || e.isComposing) return;
+      if (topDialog() || !panelRef?.contains(e.target as Node)) return;
       e.stopImmediatePropagation();
       requestClose();
     };
