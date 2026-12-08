@@ -1,17 +1,21 @@
 name: Fork release
 
-# When the version in package.json changes on main, rebuild the fork's three
+# When the version in package.json changes on `windows`, build the fork's
 # installables from their own branches and publish them as one release:
-#   Windows installer -> `windows`
-#   Linux AppImage    -> `fork/extras`
-#   Android APK       -> `android-native`
-# Merge main into those branches before bumping, or the release carries their
-# older code (the release notes list the commit each file was built from).
+#   Windows installer and standalone exe -> `windows`
+#   Linux AppImage                       -> `fork/extras`
+#   Android debug APK                    -> `android-native`
+# `main` mirrors upstream and carries no fork workflows, so a version bump
+# reaches this workflow when upstream's bump is merged into `windows`. Merge
+# `main` into `fork/extras` and `android-native` and push them first, and push
+# `windows` last: the release builds each branch as it stands then (the release
+# notes list the commit each file was built from).
 # The release is tagged `fork-v<version>` and skipped when that tag exists.
-# The manual run publishes whatever version main has now, if it has no release.
+# The manual run publishes whatever version `windows` has now, if it has no
+# release.
 on:
   push:
-    branches: [main]
+    branches: [windows]
     paths: [package.json]
   workflow_dispatch:
 
@@ -78,16 +82,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
-          MAIN_SHA: ${{ github.sha }}
+          WINDOWS_SHA: ${{ github.sha }}
         run: |
           tag="fork-v$VERSION"
-          notes="Built by CI from the fork's branches for version $VERSION on main ($MAIN_SHA). The Android APK is a debug build."
+          notes="Built by CI from the fork's branches for version $VERSION. The Windows build ships an installer and a standalone exe. The Android APK is a debug build and no build is signed or notarized."
           for branch in windows fork/extras android-native; do
             sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
             notes="$notes"$'\n'"- \`$branch\` at $sha"
           done
           gh release create "$tag" artifacts/*/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$MAIN_SHA" \
+            --target "$WINDOWS_SHA" \
             --title "Parallel Code $VERSION (fork build)" \
             --notes "$notes"
