@@ -2,7 +2,10 @@
 // these cover the request/response actions: pairing, task creation, task
 // notes, and the subscription usage meters.
 
-import type { RemoteCloudHandoff } from '../../electron/remote/protocol';
+import type {
+  RemoteCloudHandoff,
+  RemoteProjectChatSendResult,
+} from '../../electron/remote/protocol';
 import { getToken, getPairedToken } from './auth';
 import type { UsageProvider, UsageState } from '../../electron/ipc/shared-types';
 
@@ -103,6 +106,23 @@ export async function createTask(input: {
     token,
   });
   return r.taskId;
+}
+
+/**
+ * Hand a message to a project's Project chat, which the desktop sends when
+ * Project chat can take it. Requires a paired token.
+ */
+export function sendProjectChatMessage(
+  projectId: string,
+  text: string,
+): Promise<RemoteProjectChatSendResult> {
+  const token = getPairedToken();
+  if (!token) throw new ApiError('Not paired', 401);
+  return request<RemoteProjectChatSendResult>('/api/mobile/project-chat', {
+    method: 'POST',
+    body: { projectId, text },
+    token,
+  });
 }
 
 /** Fetch the notes for a task. Works with the base connection token. */
@@ -272,7 +292,7 @@ export function fetchCloudHandoff(taskId: string): Promise<RemoteCloudHandoff> {
 /** Push the branch when asked, then start the cloud session on the desktop. Paired only. */
 export async function startCloudHandoff(
   taskId: string,
-  options: { prompt: string; push: boolean },
+  options: { prompt: string; push: boolean; commit: boolean },
 ): Promise<void> {
   const token = getPairedToken();
   if (!token) throw new ApiError('Not paired', 401);

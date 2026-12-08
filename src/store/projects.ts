@@ -6,6 +6,7 @@ import { invoke } from '../lib/ipc';
 import { IPC } from '../../electron/ipc/channels';
 import { store, setStore } from './core';
 import type { Project, Task } from './types';
+import type { ProjectDelegationPolicy } from '../../electron/shared/delegation-types';
 import { normalizeBranchPattern } from '../../electron/shared/branch-name';
 import { sanitizeProjectIcon } from '../lib/project-icon';
 import { projectHiddenAgentTaskIds } from '../documents/task-id';
@@ -17,6 +18,7 @@ import { clearAgentActivity } from './taskStatus';
 import { assignFreshSessionId } from './session-ids';
 import { forgetAgentPrompts } from '../lib/prompt-history';
 import { delegationRequest, registerTaskAuthority } from './delegation';
+import { reattachLibrary } from './library-page';
 
 // Pastels, plus one deeper blue so two blue projects stay distinguishable.
 export const PROJECT_COLORS = [
@@ -63,6 +65,8 @@ export function addProject(name: string, path: string, isGitRepo?: boolean): str
     action: 'projectPolicy',
     policy: { projectId: id, projectName: name, allowPeerAccess: false },
   }).catch((error: unknown) => console.warn('Could not send the new project name:', error));
+  // A Library kept when an earlier copy of this project was removed comes back.
+  reattachLibrary(id, path);
   return id;
 }
 
@@ -127,9 +131,13 @@ function forgetBlockEditsLeftBy(projectId: string, root: string): void {
 }
 
 export function removeProject(projectId: string): void {
-  // Guard: skip removal if any tasks still reference this project
+  // Guard: skip removal if any tasks still reference this project. One marked
+  // removing has closed and only waits for its exit animation to leave the store.
   const allTaskIds = [...store.taskOrder, ...store.collapsedTaskOrder];
-  const hasLinkedTasks = allTaskIds.some((tid) => store.tasks[tid]?.projectId === projectId);
+  const hasLinkedTasks = allTaskIds.some((tid) => {
+    const task = store.tasks[tid];
+    return task?.projectId === projectId && task.closingStatus !== 'removing';
+  });
   if (hasLinkedTasks) {
     console.warn(
       'removeProject: skipped — tasks still reference this project. Use removeProjectWithTasks.',
@@ -154,6 +162,7 @@ export function removeProject(projectId: string): void {
       delete s.missingProjectIds[projectId];
       // A stale id would keep task shortcuts disabled with no page shown.
       if (s.githubIssuesProjectId === projectId) s.githubIssuesProjectId = null;
+      if (s.libraryProjectId === projectId) s.libraryProjectId = null;
       if (s.kanbanProjectId === projectId) s.kanbanProjectId = null;
       // An idea outlives its project: it stays, belonging to none.
       for (const idea of s.taskIdeas) if (idea.projectId === projectId) idea.projectId = null;
@@ -305,18 +314,21 @@ export async function syncProjectAgentEnv(
   }
 }
 
-/** Hands the project's teardown script and saved worktree includes to the
- *  main process, which creates and closes coordinator sub-tasks without asking
- *  the renderer. A missing project clears them. Never rejects. */
+/** Hands the project's teardown script, saved worktree includes and memory
+ *  setting to the main process, which creates and closes coordinator sub-tasks
+ *  without asking the renderer. A missing project clears them. Never rejects. */
 export async function syncProjectWorktreeSettings(
   projectId: string,
-  project: Pick<Project, 'worktreeTeardownScript' | 'worktreeIncludes'> | undefined,
+  project:
+    | Pick<Project, 'worktreeTeardownScript' | 'worktreeIncludes' | 'memoryInPrompts'>
+    | undefined,
 ): Promise<void> {
   try {
     await invoke(IPC.SetProjectWorktreeSettings, {
       projectId,
       teardownScript: project?.worktreeTeardownScript,
       includes: project?.worktreeIncludes,
+      ...(project?.memoryInPrompts === false && { memoryInPrompts: false }),
     });
   } catch (error) {
     console.warn('Could not apply project worktree settings:', String(error));
@@ -429,7 +441,11 @@ export async function relinkProject(projectId: string): Promise<boolean> {
   if (moved.length) {
     // Unmount before stopping old PTYs; an attached process cannot change cwd.
     if (store.activeDocumentProjectId === projectId) setStore('activeDocumentProjectId', null);
-    if (store.githubIssuesProjectId === projectId || store.kanbanProjectId === projectId) {
+    if (
+      store.githubIssuesProjectId === projectId ||
+      store.libraryProjectId === projectId ||
+      store.kanbanProjectId === projectId
+    ) {
       closeProjectPages();
     }
     await Promise.all(
@@ -472,11 +488,13 @@ export async function relinkProject(projectId: string): Promise<boolean> {
   );
 
   if (exists) {
-    setStore('missingProjectIds', (prev: Record<string, true>) => {
-      const next = { ...prev };
-      delete next[projectId];
-      return next;
-    });
+    // A returned copy would be merged into the old object, keeping the key.
+    setStore(
+      'missingProjectIds',
+      produce((missing) => {
+        delete missing[projectId];
+      }),
+    );
   }
   return exists;
 }
@@ -491,15 +509,30 @@ export function isPlannableProject(projectId: string | null): boolean {
   return !!project && !isDocumentProject(project) && !isProjectMissing(project.id);
 }
 
+/**
+ * What the main process enforces for a project's agents. A push replaces the
+ * whole policy there, so every push sends all of it.
+ */
+export function delegationPolicy(project: Project): ProjectDelegationPolicy {
+  return {
+    projectId: project.id,
+    projectName: project.name,
+    allowPeerAccess: project.allowPeerAccess === true,
+    confirmTasks: project.projectChat?.confirmTasks === true,
+  };
+}
+
 /** Peer permission changes take effect in the main process before the UI reports success. */
 export async function updateProjectCoordination(
   projectId: string,
   allowPeerAccess: boolean,
 ): Promise<void> {
-  const projectName = store.projects.find((p) => p.id === projectId)?.name ?? projectId;
+  const project = store.projects.find((p) => p.id === projectId);
   await delegationRequest({
     action: 'projectPolicy',
-    policy: { projectId, projectName, allowPeerAccess },
+    policy: project
+      ? { ...delegationPolicy(project), allowPeerAccess }
+      : { projectId, projectName: projectId, allowPeerAccess },
   });
   updateProject(projectId, { allowPeerAccess });
 }

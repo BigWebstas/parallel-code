@@ -47,6 +47,7 @@ import {
   startSessionRecording,
 } from '../agent-hooks/session-recorder.js';
 import { debug as logDebug, warn as logWarn } from '../log.js';
+import { utf8Text } from './utf8-text.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -510,8 +511,9 @@ function resolveWorktreeGitDirMount(startPath: string): string[] {
         const match = content.match(/^gitdir:\s*(.+)$/m);
         if (!match) return [];
         // Walk up from the gitdir pointer until we find the dir containing objects/
-        // (the main .git dir). Avoids hard-coding a fixed number of levels.
-        let candidate = path.resolve(match[1].trim());
+        // (the main .git dir). Avoids hard-coding a fixed number of levels. A
+        // relative pointer (`git worktree add --relative-paths`) starts at `dir`.
+        let candidate = path.resolve(dir, match[1].trim());
         while (true) {
           if (fs.existsSync(path.join(candidate, 'objects'))) {
             return ['-v', `${candidate}:${candidate}`];
@@ -538,13 +540,18 @@ interface PtySpawnSpec {
   containerName: string | null;
 }
 
+/** The predictable name a Docker agent's container is stopped and cleaned up by. */
+function dockerContainerName(agentId: string): string {
+  return `parallel-code-${agentId.slice(0, 12)}`;
+}
+
 function buildPtySpawnSpec(
   args: SpawnAgentArgs,
   command: string,
   cwd: string,
   spawnEnv: Record<string, string>,
 ): PtySpawnSpec {
-  const containerName = args.dockerMode ? `parallel-code-${args.agentId.slice(0, 12)}` : null;
+  const containerName = args.dockerMode ? dockerContainerName(args.agentId) : null;
 
   if (!args.dockerMode) {
     return {
@@ -904,6 +911,14 @@ export async function spawnAgent(
   pendingSpawns.delete(args.agentId);
   cleanupExistingSession(args.agentId, existing);
   codexExitIds.delete(args.agentId);
+  // Killing the `docker run -it` client leaves its container running, and an app
+  // crash can leave one behind: either keeps the old agent working unseen and
+  // holds the name a Docker launch reuses, which `docker run --name` refuses.
+  const staleContainer =
+    existing?.containerName ?? (args.dockerMode ? dockerContainerName(args.agentId) : null);
+  if (staleContainer) {
+    await whilePending(args.agentId, () => removeDockerContainer(staleContainer));
+  }
 
   // Docker skips project variables: values such as `~/.claude-work` name host
   // paths the container does not mount.
@@ -1471,6 +1486,11 @@ export function getAgentMeta(agentId: string): {
     : null;
 }
 
+/** The Docker container an agent runs in, while its session lives; null outside Docker. */
+export function getAgentContainerName(agentId: string): string | null {
+  return sessions.get(agentId)?.containerName ?? null;
+}
+
 /** Return the current column width of an agent's PTY. */
 export function getAgentCols(agentId: string): number {
   const s = sessions.get(agentId);
@@ -1726,6 +1746,16 @@ function stopDockerContainer(name: string): void {
   });
 }
 
+/** Stops and removes a container, resolving once its name is free again. */
+function removeDockerContainer(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    execFile('docker', ['rm', '-f', name], { timeout: 10_000 }, () => {
+      // Errors are ignored: the container may already be gone.
+      resolve();
+    });
+  });
+}
+
 /** Check if Docker is available on the system. */
 export async function isDockerAvailable(): Promise<boolean> {
   return new Promise((resolve) => {
@@ -1867,8 +1897,10 @@ export function buildDockerImage(
     return activeBuild;
   }
 
+  let settled = false;
   const buildPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
     const finish = (result: { ok: boolean; error?: string }) => {
+      settled = true;
       if (isDefaultBuild) {
         activeBuild = null;
       }
@@ -1903,8 +1935,8 @@ export function buildDockerImage(
       },
     );
 
-    proc.stdout?.on('data', (chunk: Buffer) => send(chunk.toString('utf8')));
-    proc.stderr?.on('data', (chunk: Buffer) => send(chunk.toString('utf8')));
+    proc.stdout?.on('data', utf8Text(send));
+    proc.stderr?.on('data', utf8Text(send));
 
     proc.on('error', (err) => {
       finish({ ok: false, error: err.message });
@@ -1919,7 +1951,9 @@ export function buildDockerImage(
     });
   });
 
-  if (isDefaultBuild) {
+  // A build that failed before starting (no Dockerfile) finished above; caching
+  // it would return that failure to every later build.
+  if (isDefaultBuild && !settled) {
     activeBuild = buildPromise;
   }
 
