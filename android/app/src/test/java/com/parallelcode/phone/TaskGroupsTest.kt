@@ -12,19 +12,24 @@ class TaskGroupsTest {
         attention: String,
         running: Boolean = true,
         collapsed: Boolean = false,
+        suspended: Boolean = false,
         project: String? = null,
         agentName: String? = null,
         ci: String? = null,
         lane: String? = null,
+        projectChat: String? = null,
+        waiting: Int = 0,
     ) = RemoteAgent(
         agentId = id, taskId = id, taskName = "Task $id", running = running, exitCode = null, lastLine = "",
         projectName = project, agentName = agentName, attention = attention, isChat = false, collapsed = collapsed,
-        ci = ci, lane = lane,
+        suspended = suspended, ci = ci, lane = lane, projectChat = projectChat, waiting = waiting,
     )
 
     @Test
     fun usesTheLaneTheDesktopSent() {
         assertEquals(TaskLane.IN_PR, taskLane(agent("a", "ready", lane = "pr")))
+        assertEquals(TaskLane.READY, taskLane(agent("a", "ready", lane = "ready")))
+        assertEquals(TaskLane.DONE, taskLane(agent("a", "idle", lane = "done")))
         assertEquals(TaskLane.SNOOZED, taskLane(agent("a", "idle", lane = "snoozed")))
         // A lane from a newer desktop that this build does not know falls back to the guess.
         assertEquals(TaskLane.WORKING, taskLane(agent("a", "active", lane = "someday")))
@@ -44,9 +49,14 @@ class TaskGroupsTest {
     }
 
     @Test
-    fun failedCiKeepsItsLaneButNeedsYouUnlessSomethingMoreUrgentShows() {
+    fun desktopLaneDecidesNeedsYouSoBabysatFailedCiStaysInPr() {
+        // The desktop puts failing PRs in Needs you, and leaves them in PR only while Babysit handles them.
+        assertEquals(TaskLane.NEEDS_YOU, taskLane(agent("a", "idle", ci = "failure", lane = "needs")))
+        assertTrue(TaskFilter.NEEDS_YOU.matches(agent("a", "idle", ci = "failure", lane = "needs")))
         assertEquals(TaskLane.IN_PR, taskLane(agent("a", "idle", ci = "failure", lane = "pr")))
-        assertTrue(TaskFilter.NEEDS_YOU.matches(agent("a", "idle", ci = "failure", lane = "pr")))
+        assertFalse(TaskFilter.NEEDS_YOU.matches(agent("a", "idle", ci = "failure", lane = "pr")))
+        assertFalse(agent("a", "idle", ci = "failure", lane = "pr").needsYou())
+        // Without a lane from an older desktop, failed CI falls back to needing you.
         assertTrue(agent("a", "ready", ci = "failure").needsYou())
         assertTrue(agent("a", "idle", running = false, ci = "failure").needsYou())
         assertFalse(agent("a", "active", ci = "failure").needsYou())
@@ -55,13 +65,17 @@ class TaskGroupsTest {
     }
 
     @Test
-    fun labelsReadyByPrCheckStatus() {
+    fun labelsReadyByPrCheckStatusSuspendedAndProjectChat() {
         assertEquals("Ready to merge", readyLabel("success"))
         assertEquals("CI running", readyLabel("pending"))
         assertEquals("Ready", readyLabel(null))
         assertEquals("CI failed", agentStatusLabel(agent("a", "ready", ci = "failure")))
         assertEquals("Ready to merge", agentStatusLabel(agent("a", "ready", ci = "success")))
         assertEquals("Working", agentStatusLabel(agent("a", "active", ci = "failure")))
+        assertEquals("Suspended", agentStatusLabel(agent("a", "idle", running = false, suspended = true)))
+        assertEquals("Not running", agentStatusLabel(agent("pc", "idle", running = false, projectChat = "p1")))
+        assertEquals("Not running · 1 message waits", agentStatusLabel(agent("pc", "idle", running = false, projectChat = "p1", waiting = 1)))
+        assertEquals("Working · 2 messages wait", agentStatusLabel(agent("pc", "active", projectChat = "p1", waiting = 2)))
     }
 
     @Test
@@ -72,21 +86,29 @@ class TaskGroupsTest {
             agent("c", "needs_input"),
             agent("d", "active"),
             agent("e", "idle"),
+            agent("f", "ready", lane = "ready"),
+            agent("g", "idle", lane = "done"),
         )
         val lanes = groupTasks(agents)
-        assertEquals(listOf(TaskLane.NEEDS_YOU, TaskLane.STOPPED, TaskLane.WORKING, TaskLane.IN_PR), lanes.map { it.first })
+        assertEquals(
+            listOf(TaskLane.NEEDS_YOU, TaskLane.STOPPED, TaskLane.WORKING, TaskLane.IN_PR, TaskLane.READY, TaskLane.DONE),
+            lanes.map { it.first },
+        )
         assertEquals(listOf("a", "d"), lanes[2].second.map { it.agentId })
+        assertEquals(listOf("f"), lanes[4].second.map { it.agentId })
+        assertEquals(listOf("g"), lanes[5].second.map { it.agentId })
     }
 
     @Test
-    fun swipeOrderFollowsTheListAndSkipsMinimizedTasks() {
+    fun swipeOrderFollowsTheListAndSkipsMinimizedAndProjectChats() {
         val agents = listOf(
             agent("a", "active"),
             agent("b", "error", collapsed = true),
             agent("c", "review"),
             agent("d", "needs_input"),
+            agent("pc", "idle", projectChat = "p1"),
         )
-        // Review waits under Needs you, as on the desktop board.
+        // Review waits under Needs you, as on the desktop board; Project chats stay pinned apart.
         assertEquals(listOf("c", "d", "a"), swipeOrder(agents).map { it.agentId })
     }
 

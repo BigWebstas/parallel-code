@@ -88,6 +88,22 @@ internal fun TaskSearchAndFilters(
 /** A lane title such as "Needs you 2", set in the look's display face like the desktop board's. */
 @Composable
 internal fun TaskLaneHeader(lane: TaskLane, count: Int, modifier: Modifier = Modifier) {
+    TaskSectionHeader(
+        title = lane.label,
+        count = count,
+        accent = lane == TaskLane.NEEDS_YOU,
+        modifier = modifier,
+    )
+}
+
+/** Section heading above a group of cards (e.g. "Project chat" or a board lane). */
+@Composable
+internal fun TaskSectionHeader(
+    title: String,
+    count: Int? = null,
+    accent: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     Row(
         modifier
             .fillMaxWidth()
@@ -97,16 +113,18 @@ internal fun TaskLaneHeader(lane: TaskLane, count: Int, modifier: Modifier = Mod
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            lane.label,
+            title,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = if (lane == TaskLane.NEEDS_YOU) AppTheme.extra.warningText else AppTheme.extra.textMuted,
+            color = if (accent) AppTheme.extra.warningText else AppTheme.extra.textMuted,
         )
-        Text(
-            count.toString(),
-            style = MaterialTheme.typography.labelMedium,
-            color = AppTheme.extra.textSubtle,
-        )
+        if (count != null) {
+            Text(
+                count.toString(),
+                style = MaterialTheme.typography.labelMedium,
+                color = AppTheme.extra.textSubtle,
+            )
+        }
     }
 }
 

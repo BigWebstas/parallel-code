@@ -20,5 +20,10 @@ internal fun parseMergeReadiness(json: JSONObject): MergeReadiness {
                 detail = check.optString("detail"),
             )
         },
+        deleteBranchOnClose = if (json.has("deleteBranchOnClose") && !json.isNull("deleteBranchOnClose")) {
+            json.optBoolean("deleteBranchOnClose")
+        } else {
+            null
+        },
     )
 }

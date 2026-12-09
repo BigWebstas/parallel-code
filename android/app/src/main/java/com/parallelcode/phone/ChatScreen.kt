@@ -1,6 +1,15 @@
 package com.parallelcode.phone
 
 import android.content.ActivityNotFoundException
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,9 +35,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -37,7 +49,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -48,6 +62,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +71,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -77,6 +96,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.FastOutSlowInEasing
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownTypography
@@ -85,6 +105,8 @@ import org.json.JSONObject
 
 /** Tool output past this is cut on the phone; the desktop shows all of it. */
 private const val MAX_TOOL_OUTPUT = 4000
+
+private enum class ChatTab(val label: String) { CHAT("Chat"), CHANGES("Changes"), NOTES("Notes") }
 
 /** A task whose agent runs in the desktop's built-in chat, as in the phone web UI's ChatDetail. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,11 +126,26 @@ fun ChatScreen(
     val chatFlow = remember(agentId) { client.watchChat(agentId) }
     DisposableEffect(agentId) { onDispose { client.unwatchChat(agentId) } }
     val chat by chatFlow.collectAsState()
+    var tab by rememberSaveable { mutableStateOf(ChatTab.CHAT) }
     var closing by remember { mutableStateOf(false) }
+    var merging by remember { mutableStateOf(false) }
     // The task id, held from the click: a reconnect blanking `agent` must not drop the user's edits.
     var fixingCiTask by rememberSaveable { mutableStateOf<String?>(null) }
     val agentName = agent?.agentName ?: "The agent"
     val canSend = state.canControl && state.status == ConnectionStatus.CONNECTED
+    val suspended = agent?.suspended == true
+
+    if (merging && agent != null) {
+        MergeTaskDialog(
+            taskId = agent.taskId,
+            client = client,
+            onDismiss = { merging = false },
+            onMerged = {
+                merging = false
+                onBack()
+            },
+        )
+    }
 
     fixingCiTask?.let { taskId ->
         FixCiDialog(
@@ -156,9 +193,12 @@ fun ChatScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                (chat?.let { chatStatusLabel(it) } ?: statusLabel(state)) + (pageLabel?.let { " · $it" } ?: ""),
+                                (if (suspended) "Suspended" else chat?.let { chatStatusLabel(it) } ?: statusLabel(state)) +
+                                    (pageLabel?.let { " · $it" } ?: ""),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AppTheme.extra.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
@@ -166,7 +206,7 @@ fun ChatScreen(
                         if (agent != null && state.canControl) {
                             TaskActionsMenu(
                                 onFixCi = if (agent.ci == "failure") ({ fixingCiTask = agent.taskId }) else null,
-                                onMerge = null,
+                                onMerge = { merging = true },
                                 onContinueInCloud = null,
                                 onClose = { closing = true },
                             )
@@ -183,57 +223,158 @@ fun ChatScreen(
                 .padding(padding)
                 .imePadding(),
         ) {
-            val current = chat
-            if (current?.status == "closed") {
-                Banner("This chat has stopped. Reconnect it on your computer to continue.")
-            }
-            current?.error?.let { Banner(it, error = true) }
-            if (current == null) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text("Loading the conversation…", color = AppTheme.extra.textMuted)
+            PrimaryTabRow(
+                selectedTabIndex = tab.ordinal,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary,
+                divider = { HorizontalDivider(thickness = 1.dp, color = AppTheme.extra.border) },
+            ) {
+                ChatTab.entries.forEach {
+                    Tab(
+                        selected = tab == it,
+                        onClick = { tab = it },
+                        text = {
+                            Text(
+                                it.label,
+                                fontWeight = if (tab == it) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        },
+                    )
                 }
-            } else {
-                ChatTranscript(
-                    agentId = agentId,
-                    chat = current,
-                    agentName = agentName,
-                    canRespond = canSend,
-                    respond = { request, decision, answers ->
-                        val params = JSONObject()
-                            .put("requestId", request.id)
-                            .put("decision", decision)
-                            .put("answers", JSONObject(answers))
-                        client.sendChatAction(agentId, "respond", params)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
             }
-            if (!state.canControl) {
-                Spacer(Modifier.height(8.dp))
-                PairBanner(onPair)
-                Spacer(Modifier.height(8.dp))
-            } else {
-                ChatComposer(
-                    draftKey = agentId,
-                    quickReplies = quickReplies,
-                    sendQuickReplies = sendQuickReplies,
-                    promptHistory = promptHistory,
-                    enabled = canSend && current != null && current.status != "closed",
-                    working = current?.status == "working",
-                    send = { text -> client.sendChatAction(agentId, "send", JSONObject().put("text", text)) },
-                    stop = { client.sendChatAction(agentId, "interrupt") },
-                )
+            val current = chat
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    if (targetState.ordinal > initialState.ordinal) {
+                        (slideInHorizontally(animationSpec = tween(220)) { width -> width / 4 } + fadeIn(tween(180)))
+                            .togetherWith(slideOutHorizontally(animationSpec = tween(200)) { width -> -width / 4 } + fadeOut(tween(160)))
+                    } else {
+                        (slideInHorizontally(animationSpec = tween(220)) { width -> -width / 4 } + fadeIn(tween(180)))
+                            .togetherWith(slideOutHorizontally(animationSpec = tween(200)) { width -> width / 4 } + fadeOut(tween(160)))
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                label = "chatTabTransition",
+            ) { currentTab ->
+                when (currentTab) {
+                    ChatTab.CHAT -> Column(Modifier.fillMaxSize()) {
+                        if (suspended) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "This agent is suspended on your computer.",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        "Resume it on desktop to continue chatting.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = AppTheme.extra.textMuted,
+                                    )
+                                }
+                            }
+                        } else {
+                            if (current?.status == "closed") {
+                                Banner("This chat has stopped. Reconnect it on your computer to continue.")
+                            }
+                            current?.error?.let { Banner(it, error = true) }
+                            if (current == null) {
+                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    Text("Loading the conversation…", color = AppTheme.extra.textMuted)
+                                }
+                            } else {
+                                ChatTranscript(
+                                    agentId = agentId,
+                                    chat = current,
+                                    agentName = agentName,
+                                    canRespond = canSend,
+                                    respond = { request, decision, answers ->
+                                        val params = JSONObject()
+                                            .put("requestId", request.id)
+                                            .put("decision", decision)
+                                            .put("answers", JSONObject(answers))
+                                        client.sendChatAction(agentId, "respond", params)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                    ChatTab.CHANGES -> if (agent != null) {
+                        DiffPane(agent.taskId, client, Modifier.fillMaxSize())
+                    } else {
+                        Text(
+                            "This agent is no longer running.",
+                            Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            color = AppTheme.extra.textMuted,
+                        )
+                    }
+                    ChatTab.NOTES -> if (agent != null) {
+                        NotesPane(agent.taskId, state.canControl, client, Modifier.fillMaxSize())
+                    } else {
+                        Text(
+                            "This agent is no longer running.",
+                            Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            color = AppTheme.extra.textMuted,
+                        )
+                    }
+                }
+            }
+            if (tab == ChatTab.CHAT && !suspended) {
+                current?.let { ChatProgressBar(it) }
+                if (!state.canControl) {
+                    Spacer(Modifier.height(8.dp))
+                    PairBanner(onPair)
+                    Spacer(Modifier.height(8.dp))
+                } else {
+                    ChatComposer(
+                        draftKey = agentId,
+                        chat = current,
+                        quickReplies = quickReplies,
+                        sendQuickReplies = sendQuickReplies,
+                        promptHistory = promptHistory,
+                        enabled = canSend && current != null && current.status != "closed",
+                        working = current?.status == "working",
+                        send = { text -> client.sendChatAction(agentId, "send", JSONObject().put("text", text)) },
+                        stop = { client.sendChatAction(agentId, "interrupt") },
+                        selectModel = { model, effort ->
+                            val params = JSONObject().put("model", model)
+                            effort?.let { params.put("reasoningEffort", it) }
+                            client.sendChatAction(agentId, "selectModel", params)
+                        },
+                        reloadModels = { client.sendChatAction(agentId, "models") },
+                    )
+                }
             }
         }
     }
 }
 
-private fun chatStatusLabel(chat: ChatState) = when (chat.status) {
-    "starting" -> "Starting…"
-    "working" -> "Working"
-    "closed" -> "Stopped"
-    else -> if (chat.requests.isNotEmpty()) "Needs input" else "Ready"
-} + (chat.model?.let { " · $it" } ?: "")
+private fun chatStatusLabel(chat: ChatState): String {
+    val stateText = when (chat.status) {
+        "starting" -> "Starting…"
+        "working" -> "Working"
+        "closed" -> "Stopped"
+        else -> if (chat.requests.isNotEmpty()) "Needs input" else "Ready"
+    }
+    val modelText = selectedChatModel(chat)?.displayName ?: chat.model
+    val effortText = effectiveReasoningEffort(chat)?.let(::reasoningEffortLabel)
+    return listOfNotNull(stateText, modelText, effortText).joinToString(" · ")
+}
 
 @Composable
 private fun Banner(text: String, error: Boolean = false) {
@@ -293,6 +434,7 @@ internal fun ChatTranscript(
             Box(Modifier.animateItem(fadeInSpec = tween(220), placementSpec = spring(stiffness = Spring.StiffnessMediumLow))) {
                 when (item.kind) {
                     "user" -> UserMessage(item.text)
+                    "shell" -> ShellMessage(item)
                     "tool" -> ToolItem(item)
                     else -> AssistantMessage(item.text)
                 }
@@ -431,6 +573,62 @@ private fun UserMessage(text: String) {
 }
 
 @Composable
+private fun ShellMessage(item: ChatItem) {
+    val activity = item.activity
+    val statusText = listOfNotNull(
+        when (activity?.status) {
+            "running" -> "Running…"
+            "failed" -> "Failed"
+            "interrupted" -> "Stopped"
+            else -> null
+        },
+        activity?.exitCode?.takeIf { it != 0 }?.let { "exit $it" },
+    ).joinToString(" · ")
+    val output = item.text.take(MAX_TOOL_OUTPUT)
+    val shape = MaterialTheme.shapes.small
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(AppTheme.extra.inputBg)
+            .border(BorderStroke(1.dp, AppTheme.extra.border), shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            if (statusText.isNotEmpty()) "You · Shell · $statusText" else "You · Shell",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (activity?.status == "failed") MaterialTheme.colorScheme.error else AppTheme.extra.textMuted,
+        )
+        activity?.command?.takeIf { it.isNotBlank() }?.let { cmd ->
+            SelectionContainer {
+                Text(
+                    "$ $cmd",
+                    fontFamily = AppFonts.mono,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        if (output.isNotBlank()) {
+            SelectionContainer {
+                Text(
+                    output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    fontFamily = AppFonts.mono,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    color = AppTheme.extra.textMuted,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ToolItem(item: ChatItem) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val activity = item.activity
@@ -441,17 +639,25 @@ private fun ToolItem(item: ChatItem) {
         else -> "✓" to AppTheme.extra.success
     }
     val output = item.text.take(MAX_TOOL_OUTPUT)
+    val diffs = activity?.diffs.orEmpty()
+    val files = activity?.files.orEmpty()
+    val hasDetails = output.isNotBlank() || diffs.isNotEmpty() || files.isNotEmpty()
+    val heading = buildString {
+        append(activity?.command ?: activity?.label ?: "Tool")
+        val exitCode = activity?.exitCode
+        if (exitCode != null && exitCode != 0) append(" · exit $exitCode")
+    }
     Column(
         Modifier
             .fillMaxWidth()
             .border(BorderStroke(1.dp, AppTheme.extra.borderSubtle), MaterialTheme.shapes.small)
-            .clickable(enabled = output.isNotBlank()) { open = !open }
+            .clickable(enabled = hasDetails) { open = !open }
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(mark, color = color, fontWeight = FontWeight.Bold)
             Text(
-                activity?.command ?: activity?.label ?: "Tool",
+                heading,
                 fontFamily = if (activity?.command != null) AppFonts.mono else null,
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.extra.textMuted,
@@ -460,17 +666,203 @@ private fun ToolItem(item: ChatItem) {
             )
         }
         if (open) {
+            if (diffs.isNotEmpty()) {
+                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    diffs.forEach { diff -> InlineChatDiff(diff) }
+                }
+            } else if (files.isNotEmpty()) {
+                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    files.forEach { path ->
+                        Text(
+                            path,
+                            fontFamily = AppFonts.mono,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = AppTheme.extra.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.StartEllipsis,
+                        )
+                    }
+                }
+            }
+            if (output.isNotBlank()) {
+                Text(
+                    output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
+                    Modifier
+                        .padding(top = 6.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    fontFamily = AppFonts.mono,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineChatDiff(diff: ChatDiff) {
+    val added = AppTheme.extra.success
+    val removed = MaterialTheme.colorScheme.error
+    val hunk = AppTheme.extra.textMuted
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(AppTheme.extra.inputBg, MaterialTheme.shapes.extraSmall)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
-                Modifier
-                    .padding(top = 6.dp)
-                    .horizontalScroll(rememberScrollState()),
+                diff.path,
+                Modifier.weight(1f),
                 fontFamily = AppFonts.mono,
                 fontSize = 11.sp,
-                lineHeight = 14.sp,
                 color = MaterialTheme.colorScheme.onSurface,
-                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.StartEllipsis,
             )
+            Text("+${diff.added}", color = added, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text("−${diff.removed}", color = removed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (diff.diff.isNotBlank()) {
+            val lines = diff.diff.lines()
+            Column(Modifier.horizontalScroll(rememberScrollState())) {
+                lines.take(80).forEach { line ->
+                    val (fg, bg) = when {
+                        line.startsWith("@@") -> hunk to Color.Transparent
+                        line.startsWith("+") -> added to added.copy(alpha = 0.12f)
+                        line.startsWith("-") -> removed to removed.copy(alpha = 0.12f)
+                        else -> MaterialTheme.colorScheme.onSurface to Color.Transparent
+                    }
+                    Text(
+                        line.ifEmpty { " " },
+                        Modifier.background(bg),
+                        color = fg,
+                        fontFamily = AppFonts.mono,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        softWrap = false,
+                    )
+                }
+                if (lines.size > 80) {
+                    Text("… ${lines.size - 80} more lines in Changes", color = hunk, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+/** The agent's plan and current turn progress, above the composer, as on the desktop. */
+@Composable
+private fun ChatProgressBar(chat: ChatState) {
+    val working = chat.status == "working"
+    val showStatus = working || chat.interrupted
+    if (chat.plan.isEmpty() && !showStatus) return
+
+    var planOpen by rememberSaveable { mutableStateOf(false) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(working, chat.startedAt) {
+        if (!working || chat.startedAt == null) return@LaunchedEffect
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (chat.plan.isNotEmpty()) {
+            val completed = chat.plan.count { it.status == "completed" }
+            val shape = MaterialTheme.shapes.small
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .border(BorderStroke(1.dp, AppTheme.extra.borderSubtle), shape)
+                    .clickable { planOpen = !planOpen }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(if (planOpen) "▾" else "▸", color = AppTheme.extra.textMuted, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "Plan · $completed/${chat.plan.size} complete",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                AnimatedVisibility(
+                    visible = planOpen,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        chat.plan.forEach { step ->
+                            val (mark, color) = when (step.status) {
+                                "completed" -> "✓" to AppTheme.extra.success
+                                "in_progress" -> "→" to MaterialTheme.colorScheme.primary
+                                else -> "○" to AppTheme.extra.textMuted
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(mark, color = color, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                Text(
+                                    step.step,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (step.status == "completed") AppTheme.extra.textMuted else MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (step.status == "in_progress") FontWeight.Medium else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (showStatus) {
+            val runningLabel = chat.items.lastOrNull { it.activity?.status == "running" }?.activity?.label
+            val elapsed = chat.startedAt?.takeIf { working }?.let { ((now - it).coerceAtLeast(0L) / 1000L) }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (working && chat.requests.isEmpty()) {
+                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = MaterialTheme.colorScheme.primary)
+                }
+                val label = when {
+                    chat.requests.isNotEmpty() -> "Waiting for your input"
+                    working && !runningLabel.isNullOrBlank() -> "Working… · $runningLabel"
+                    working -> "Working…"
+                    else -> "Response stopped"
+                }
+                Text(
+                    label,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.extra.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                elapsed?.let { secs ->
+                    Text(
+                        "${secs / 60}:${(secs % 60).toString().padStart(2, '0')}",
+                        fontFamily = AppFonts.mono,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppTheme.extra.textSubtle,
+                    )
+                }
+            }
         }
     }
 }
@@ -609,6 +1001,7 @@ private fun RequestCard(
 @Composable
 private fun ChatComposer(
     draftKey: String,
+    chat: ChatState?,
     quickReplies: List<String>,
     sendQuickReplies: Boolean = false,
     promptHistory: PromptHistoryStore? = null,
@@ -616,6 +1009,8 @@ private fun ChatComposer(
     working: Boolean,
     send: suspend (String) -> Unit,
     stop: suspend () -> Unit,
+    selectModel: suspend (model: String, reasoningEffort: String?) -> Unit,
+    reloadModels: suspend () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var draft by rememberSaveable(draftKey) { mutableStateOf("") }
@@ -680,6 +1075,14 @@ private fun ChatComposer(
                 modifier = Modifier.padding(bottom = 8.dp),
             )
         }
+        chat?.let {
+            ChatSettingsBar(
+                chat = it,
+                canChange = enabled && !busy && (it.status == "ready" || it.status == "idle"),
+                onSelectModel = { model, effort -> run({ selectModel(model, effort) }, clearDraft = false) },
+                onReloadModels = { run(reloadModels, clearDraft = false) },
+            )
+        }
         if (showHistory) {
             val history = remember(showHistory) { promptHistory?.history(draftKey).orEmpty() }
             PromptHistoryDialog(
@@ -690,6 +1093,169 @@ private fun ChatComposer(
                 },
                 onDismiss = { showHistory = false },
             )
+        }
+    }
+}
+
+/**
+ * Model and reasoning pickers, permission mode, and context usage on the composer's bottom edge,
+ * mirroring the desktop's ModelPicker and ContextMeter.
+ */
+@Composable
+private fun ChatSettingsBar(
+    chat: ChatState,
+    canChange: Boolean,
+    onSelectModel: (model: String, reasoningEffort: String?) -> Unit,
+    onReloadModels: () -> Unit,
+) {
+    val selected = selectedChatModel(chat)
+    val efforts = selected?.supportedReasoningEfforts.orEmpty()
+    val effort = effectiveReasoningEffort(chat)
+    val permission = chat.permissionMode?.takeIf { it != "default" }
+    if (chat.models.isEmpty() && chat.modelsError == null && chat.contextUsage == null && permission == null) return
+
+    var modelMenu by remember { mutableStateOf(false) }
+    var effortMenu by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (chat.models.isNotEmpty()) {
+                Box {
+                    SettingsChip(
+                        label = selected?.displayName ?: chat.model ?: "Model",
+                        dropdown = true,
+                        enabled = canChange,
+                        onClick = { modelMenu = true },
+                    )
+                    DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
+                        chat.models.forEach { option ->
+                            val active = option.model == chat.model
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        option.displayName,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                trailingIcon = if (active) {
+                                    { Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) }
+                                } else null,
+                                onClick = {
+                                    modelMenu = false
+                                    if (!active) onSelectModel(option.model, null)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            if (efforts.isNotEmpty() && selected != null) {
+                Box {
+                    SettingsChip(
+                        label = effort?.let(::reasoningEffortLabel) ?: "Reasoning",
+                        dropdown = true,
+                        enabled = canChange,
+                        onClick = { effortMenu = true },
+                    )
+                    DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                        efforts.forEach { option ->
+                            val active = option.reasoningEffort == effort
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            reasoningEffortLabel(option.reasoningEffort),
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                        if (option.description.isNotBlank()) {
+                                            Text(
+                                                option.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = AppTheme.extra.textMuted,
+                                            )
+                                        }
+                                    }
+                                },
+                                trailingIcon = if (active) {
+                                    { Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) }
+                                } else null,
+                                onClick = {
+                                    effortMenu = false
+                                    if (!active) onSelectModel(selected.model, option.reasoningEffort)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            permission?.let { mode ->
+                SettingsChip(label = permissionModeLabel(mode), dropdown = false, enabled = false, onClick = null)
+            }
+            chat.contextUsage?.let { usage ->
+                val color = when {
+                    usage.share >= 1f -> MaterialTheme.colorScheme.error
+                    usage.share >= 0.9f -> AppTheme.extra.warningText
+                    else -> AppTheme.extra.textMuted
+                }
+                SettingsChip(
+                    label = "${usage.percent}% ctx",
+                    dropdown = false,
+                    enabled = false,
+                    textColor = color,
+                    contentDesc = "Context window ${usage.percent}% used, ${usage.usedTokens} of ${usage.maxTokens} tokens",
+                    onClick = null,
+                )
+            }
+        }
+        chat.modelsError?.let { err ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Models unavailable: $err",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton(onClick = onReloadModels, enabled = canChange) { Text("Retry") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsChip(
+    label: String,
+    dropdown: Boolean,
+    enabled: Boolean,
+    textColor: Color? = null,
+    contentDesc: String? = null,
+    onClick: (() -> Unit)?,
+) {
+    val shape = MaterialTheme.shapes.small
+    val fg = textColor ?: if (enabled) AppTheme.extra.textPrimary else AppTheme.extra.textMuted
+    Row(
+        Modifier
+            .clip(shape)
+            .border(BorderStroke(1.dp, AppTheme.extra.borderSubtle), shape)
+            .then(if (onClick != null && enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (contentDesc != null) Modifier.semantics { contentDescription = contentDesc } else Modifier)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (dropdown) {
+            Icon(Icons.Filled.ArrowDropDown, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
         }
     }
 }

@@ -19,9 +19,11 @@ data class RemoteAgent(
     /** The desktop's built-in chat has no terminal to stream. */
     val isChat: Boolean,
     val collapsed: Boolean = false,
+    /** True when the task's agent has no process and waits to be resumed on the desktop. */
+    val suspended: Boolean = false,
     /** The task's open PR checks: `pending`, `failure` or `success`; null without one. */
     val ci: String? = null,
-    /** The desktop board lane: `needs`, `stopped`, `working`, `pr` or `snoozed`; null from older desktops. */
+    /** The desktop board lane: `needs`, `stopped`, `working`, `pr`, `ready`, `done` or `snoozed`; null from older desktops. */
     val lane: String? = null,
     /** The project's color as CSS, e.g. `#4f8cff` or `hsl(210, 80%, 60%)`; null when unknown. */
     val projectColor: String? = null,
@@ -29,6 +31,18 @@ data class RemoteAgent(
     val projectIcon: String? = null,
     /** The task's open pull request as the desktop board card shows it. */
     val pr: RemotePr? = null,
+    /** Set on a project's Project chat (to its project id), pinned above the tasks. */
+    val projectChat: String? = null,
+    /** Messages waiting in Project chat's outbox until it can take them. */
+    val waiting: Int = 0,
+)
+
+/** What became of a message a paired phone sent to Project chat (`POST /api/mobile/project-chat`). */
+data class RemoteProjectChatSendResult(
+    /** `sending`: written to Project chat now; `waiting`: queued in its outbox until it can take it. */
+    val status: String,
+    /** Why it waits, as the desktop puts it. */
+    val reason: String? = null,
 )
 
 /** Mirrors `RemoteTaskPr`: the board card's PR row. */
@@ -128,11 +142,14 @@ private fun parseAgent(a: JSONObject) = RemoteAgent(
     attention = a.optString("attention", "idle"),
     isChat = a.optString("kind") == "chat",
     collapsed = a.optBoolean("collapsed", false),
+    suspended = a.optBoolean("suspended", false),
     ci = a.optStringOrNull("ci"),
     lane = a.optStringOrNull("lane"),
     projectColor = a.optStringOrNull("projectColor")?.takeIf { it.isNotBlank() },
     projectIcon = a.optStringOrNull("projectIcon"),
     pr = a.optJSONObject("pr")?.let(::parsePr),
+    projectChat = a.optStringOrNull("projectChat")?.takeIf { it.isNotBlank() },
+    waiting = a.optInt("waiting", 0).coerceAtLeast(0),
 )
 
 private fun parsePr(p: JSONObject): RemotePr? {

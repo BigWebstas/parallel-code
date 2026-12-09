@@ -97,6 +97,8 @@ data class MergeReadiness(
     val baseBranch: String,
     val branchName: String,
     val checks: List<ReadinessCheck>,
+    /** Whether closing also deletes the branch; null from older desktops. */
+    val deleteBranchOnClose: Boolean? = null,
 )
 
 /**
@@ -531,6 +533,20 @@ class RemoteClient(
     }
 
     private fun cloudPath(taskId: String) = "/api/mobile/tasks/${encodePath(taskId)}/cloud"
+
+    /** Hand a message to a project's Project chat; the desktop sends it or queues it in its outbox. */
+    override suspend fun sendProjectChatMessage(projectId: String, text: String): RemoteProjectChatSendResult {
+        val reply = api(
+            "POST",
+            "/api/mobile/project-chat",
+            JSONObject().put("projectId", projectId).put("text", text),
+            pairedTokenOrThrow(),
+            slow = true,
+        )
+        val status = reply.optString("status").ifEmpty { "sending" }
+        val reason = if (reply.has("reason") && !reply.isNull("reason")) reply.optString("reason").takeIf { it.isNotEmpty() } else null
+        return RemoteProjectChatSendResult(status, reason)
+    }
 
     private val _usage = MutableStateFlow<List<ProviderUsage>>(emptyList())
 

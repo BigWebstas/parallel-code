@@ -84,5 +84,18 @@ class MergeReadinessTest {
             )
         assertEquals("neutral", readiness.checks[0].status)
         assertEquals("PR checks", readiness.checks[0].label)
+        assertEquals(null, readiness.deleteBranchOnClose)
+    }
+
+    @Test
+    fun readsDeleteBranchOnCloseWhenPresent() {
+        val deletes = parseMergeReadiness(
+            JSONObject("""{"readiness":{"overall":"ready","checks":[]},"canMerge":true,"baseBranch":"main","branchName":"b","deleteBranchOnClose":true}"""),
+        )
+        val keeps = parseMergeReadiness(
+            JSONObject("""{"readiness":{"overall":"ready","checks":[]},"canMerge":true,"baseBranch":"main","branchName":"b","deleteBranchOnClose":false}"""),
+        )
+        assertEquals(true, deletes.deleteBranchOnClose)
+        assertEquals(false, keeps.deleteBranchOnClose)
     }
 }

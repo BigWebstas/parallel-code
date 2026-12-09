@@ -58,13 +58,13 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowLeft
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -417,10 +417,12 @@ fun AgentsScreen(
     var refreshing by remember { mutableStateOf(false) }
     var showSwitchMenu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // Each project's Project chat is pinned above the tasks, outside the lanes and filters.
+    val projectChats = remember(agents) { agents.filter { it.projectChat != null } }
     // As on the desktop board, a minimized task still shows under Needs you; the setting only
     // decides whether the rest of them join the Snoozed & minimized lane.
     val activeAgents = remember(agents, showMinimizedTasks) {
-        agents.filter { !it.collapsed || showMinimizedTasks || taskLane(it) != TaskLane.SNOOZED }
+        agents.filter { it.projectChat == null && (!it.collapsed || showMinimizedTasks || taskLane(it) != TaskLane.SNOOZED) }
     }
     val matchingSearch = remember(activeAgents, search) { activeAgents.filter { matchesSearch(it, search) } }
     val groups = remember(matchingSearch, filter) { groupTasks(matchingSearch.filter(filter::matches)) }
@@ -595,17 +597,30 @@ fun AgentsScreen(
                 if (state.status == ConnectionStatus.CONNECTED && !state.canControl) {
                     item { PairBanner(onPair) }
                 }
+                if (projectChats.isNotEmpty()) {
+                    item(key = "section:project-chat") {
+                        TaskSectionHeader("Project chat", modifier = Modifier.animateItem())
+                    }
+                    items(projectChats, key = { it.agentId }) { chat ->
+                        // Under its heading, a project's chat is named by its project.
+                        val card = chat.copy(
+                            taskName = chat.projectName?.takeIf { it.isNotBlank() } ?: chat.taskName,
+                            projectName = null,
+                        )
+                        AgentCard(card, onOpen = { onOpen(chat) }, modifier = Modifier.animateItem())
+                    }
+                }
                 if (state.status == ConnectionStatus.CONNECTED && activeAgents.isEmpty()) {
                     item {
                         Text(
-                            "No agents are running.",
+                            if (projectChats.isNotEmpty()) "No tasks are running." else "No agents are running.",
                             Modifier.padding(24.dp),
                             color = AppTheme.extra.textMuted,
                             style = MaterialTheme.typography.bodyLarge,
                         )
                     }
                 }
-                if (state.status != ConnectionStatus.CONNECTED && activeAgents.isEmpty()) {
+                if (state.status != ConnectionStatus.CONNECTED && activeAgents.isEmpty() && projectChats.isEmpty()) {
                     item {
                         Row(
                             Modifier.padding(24.dp),
@@ -724,9 +739,10 @@ internal fun AgentCard(
     onOpen: (RemoteAgent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isError = agent.attention == "error" || agent.ciFailed()
-    // A minimized task only lists here while it needs you or the Snoozed & minimized lane shows.
-    val isAttention = agent.attention == "needs_input" || isError
+    val isAttention = agent.needsYou()
+    val isError = agent.attention == "error" ||
+        (agent.lane == null && agent.ciFailed()) ||
+        (agent.lane == "needs" && (agent.ciFailed() || agent.pr?.kind == "failed"))
     val attentionTransition = rememberInfiniteTransition(label = "attentionPulse")
     val attentionGlow by if (isAttention) {
         attentionTransition.animateFloat(
@@ -763,11 +779,13 @@ internal fun AgentCard(
 
     // The PR row already spells out what the checks say, so the pill does not repeat it.
     val prSaysChecks = agent.pr?.label != null
-    val (statusColor, statusText) = when {
+    val (statusColor, baseStatusText) = when {
         agent.ciFailed() && !prSaysChecks -> Pair(MaterialTheme.colorScheme.error, "CI failed")
         agent.running && agent.attention == "needs_input" -> Pair(AppTheme.extra.warningText, "Needs input")
         agent.running && agent.attention == "error" -> Pair(MaterialTheme.colorScheme.error, "Error")
         agent.collapsed -> Pair(AppTheme.extra.textMuted, "Minimized")
+        agent.suspended -> Pair(AppTheme.extra.textMuted, "Suspended")
+        agent.projectChat != null && !agent.running && agent.attention != "error" -> Pair(AppTheme.extra.textMuted, "Not running")
         !agent.running -> Pair(AppTheme.extra.textMuted, agent.exitCode?.let { "Exited ($it)" } ?: "Exited")
         agent.attention == "active" -> Pair(MaterialTheme.colorScheme.primary, "Working")
         agent.attention == "shell_busy" -> Pair(MaterialTheme.colorScheme.primary, "Running command")
@@ -775,6 +793,7 @@ internal fun AgentCard(
         agent.attention == "review" -> Pair(AppTheme.extra.review, "Review")
         else -> Pair(AppTheme.extra.textMuted, "Idle")
     }
+    val statusText = baseStatusText + waitingSuffix(agent.waiting)
 
     val isWorking = !agent.collapsed && agent.running && (agent.attention == "active" || agent.attention == "shell_busy")
     val infiniteTransition = rememberInfiniteTransition(label = "agentWorkingPulse")
@@ -911,9 +930,13 @@ fun AgentScreen(
     var selectableText by remember(agentId) { mutableStateOf<String?>(null) }
     val fontScale = LocalDensity.current.fontScale
     BackHandler(enabled = selectableText != null) { selectableText = null }
-    // A task minimized on the desktop shows no terminal, so nothing would offer the way back.
-    LaunchedEffect(agent?.collapsed) {
-        if (agent?.collapsed == true) {
+    val projectChatId = agent?.projectChat
+    val projectChatOffline = projectChatId != null && !agent.running
+    val noTerminal = agent?.collapsed == true || agent?.suspended == true
+    var projectChatQueued by remember(agentId) { mutableStateOf<String?>(null) }
+    // A task minimized or suspended on the desktop shows no terminal, so nothing would offer the way back.
+    LaunchedEffect(noTerminal, projectChatOffline) {
+        if (noTerminal || projectChatOffline) {
             terminalExpanded = false
             selectableText = null
         }
@@ -922,7 +945,7 @@ fun AgentScreen(
     // With "Fit the terminal to this phone" on and paired, the PTY takes this screen's size so
     // full-screen TUIs fill the phone; leaving
     // the screen hands it back to the desktop. Settle first: the keyboard animates the height.
-    val sizeTerminal = fitTerminalToPhone && state.canControl && agent != null && agent.running && agent.collapsed != true
+    val sizeTerminal = fitTerminalToPhone && state.canControl && agent != null && agent.running && !noTerminal
     LaunchedEffect(sizeTerminal, viewSize) {
         val (cols, rows) = viewSize ?: return@LaunchedEffect
         if (!sizeTerminal) {
@@ -1008,7 +1031,7 @@ fun AgentScreen(
                         }
                     },
                     actions = {
-                        if (tab == AgentTab.TERMINAL && agent?.collapsed != true) {
+                        if (tab == AgentTab.TERMINAL && !noTerminal && !projectChatOffline) {
                             IconToggleButton(
                                 checked = selectableText != null,
                                 onCheckedChange = { on ->
@@ -1022,7 +1045,7 @@ fun AgentScreen(
                                 Icon(Icons.Filled.Fullscreen, contentDescription = "Expand terminal")
                             }
                         }
-                        if (agent != null && state.canControl) {
+                        if (agent != null && projectChatId == null && state.canControl) {
                             TaskActionsMenu(
                                 onFixCi = if (agent.ci == "failure") ({ fixingCiTask = agent.taskId }) else null,
                                 onMerge = { merging = true },
@@ -1042,7 +1065,7 @@ fun AgentScreen(
                 .padding(padding)
                 .imePadding(),
         ) {
-            if (!terminalExpanded) PrimaryTabRow(
+            if (!terminalExpanded && projectChatId == null) PrimaryTabRow(
                 selectedTabIndex = tab.ordinal,
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentColor = MaterialTheme.colorScheme.primary,
@@ -1079,7 +1102,8 @@ fun AgentScreen(
                 label = "agentTabTransition",
             ) { currentTab ->
                 when (currentTab) {
-                    AgentTab.TERMINAL -> if (agent?.collapsed == true) {
+                    AgentTab.TERMINAL -> if (noTerminal || projectChatOffline) {
+                        val isSuspended = agent.suspended && !agent.collapsed
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1091,13 +1115,22 @@ fun AgentScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    "This task is minimized on your computer.",
+                                    when {
+                                        projectChatOffline -> "Project chat is not running"
+                                        isSuspended -> "This agent is suspended on your computer."
+                                        else -> "This task is minimized on your computer."
+                                    },
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    "Expand it on desktop to resume terminal interaction.",
+                                    when {
+                                        projectChatOffline ->
+                                            "Messages you send wait on your computer and go to Project chat once it runs. With Keep Project chat running on there, it runs whenever Parallel Code is open."
+                                        isSuspended -> "Resume it on desktop to continue terminal interaction."
+                                        else -> "Expand it on desktop to resume terminal interaction."
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = AppTheme.extra.textMuted,
                                 )
@@ -1185,9 +1218,9 @@ fun AgentScreen(
                 Spacer(Modifier.height(8.dp))
                 PairBanner(onPair)
                 Spacer(Modifier.height(8.dp))
-            } else if (tab == AgentTab.TERMINAL && agent?.collapsed != true) {
+            } else if (tab == AgentTab.TERMINAL && !noTerminal) {
                 ReplyBox(
-                    agentId = agentId,
+                    agentId = projectChatId?.let { "project-chat:$it" } ?: agentId,
                     compact = terminalExpanded,
                     quickReplies = quickReplies,
                     sendQuickReplies = sendQuickReplies,
@@ -1195,11 +1228,24 @@ fun AgentScreen(
                         (agent.attention == "active" || agent.attention == "shell_busy"),
                     promptHistory = promptHistory,
                     needsInput = agent?.attention == "needs_input",
-                    sendsLineBreaksAsSpaces = !buffer.screen.bracketedPaste,
+                    sendsLineBreaksAsSpaces = projectChatId == null && !buffer.screen.bracketedPaste,
+                    keysEnabled = !projectChatOffline,
+                    queuedNotice = projectChatQueued,
+                    allowShellMode = projectChatId == null,
                     send = { draft, shell ->
-                        val data = messageForTerminal(draft, buffer.screen.bracketedPaste)
-                        if (data.isNotEmpty()) {
-                            client.sendInput(agentId, data, submit = true, prefixKey = if (shell) "!" else null)
+                        if (projectChatId != null) {
+                            val result = client.sendProjectChatMessage(projectChatId, draft.trim())
+                            projectChatQueued = if (result.status == "waiting") {
+                                result.reason?.takeIf { it.isNotBlank() }?.let { "Your message waits. $it" }
+                                    ?: "Your message waits for Project chat on your computer."
+                            } else {
+                                null
+                            }
+                        } else {
+                            val data = messageForTerminal(draft, buffer.screen.bracketedPaste)
+                            if (data.isNotEmpty()) {
+                                client.sendInput(agentId, data, submit = true, prefixKey = if (shell) "!" else null)
+                            }
                         }
                     },
                     sendKey = { client.sendInput(agentId, it, submit = false) },
@@ -1415,7 +1461,9 @@ private fun TerminalText(
         val autoFont = fittedTerminalFont(textWidthPx, cols, charPxAt10).sp
         val phoneFont = TERMINAL_FONT
         val fontSize = if (fitToView) phoneFont else autoFont
-        SideEffect { wheel.linePx = with(density) { (fontSize * 1.27f).toPx() } }
+        // Full-screen agents scroll about three lines per wheel notch, so a notch per three rows
+        // keeps the transcript roughly under the finger (matches src/remote/AgentDetail.tsx).
+        SideEffect { wheel.linePx = with(density) { (fontSize * 1.27f).toPx() } * ROWS_PER_WHEEL_NOTCH }
 
         val viewPaddingPx = with(density) { 16.dp.roundToPx() }
         val viewHeightPx = constraints.maxHeight
@@ -1563,6 +1611,7 @@ internal class AgentWheel : NestedScrollConnection {
     }
 }
 
+private const val ROWS_PER_WHEEL_NOTCH = 3
 private val TERMINAL_PADDING_H = 12.dp
 private val TERMINAL_FONT = 11.sp
 
@@ -1744,8 +1793,8 @@ private fun QuickKeyButton(
 private fun arrowKeyFor(label: String): Pair<ImageVector, String>? = when (label) {
     "↑" -> Icons.Filled.KeyboardArrowUp to "Arrow up"
     "↓" -> Icons.Filled.KeyboardArrowDown to "Arrow down"
-    "←" -> Icons.Filled.KeyboardArrowLeft to "Arrow left"
-    "→" -> Icons.Filled.KeyboardArrowRight to "Arrow right"
+    "←" -> Icons.AutoMirrored.Filled.KeyboardArrowLeft to "Arrow left"
+    "→" -> Icons.AutoMirrored.Filled.KeyboardArrowRight to "Arrow right"
     else -> null
 }
 
@@ -1759,6 +1808,9 @@ private fun ReplyBox(
     promptHistory: PromptHistoryStore? = null,
     needsInput: Boolean = false,
     sendsLineBreaksAsSpaces: Boolean = false,
+    keysEnabled: Boolean = true,
+    queuedNotice: String? = null,
+    allowShellMode: Boolean = true,
     send: suspend (text: String, shell: Boolean) -> Unit,
     sendKey: suspend (String) -> Unit,
 ) {
@@ -1813,7 +1865,7 @@ private fun ReplyBox(
                 QuickRepliesButton(quickReplies, enabled = !busy, onPick = ::pickQuickReply)
                 QUICK_KEYS.forEach { (label, data) ->
                     val arrow = arrowKeyFor(label)
-                    QuickKeyButton(busy = busy, onSend = { run { sendKey(data) } }) {
+                    QuickKeyButton(busy = busy || !keysEnabled, onSend = { run { sendKey(data) } }) {
                         if (arrow != null) {
                             Icon(arrow.first, contentDescription = arrow.second, modifier = Modifier.size(20.dp))
                         } else {
@@ -1829,6 +1881,9 @@ private fun ReplyBox(
             ) {
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
+            queuedNotice?.let {
+                Text(it, color = AppTheme.extra.textMuted, style = MaterialTheme.typography.bodySmall)
+            }
             if (sendsLineBreaksAsSpaces && '\n' in draft) {
                 Text(
                     "This terminal sends line breaks as spaces.",
@@ -1841,7 +1896,7 @@ private fun ReplyBox(
                     value = field,
                     onValueChange = {
                         // Only a typed bang switches; a pasted or dictated draft stays text.
-                        if (it.text == "!" && field.text.isEmpty() && !shellMode) {
+                        if (allowShellMode && it.text == "!" && field.text.isEmpty() && !shellMode) {
                             shellMode = true
                             field = TextFieldValue()
                         } else {
@@ -1930,17 +1985,28 @@ fun statusLabel(state: ConnectionState) = when (state.status) {
     ConnectionStatus.DISCONNECTED -> "Offline"
 }
 
+internal fun waitingSuffix(waiting: Int): String = when {
+    waiting <= 0 -> ""
+    waiting == 1 -> " · 1 message waits"
+    else -> " · $waiting messages wait"
+}
+
 internal fun agentStatusLabel(agent: RemoteAgent): String {
-    if (agent.collapsed) return "Minimized"
-    if (agent.ciFailed()) return "CI failed"
-    if (!agent.running) return agent.exitCode?.let { "Exited ($it)" } ?: "Exited"
-    return when (agent.attention) {
-        "needs_input" -> "Needs input"
-        "active" -> "Working"
-        "shell_busy" -> "Running command"
-        "error" -> "Error"
-        "ready" -> readyLabel(agent.ci)
-        "review" -> "Review"
-        else -> "Idle"
+    val base = when {
+        agent.collapsed -> "Minimized"
+        agent.ciFailed() -> "CI failed"
+        agent.suspended -> "Suspended"
+        agent.projectChat != null && !agent.running && agent.attention != "error" -> "Not running"
+        !agent.running -> agent.exitCode?.let { "Exited ($it)" } ?: "Exited"
+        else -> when (agent.attention) {
+            "needs_input" -> "Needs input"
+            "active" -> "Working"
+            "shell_busy" -> "Running command"
+            "error" -> "Error"
+            "ready" -> readyLabel(agent.ci)
+            "review" -> "Review"
+            else -> "Idle"
+        }
     }
+    return base + waitingSuffix(agent.waiting)
 }

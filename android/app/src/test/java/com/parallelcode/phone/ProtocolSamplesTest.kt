@@ -36,11 +36,14 @@ class ProtocolSamplesTest {
             attention = "needs_input",
             isChat = true,
             collapsed = true,
+            suspended = false,
             ci = "failure",
             lane = "needs",
             projectColor = "#4f8cff",
             projectIcon = "rocket",
             pr = RemotePr("https://github.com/acme/web/pull/42", "CI failed", "failed", babysit = true),
+            projectChat = "project-1",
+            waiting = 2,
         )
         assertEquals(ServerMessage.Agents(listOf(expected)), parse("agents"))
         assertEquals(listOf(expected), parseAgentList(samples.getJSONObject("agents").getJSONArray("list").toString()))

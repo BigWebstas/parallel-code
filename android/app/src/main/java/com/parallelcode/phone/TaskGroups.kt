@@ -9,6 +9,8 @@ enum class TaskLane(val key: String, val label: String) {
     STOPPED("stopped", "Stopped"),
     WORKING("working", "Working"),
     IN_PR("pr", "In pull request"),
+    READY("ready", "Ready to merge"),
+    DONE("done", "Done"),
     SNOOZED("snoozed", "Snoozed & minimized"),
 }
 
@@ -30,8 +32,13 @@ enum class TaskFilter(val key: String, val label: String) {
 fun RemoteAgent.ciFailed(): Boolean =
     !collapsed && ci == "failure" && (attention == "idle" || attention == "ready")
 
+/**
+ * Whether the task needs your attention. The desktop's lane decides when present (so failed CI
+ * that Babysit hands to the agent is not counted, while PR conflicts and requested changes in
+ * Needs you are); older desktops without a lane fall back to attention and failed CI.
+ */
 fun RemoteAgent.needsYou(): Boolean =
-    (running && (attention == "needs_input" || attention == "error")) || ciFailed()
+    taskLane(this) == TaskLane.NEEDS_YOU || (lane == null && ciFailed())
 
 /** `ready` only knows nothing failed; the PR checks say whether it can actually merge. */
 fun readyLabel(ci: String?): String = when (ci) {
@@ -57,8 +64,7 @@ fun taskLane(agent: RemoteAgent): TaskLane {
 
 fun TaskFilter.matches(agent: RemoteAgent): Boolean = when (this) {
     TaskFilter.ALL -> true
-    // Failed CI keeps its PR lane, as on the board, but still needs you.
-    TaskFilter.NEEDS_YOU -> taskLane(agent) == TaskLane.NEEDS_YOU || agent.ciFailed()
+    TaskFilter.NEEDS_YOU -> agent.needsYou()
     TaskFilter.STOPPED -> taskLane(agent) == TaskLane.STOPPED
 }
 
@@ -78,10 +84,10 @@ fun groupTasks(agents: List<RemoteAgent>): List<Pair<TaskLane, List<RemoteAgent>
 
 /**
  * The active tasks in the order the list shows them: the order swiping between tasks follows.
- * Minimized tasks are left out, so a swipe never lands on one.
+ * Minimized tasks and pinned Project chats are left out, so a swipe never lands on them.
  */
 fun swipeOrder(agents: List<RemoteAgent>): List<RemoteAgent> =
-    groupTasks(agents.filter { !it.collapsed }).flatMap { it.second }
+    groupTasks(agents.filter { !it.collapsed && it.projectChat == null }).flatMap { it.second }
 
 /**
  * The next task, after [currentAgentId] in list order and wrapping around, that needs you;

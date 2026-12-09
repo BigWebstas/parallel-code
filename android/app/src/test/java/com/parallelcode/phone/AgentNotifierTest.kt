@@ -5,7 +5,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentNotifierTest {
-    private fun agent(attention: String, running: Boolean = true, collapsed: Boolean = false) = RemoteAgent(
+    private fun agent(
+        attention: String,
+        running: Boolean = true,
+        collapsed: Boolean = false,
+        suspended: Boolean = false,
+    ) = RemoteAgent(
         agentId = "a",
         taskId = "t",
         taskName = "Task",
@@ -17,6 +22,7 @@ class AgentNotifierTest {
         attention = attention,
         isChat = false,
         collapsed = collapsed,
+        suspended = suspended,
     )
 
     @Test
@@ -45,6 +51,7 @@ class AgentNotifierTest {
         notifier.update(listOf(agent("needs_input")))
         assertTrue(notifier.update(listOf(agent("needs_input"))).isEmpty())
         assertTrue(notifier.update(listOf(agent("error", collapsed = true))).isEmpty())
+        assertTrue(notifier.update(listOf(agent("idle", running = false, suspended = true))).isEmpty())
         assertTrue(notifier.update(listOf(agent("active"), agent("needs_input").copy(agentId = "b"))).isEmpty())
     }
 }

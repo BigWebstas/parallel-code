@@ -58,15 +58,26 @@ class ProtocolTest {
     }
 
     @Test
-    fun parsesCollapsedAgents() {
+    fun parsesCollapsedSuspendedAndProjectChatAgents() {
         val msg = parseServerMessage(
-            """{"type":"agents","list":[{"agentId":"collapsed:t3","taskId":"t3","taskName":"Old Task",
-            "status":"exited","exitCode":null,"lastLine":"Done","attention":"idle","collapsed":true}]}""",
+            """{"type":"agents","list":[
+            {"agentId":"collapsed:t3","taskId":"t3","taskName":"Old Task",
+            "status":"exited","exitCode":null,"lastLine":"Done","attention":"idle","collapsed":true},
+            {"agentId":"suspended:t4","taskId":"t4","taskName":"Paused Task",
+            "status":"exited","exitCode":null,"lastLine":"","attention":"idle","suspended":true},
+            {"agentId":"pc:p1","taskId":"project-chat:p1","taskName":"Project chat",
+            "status":"exited","exitCode":null,"lastLine":"","attention":"idle","projectName":"Web","projectChat":"p1","waiting":2}]}""",
         ) as ServerMessage.Agents
-        val (agent) = msg.list
-        assertEquals("Old Task", agent.taskName)
-        assertEquals(true, agent.collapsed)
-        assertEquals(false, agent.running)
+        val (collapsed, suspended, projectChat) = msg.list
+        assertEquals("Old Task", collapsed.taskName)
+        assertEquals(true, collapsed.collapsed)
+        assertEquals(false, collapsed.suspended)
+        assertEquals(false, collapsed.running)
+        assertEquals("Paused Task", suspended.taskName)
+        assertEquals(true, suspended.suspended)
+        assertEquals(false, suspended.collapsed)
+        assertEquals("p1", projectChat.projectChat)
+        assertEquals(2, projectChat.waiting)
     }
 
     @Test
@@ -129,18 +140,39 @@ class ProtocolTest {
     }
 
     @Test
-    fun parsesChatStateWithRequestsKeepingTheirIdType() {
+    fun parsesChatStateWithRequestsModelsPlanAndRichActivities() {
         val msg = parseServerMessage(
             """{"type":"chat-state","agentId":"a","state":{"status":"ready","model":"opus",
+            "reasoningEffort":"high","startedAt":1700000000000,"interrupted":true,
+            "permissionMode":"acceptEdits","permissionNote":"session",
+            "contextUsage":{"usedTokens":45000,"maxTokens":200000},
+            "plan":[{"step":"Check tests","status":"completed"},{"step":"Ship","status":"in_progress"}],
+            "models":[{"model":"opus","displayName":"Claude Opus","defaultReasoningEffort":"medium",
+              "supportedReasoningEfforts":[{"reasoningEffort":"high","description":"Deep"}]}],
             "items":[{"id":"1","kind":"user","text":"hi"},
-              {"id":"2","kind":"tool","text":"out","activity":{"type":"command","label":"Run","status":"failed","command":"ls"}}],
+              {"id":"2","kind":"tool","text":"out","activity":{"type":"files","label":"Edit","status":"failed","command":"ls","exitCode":2,
+                "files":["src/a.ts"],"diffs":[{"path":"src/a.ts","diff":"@@ -1 +1 @@\n-a\n+b","added":1,"removed":1}]}},
+              {"id":"3","kind":"shell","text":"ok","activity":{"type":"command","label":"npm test","status":"completed","command":"npm test","exitCode":0}}],
             "requests":[{"id":7,"since":0,"kind":"question","text":"","questions":[
               {"id":"q","question":"Which?","isSecret":false,"multiSelect":true,
                "options":[{"label":"A","description":""}]}]}]}}""",
         ) as ServerMessage.Chat
         assertEquals("a", msg.agentId)
-        assertEquals(listOf("user", "tool"), msg.state.items.map { it.kind })
-        assertEquals("ls", msg.state.items[1].activity?.command)
+        assertEquals(listOf("user", "tool", "shell"), msg.state.items.map { it.kind })
+        val tool = msg.state.items[1].activity!!
+        assertEquals("ls", tool.command)
+        assertEquals(2, tool.exitCode)
+        assertEquals(listOf("src/a.ts"), tool.files)
+        assertEquals(1, tool.diffs.single().added)
+        assertEquals("npm test", msg.state.items[2].activity?.command)
+        assertEquals("high", effectiveReasoningEffort(msg.state))
+        assertEquals("Claude Opus", selectedChatModel(msg.state)?.displayName)
+        assertEquals("High", reasoningEffortLabel("high"))
+        assertEquals("Accept edits", permissionModeLabel(msg.state.permissionMode!!))
+        assertEquals(23, msg.state.contextUsage?.percent)
+        assertEquals(2, msg.state.plan.size)
+        assertEquals(true, msg.state.interrupted)
+        assertEquals(1700000000000L, msg.state.startedAt)
         val request = msg.state.requests.single()
         assertEquals(7, request.id)
         assertEquals(true, request.questions.single().multiSelect)

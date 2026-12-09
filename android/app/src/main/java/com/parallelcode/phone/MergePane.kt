@@ -36,6 +36,19 @@ private fun overallTitle(overall: String): String = when (overall) {
     else -> "Checking"
 }
 
+private fun overallDetail(overall: String): String = when (overall) {
+    "ready" -> "Known checks passed."
+    "attention" -> "Review these before merging."
+    "blocked" -> "Resolve blockers before continuing."
+    else -> "Waiting for merge status."
+}
+
+private fun overallStatusKey(overall: String): String = when (overall) {
+    "ready" -> "pass"
+    "blocked" -> "blocked"
+    else -> "warning"
+}
+
 @Composable
 private fun statusColor(status: String) = when (status) {
     "pass" -> AppTheme.extra.success
@@ -127,11 +140,18 @@ internal fun MergeTaskDialog(
                 }
                 val current = readiness
                 if (current != null) {
-                    Text(
-                        overallTitle(current.overall),
-                        color = statusColor(if (current.overall == "ready") "pass" else "warning"),
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            overallTitle(current.overall),
+                            color = statusColor(overallStatusKey(current.overall)),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            overallDetail(current.overall),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppTheme.extra.textMuted,
+                        )
+                    }
                     current.checks.forEach { check ->
                         Row(
                             Modifier.fillMaxWidth(),
@@ -158,7 +178,13 @@ internal fun MergeTaskDialog(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = cleanup, onCheckedChange = { cleanup = it })
-                        Text("Close the task and remove its worktree afterwards")
+                        Text(
+                            if (current.deleteBranchOnClose == true) {
+                                "Close the task and delete its worktree and branch afterwards"
+                            } else {
+                                "Close the task and remove its worktree afterwards"
+                            },
+                        )
                     }
                 }
                 error?.let {

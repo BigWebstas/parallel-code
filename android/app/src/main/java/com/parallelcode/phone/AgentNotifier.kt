@@ -27,7 +27,7 @@ class AgentNotifier {
 }
 
 internal fun eventFor(old: RemoteAgent, new: RemoteAgent): AgentEvent? = when {
-    new.collapsed -> null
+    new.collapsed || new.suspended -> null
     new.attention == old.attention && new.running == old.running -> null
     new.attention == "needs_input" -> AgentEvent.NEEDS_INPUT
     new.attention == "error" -> AgentEvent.ERROR
