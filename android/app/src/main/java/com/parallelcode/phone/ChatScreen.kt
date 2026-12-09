@@ -36,6 +36,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -119,6 +122,7 @@ fun ChatScreen(
     quickReplies: List<String>,
     sendQuickReplies: Boolean = false,
     promptHistory: PromptHistoryStore? = null,
+    chatQueue: ChatQueueStore? = null,
     pageLabel: String? = null,
     onBack: () -> Unit,
     onPair: () -> Unit,
@@ -285,9 +289,12 @@ fun ChatScreen(
                             }
                         } else {
                             if (current?.status == "closed") {
-                                Banner("This chat has stopped. Reconnect it on your computer to continue.")
+                                Banner(
+                                    "This chat has stopped. Reconnect it on your computer to continue.",
+                                    kind = ChatBannerKind.INFO,
+                                )
                             }
-                            current?.error?.let { Banner(it, error = true) }
+                            current?.error?.let { Banner(it, kind = ChatBannerKind.ERROR) }
                             if (current == null) {
                                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                                     Text("Loading the conversation…", color = AppTheme.extra.textMuted)
@@ -347,6 +354,7 @@ fun ChatScreen(
                         quickReplies = quickReplies,
                         sendQuickReplies = sendQuickReplies,
                         promptHistory = promptHistory,
+                        chatQueue = chatQueue,
                         enabled = canSend && current != null && current.status != "closed",
                         working = current?.status == "working",
                         send = { text -> client.sendChatAction(agentId, "send", JSONObject().put("text", text)) },
@@ -376,15 +384,27 @@ private fun chatStatusLabel(chat: ChatState): String {
     return listOfNotNull(stateText, modelText, effortText).joinToString(" · ")
 }
 
+private enum class ChatBannerKind { INFO, WARNING, ERROR }
+
 @Composable
-private fun Banner(text: String, error: Boolean = false) {
+private fun Banner(text: String, kind: ChatBannerKind = ChatBannerKind.WARNING) {
+    val bg = when (kind) {
+        ChatBannerKind.INFO -> MaterialTheme.colorScheme.surfaceVariant
+        ChatBannerKind.WARNING -> AppTheme.extra.warningBannerBg
+        ChatBannerKind.ERROR -> MaterialTheme.colorScheme.errorContainer
+    }
+    val fg = when (kind) {
+        ChatBannerKind.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+        ChatBannerKind.WARNING -> AppTheme.extra.warningText
+        ChatBannerKind.ERROR -> MaterialTheme.colorScheme.onErrorContainer
+    }
     Text(
         text,
         Modifier
             .fillMaxWidth()
-            .background(if (error) MaterialTheme.colorScheme.errorContainer else AppTheme.extra.warningBannerBg)
+            .background(bg)
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        color = if (error) MaterialTheme.colorScheme.onErrorContainer else AppTheme.extra.warningText,
+        color = fg,
         style = MaterialTheme.typography.bodyMedium,
     )
 }
@@ -1005,6 +1025,7 @@ private fun ChatComposer(
     quickReplies: List<String>,
     sendQuickReplies: Boolean = false,
     promptHistory: PromptHistoryStore? = null,
+    chatQueue: ChatQueueStore? = null,
     enabled: Boolean,
     working: Boolean,
     send: suspend (String) -> Unit,
@@ -1013,18 +1034,45 @@ private fun ChatComposer(
     reloadModels: suspend () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var draft by rememberSaveable(draftKey) { mutableStateOf("") }
+    val queueStore = remember(chatQueue) { chatQueue ?: ChatQueueStore() }
+    val queue by remember(draftKey, queueStore) { queueStore.flow(draftKey) }.collectAsState()
+    var draft by rememberSaveable(draftKey) { mutableStateOf(promptHistory?.draft(draftKey).orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var showHistory by remember { mutableStateOf(false) }
+    var sentFromTurn by remember(draftKey) { mutableStateOf<SentChatTurn?>(null) }
 
-    fun run(action: suspend () -> Unit, clearDraft: Boolean) {
+    fun updateDraft(next: String) {
+        draft = next
+        promptHistory?.saveDraft(draftKey, next)
+    }
+
+    // Reopening a conversation requires an explicit retry of anything still waiting.
+    LaunchedEffect(draftKey) {
+        queueStore.pauseOnReopen(draftKey)
+    }
+
+    // Clear the same-turn guard once the agent moves off the turn we sent from.
+    LaunchedEffect(chat?.status, chat?.startedAt, chat?.items?.size) {
+        if (sentFromTurn != null && !isSameSentTurn(chat, sentFromTurn)) {
+            sentFromTurn = null
+        }
+        val status = chat?.status
+        if ((status == "closed" || status == "starting") && queue.items.isNotEmpty()) {
+            queueStore.setPaused(draftKey, true)
+        }
+    }
+
+    val willQueue = shouldQueueChatMessage(chat, sending = busy, sentFromTurn = sentFromTurn)
+    val sizeError = remember(draft) { validateChatMessageSize(draft.trim()) }
+    val displayedError = sizeError ?: error
+
+    fun runAction(action: suspend () -> Unit) {
         busy = true
         error = null
         scope.launch {
             try {
                 action()
-                if (clearDraft) draft = ""
             } catch (e: Exception) {
                 error = e.message
             } finally {
@@ -1033,6 +1081,82 @@ private fun ChatComposer(
         }
     }
 
+    fun deliverQueued(entry: ChatQueueEntry) {
+        busy = true
+        error = null
+        sentFromTurn = SentChatTurn(chat?.startedAt, chatUserMessageCount(chat))
+        scope.launch {
+            try {
+                send(entry.text)
+                queueStore.remove(draftKey, entry.id)
+                promptHistory?.record(draftKey, entry.text)
+            } catch (e: Exception) {
+                sentFromTurn = null
+                queueStore.setPaused(draftKey, true)
+                error = e.message
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    // Auto-drain the next queued follow-up when the agent becomes idle and nothing needs the user.
+    LaunchedEffect(
+        chat?.status,
+        chat?.startedAt,
+        chat?.requests?.size,
+        chat?.error,
+        queue,
+        enabled,
+        busy,
+        sentFromTurn,
+    ) {
+        if (canDrainChatQueue(chat, queue, enabled, busy, sentFromTurn)) {
+            deliverQueued(queue.items.first())
+        }
+    }
+
+    fun submitText(raw: String, clearDraft: Boolean) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        val tooLong = validateChatMessageSize(text)
+        if (tooLong != null) {
+            error = tooLong
+            return
+        }
+        if (willQueue) {
+            queueStore.enqueue(draftKey, text)
+            error = null
+            if (clearDraft) updateDraft("")
+            return
+        }
+        if (clearDraft) updateDraft("")
+        busy = true
+        error = null
+        sentFromTurn = SentChatTurn(chat?.startedAt, chatUserMessageCount(chat))
+        scope.launch {
+            try {
+                send(text)
+                promptHistory?.record(draftKey, text)
+            } catch (e: Exception) {
+                sentFromTurn = null
+                error = e.message
+                if (clearDraft) {
+                    if (draft.isBlank() && queueStore.current(draftKey).items.isEmpty()) {
+                        updateDraft(raw)
+                    } else {
+                        queueStore.prependPaused(draftKey, text)
+                    }
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val isClosed = chat?.status == "closed"
+    val canSendDraft = enabled && draft.isNotBlank() && sizeError == null && (!busy || willQueue)
+
     Column(
         Modifier
             .fillMaxWidth()
@@ -1040,17 +1164,47 @@ private fun ChatComposer(
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        if (queue.items.isNotEmpty()) {
+            ChatQueueStrip(
+                queue = queue,
+                hasChatError = chat?.error != null,
+                busy = busy,
+                canRetry = enabled && !busy && !willQueue && (chat?.status == "ready" || chat?.status == "idle"),
+                onEdit = { entry ->
+                    queueStore.remove(draftKey, entry.id)
+                    updateDraft(appendToDraft(draft, entry.text))
+                },
+                onRemove = { entry -> queueStore.remove(draftKey, entry.id) },
+                onRetry = {
+                    val next = queueStore.current(draftKey).items.firstOrNull()
+                    queueStore.setPaused(draftKey, false)
+                    if (next != null && !willQueue && enabled && (chat?.status == "ready" || chat?.status == "idle")) {
+                        deliverQueued(next)
+                    }
+                },
+            )
+        }
+        displayedError?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
         QuickReplies(quickReplies, enabled = enabled && !busy) {
-            if (sendQuickReplies) run({ send(it) }, clearDraft = false)
-            else draft = appendToDraft(draft, it)
+            if (sendQuickReplies) submitText(it, clearDraft = false)
+            else updateDraft(appendToDraft(draft, it))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(
                 value = draft,
-                onValueChange = { draft = it },
+                onValueChange = ::updateDraft,
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Message the agent") },
+                placeholder = {
+                    Text(
+                        when {
+                            isClosed -> "Chat stopped"
+                            willQueue -> "Queue follow-up message"
+                            else -> "Message the agent"
+                        },
+                    )
+                },
                 trailingIcon = {
                     Row {
                         if (promptHistory != null) {
@@ -1058,7 +1212,7 @@ private fun ChatComposer(
                                 enabled = enabled && !busy && promptHistory.history(draftKey).isNotEmpty(),
                             ) { showHistory = true }
                         }
-                        VoiceInputButton(enabled = enabled && !busy) { draft = appendToDraft(draft, it) }
+                        VoiceInputButton(enabled = enabled && !busy) { updateDraft(appendToDraft(draft, it)) }
                     }
                 },
                 maxLines = 6,
@@ -1066,12 +1220,12 @@ private fun ChatComposer(
             )
             ComposerSendButton(
                 stop = working && draft.isBlank(),
-                enabled = enabled && !busy && (draft.isNotBlank() || working),
-                onStop = { run(stop, clearDraft = false) },
-                onSend = {
-                    val text = draft.trim()
-                    run({ send(text); promptHistory?.record(draftKey, text) }, clearDraft = true)
+                enabled = if (working && draft.isBlank()) enabled && !busy else canSendDraft,
+                onStop = {
+                    queueStore.setPaused(draftKey, true)
+                    runAction(stop)
                 },
+                onSend = { submitText(draft, clearDraft = true) },
                 modifier = Modifier.padding(bottom = 8.dp),
             )
         }
@@ -1079,8 +1233,8 @@ private fun ChatComposer(
             ChatSettingsBar(
                 chat = it,
                 canChange = enabled && !busy && (it.status == "ready" || it.status == "idle"),
-                onSelectModel = { model, effort -> run({ selectModel(model, effort) }, clearDraft = false) },
-                onReloadModels = { run(reloadModels, clearDraft = false) },
+                onSelectModel = { model, effort -> runAction { selectModel(model, effort) } },
+                onReloadModels = { runAction(reloadModels) },
             )
         }
         if (showHistory) {
@@ -1088,11 +1242,94 @@ private fun ChatComposer(
             PromptHistoryDialog(
                 history = history,
                 onPick = {
-                    draft = appendToDraft(draft, it)
+                    updateDraft(appendToDraft(draft, it))
                     showHistory = false
                 },
                 onDismiss = { showHistory = false },
             )
+        }
+    }
+}
+
+@Composable
+private fun ChatQueueStrip(
+    queue: ChatQueueState,
+    hasChatError: Boolean,
+    busy: Boolean,
+    canRetry: Boolean,
+    onEdit: (ChatQueueEntry) -> Unit,
+    onRemove: (ChatQueueEntry) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val paused = queue.paused || hasChatError
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small)
+            .border(1.dp, AppTheme.extra.border, MaterialTheme.shapes.small)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = "${if (paused) "Queue paused" else "Sends when the agent finishes"} · ${queue.items.size}",
+            style = MaterialTheme.typography.labelSmall,
+            color = AppTheme.extra.textMuted,
+            fontWeight = FontWeight.Medium,
+        )
+        queue.items.forEach { entry ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = entry.text,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(
+                    onClick = { onEdit(entry) },
+                    enabled = !busy,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = "Edit queued message",
+                        modifier = Modifier.size(16.dp),
+                        tint = AppTheme.extra.textMuted,
+                    )
+                }
+                IconButton(
+                    onClick = { onRemove(entry) },
+                    enabled = !busy,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Remove queued message",
+                        modifier = Modifier.size(16.dp),
+                        tint = AppTheme.extra.textMuted,
+                    )
+                }
+            }
+        }
+        if (paused) {
+            TextButton(
+                onClick = onRetry,
+                enabled = canRetry,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Icon(
+                    Icons.Default.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.size(4.dp))
+                Text("Retry queued message", style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }

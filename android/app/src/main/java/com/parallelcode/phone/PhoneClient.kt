@@ -32,7 +32,7 @@ interface PhoneClient {
     suspend fun fetchFixCiPrompt(taskId: String): String?
     suspend fun sendFixCiPrompt(taskId: String, prompt: String)
     suspend fun fetchCloudHandoff(taskId: String): CloudHandoff
-    suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean)
+    suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean, commit: Boolean = false)
     suspend fun sendProjectChatMessage(projectId: String, text: String): RemoteProjectChatSendResult
     suspend fun closeTask(taskId: String, force: Boolean): List<String>
     fun getTerminalBuffer(agentId: String): TerminalBuffer

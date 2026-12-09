@@ -146,9 +146,13 @@ class DemoSessionTest {
         val client: PhoneClient = DemoSession()
         val handoff = client.fetchCloudHandoff("demo-terminal")
         assertTrue(handoff.available && handoff.canPush)
+        assertNotNull(handoff.uncommitted)
+        assertNotNull(handoff.prompts)
         assertFalse(client.fetchCloudHandoff("demo-review").available)
-        client.startCloudHandoff("demo-terminal", "Keep going", push = true)
-        assertTrue(client.getTerminalBuffer("demo-terminal").screen.text().contains("No cloud session started"))
+        client.startCloudHandoff("demo-terminal", "Keep going", push = true, commit = true)
+        val screenText = client.getTerminalBuffer("demo-terminal").screen.text()
+        assertTrue(screenText.contains("Sample changes committed"))
+        assertTrue(screenText.contains("No cloud session started"))
     }
 
     @Test

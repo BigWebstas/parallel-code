@@ -52,4 +52,28 @@ class PromptHistoryStoreTest {
         val reread = PromptHistoryStore(prefs)
         assertEquals(listOf("hello"), reread.history("a"))
     }
+
+    @Test
+    fun persistsDraftsPerAgentAndClearsWhenBlank() {
+        assertEquals("", store.draft("a"))
+        store.saveDraft("a", "work in progress")
+        store.saveDraft("b", "other draft")
+
+        val reread = PromptHistoryStore(prefs)
+        assertEquals("work in progress", reread.draft("a"))
+        assertEquals("other draft", reread.draft("b"))
+
+        reread.saveDraft("a", "   ")
+        assertEquals("", PromptHistoryStore(prefs).draft("a"))
+        assertEquals("other draft", PromptHistoryStore(prefs).draft("b"))
+    }
+
+    @Test
+    fun evictsLeastRecentlyUpdatedDraftPastCap() {
+        repeat(PromptHistoryStore.MAX_AGENTS + 3) { i ->
+            store.saveDraft("agent-$i", "draft $i")
+        }
+        assertEquals("", store.draft("agent-0"))
+        assertEquals("draft ${PromptHistoryStore.MAX_AGENTS + 2}", store.draft("agent-${PromptHistoryStore.MAX_AGENTS + 2}"))
+    }
 }

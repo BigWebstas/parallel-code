@@ -205,21 +205,27 @@ internal class DemoSession : PhoneClient {
     override suspend fun fetchCloudHandoff(taskId: String): CloudHandoff {
         val task = task(taskId)
         if (task.isChat) return CloudHandoff(available = false, reason = "Sample chats stay on this demo desktop.")
+        val committingPrompt = "Continue this task: ${task.taskName}\nThe branch has the work so far."
+        val leavingBehindPrompt =
+            "Continue this task: ${task.taskName}\nThe branch has the committed work so far; uncommitted local edits stayed on the desktop."
         return CloudHandoff(
             available = true,
-            prompt = "Continue this task: ${task.taskName}\nThe branch has the work so far.",
+            prompt = committingPrompt,
             branchName = "demo/${task.taskId}",
             canPush = true,
+            uncommitted = CloudUncommitted(count = 2, untracked = 0, paths = listOf("src/auth.ts", "src/auth.test.ts")),
+            prompts = CloudPrompts(committing = committingPrompt, leavingBehind = leavingBehindPrompt),
         )
     }
 
-    override suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean) {
+    override suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean, commit: Boolean) {
         requireControl()
         if (prompt.isBlank() || prompt.length > MAX_CLOUD_PROMPT_LENGTH) throw ApiException("Enter a sample cloud prompt.")
         val task = task(taskId)
         if (task.isChat) throw ApiException("Sample chats stay on this demo desktop.")
+        val committed = if (push && commit) "Sample changes committed. " else ""
         val pushed = if (push) "Sample branch pushed. " else ""
-        appendTerminal(task.agentId, "\r\n${pushed}Demo cloud session requested: $prompt\r\nNo cloud session started.\r\n")
+        appendTerminal(task.agentId, "\r\n$committed${pushed}Demo cloud session requested: $prompt\r\nNo cloud session started.\r\n")
         updateTask(taskId) { it.copy(lastLine = "Sample cloud handoff; nothing left this phone") }
     }
 
@@ -295,7 +301,7 @@ internal class DemoSession : PhoneClient {
             "send" -> {
                 val text = params.optString("text").trim()
                 if (text.isEmpty()) throw ApiException("Write a message first.")
-                if (text.length > 60_000) throw ApiException("This sample message is too long.")
+                validateChatMessageSize(text)?.let { throw ApiException(it) }
                 flow.value = current.copy(status = "idle", items = current.items + listOf(item("user", text),
                     item("assistant", "Demo reply received. Your message stays on this phone; no AI service was called.")))
             }

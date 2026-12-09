@@ -521,12 +521,14 @@ class RemoteClient(
     override suspend fun fetchCloudHandoff(taskId: String): CloudHandoff =
         parseCloudHandoff(api("GET", cloudPath(taskId), null, pairedTokenOrThrow(), slow = true))
 
-    /** Push the branch when asked, then start the cloud session on the desktop. */
-    override suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean) {
+    /** Push the branch when asked (optionally committing uncommitted changes first), then start the cloud session on the desktop. */
+    override suspend fun startCloudHandoff(taskId: String, prompt: String, push: Boolean, commit: Boolean) {
+        val body = JSONObject().put("prompt", prompt).put("push", push)
+        if (commit) body.put("commit", true)
         api(
             "POST",
             cloudPath(taskId),
-            JSONObject().put("prompt", prompt).put("push", push),
+            body,
             pairedTokenOrThrow(),
             slow = true,
         )
@@ -811,8 +813,8 @@ class RemoteClient(
 
     /** One of the desktop's chat actions (send, interrupt, respond, …); needs pairing. */
     override suspend fun sendChatAction(agentId: String, action: String, params: JSONObject) {
-        if (params.toString().toByteArray().size > MAX_CHAT_MESSAGE_LENGTH) {
-            throw IOException("This message is too long to send from a phone.")
+        if (params.toString().toByteArray(Charsets.UTF_8).size > MAX_CHAT_MESSAGE_BYTES) {
+            throw IOException(CHAT_MESSAGE_TOO_LONG)
         }
         request(
             JSONObject()
@@ -1039,8 +1041,6 @@ class RemoteClient(
         const val REQUEST_TIMEOUT_MS = 10_000L
         const val OTHER_COMPUTERS_POLL_MS = 60_000L
 
-        // The server drops a socket message past 64 KiB; leave room for the envelope.
-        const val MAX_CHAT_MESSAGE_LENGTH = 60_000
         const val MAX_INPUT_LENGTH = 4096
         // The server's MAX_SCROLL_LINES: wheel turns in one scroll message.
         const val MAX_SCROLL_LINES = 100

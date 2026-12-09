@@ -71,6 +71,8 @@ class PhoneViewModel internal constructor(application: Application, internal val
     val client: PhoneClient = demo ?: phoneApp.client
     val settingsStore = demo?.settings ?: phoneApp.settings
     val promptHistory = demo?.promptHistory ?: phoneApp.promptHistory
+    /** Per-agent queued follow-up messages kept across task switches for this session. */
+    val chatQueue = ChatQueueStore()
     // A separate in-memory session: never attached to the real client or saved credentials.
     internal val demoSession = MutableStateFlow<DemoSession?>(null)
 
@@ -675,6 +677,7 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                             quickReplies = quickReplies,
                             sendQuickReplies = sendQuickReplies,
                             promptHistory = model.promptHistory,
+                            chatQueue = model.chatQueue,
                             pageLabel = pageLabel,
                             onBack = { screenKey = "agents" },
                             onPair = { screenKey = "pair" },
