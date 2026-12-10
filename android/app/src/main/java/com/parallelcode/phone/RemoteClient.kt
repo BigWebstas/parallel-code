@@ -136,6 +136,15 @@ class RemoteClient(
     private val _state = MutableStateFlow(ConnectionState(link = credentials.link))
     override val state: StateFlow<ConnectionState> = _state.asStateFlow()
 
+    // Declared before the init block: its Main.immediate collector runs at once and reads `started`.
+    private val _started = MutableStateFlow(false)
+    val isStarted: StateFlow<Boolean> = _started.asStateFlow()
+    private var started: Boolean
+        get() = _started.value
+        set(value) {
+            _started.value = value
+        }
+
     init {
         scope.launch { combine(vpnActive, wifiSsid) { _, _ -> }.collect { onVpnPolicyChanged() } }
     }
@@ -161,13 +170,6 @@ class RemoteClient(
     // OkHttp queues sends before the socket opens, which would put them ahead of the auth message.
     private var socketOpen = false
     private var authKind = TokenKind.MOBILE
-    private val _started = MutableStateFlow(false)
-    val isStarted: StateFlow<Boolean> = _started.asStateFlow()
-    private var started: Boolean
-        get() = _started.value
-        set(value) {
-            _started.value = value
-        }
     private val _lastSync = MutableStateFlow(0L)
     /** Monotonic timestamp of the latest agent or usage reading, so unchanged polls still advance the widget clock. */
     val lastSync: StateFlow<Long> = _lastSync.asStateFlow()
