@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -842,6 +843,8 @@ internal fun AgentCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Surface(
+                    // Capped so a long project name cannot squeeze the task name off the card.
+                    modifier = Modifier.widthIn(max = 200.dp),
                     shape = MaterialTheme.shapes.large,
                     color = statusColor.copy(alpha = 0.12f),
                     border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
@@ -857,8 +860,21 @@ internal fun AgentCard(
                                 .clip(CircleShape)
                                 .background(statusColor.copy(alpha = dotAlpha)),
                         )
+                        // "Project – Working": the project gives way before the status does.
+                        agent.projectName?.takeIf { it.isNotBlank() }?.let { project ->
+                            Text(
+                                "$project –",
+                                Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Text(
                             statusText,
+                            maxLines = 1,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = statusColor,
