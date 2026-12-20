@@ -196,13 +196,10 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
+                            TaskHeaderSubtitle(
+                                agent,
                                 (if (suspended) "Suspended" else chat?.let { chatStatusLabel(it) } ?: statusLabel(state)) +
                                     (pageLabel?.let { " · $it" } ?: ""),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AppTheme.extra.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
