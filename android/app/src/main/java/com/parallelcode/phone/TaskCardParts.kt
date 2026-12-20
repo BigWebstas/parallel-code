@@ -47,6 +47,27 @@ internal fun TaskCardMeta(agent: RemoteAgent) {
 }
 
 /**
+ * A task screen's subtitle: the project's mark and name ahead of [status], so the reader always
+ * knows which project's terminal or chat is open.
+ */
+@Composable
+internal fun TaskHeaderSubtitle(agent: RemoteAgent?, status: String) {
+    val project = agent?.projectName?.takeIf { it.isNotBlank() }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (project != null) {
+            ProjectMark(parseCssColor(agent.projectColor) ?: AppTheme.extra.textMuted, agent.projectIcon)
+        }
+        Text(
+            listOfNotNull(project, status).joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.extra.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
  * The board card's PR row: a chip that opens the pull request, what its checks say, and whether
  * the desktop is babysitting it. Babysitting is switched on the computer; the phone only shows it.
  */
