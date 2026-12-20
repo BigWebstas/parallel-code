@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isClaudeCommand, withClaudeHookSettings } from './launch-args.js';
+import { isClaudeCommand, launchesClaude, withClaudeHookSettings } from './launch-args.js';
 
 describe('withClaudeHookSettings', () => {
   it('appends --settings for claude, including absolute paths', () => {
@@ -17,6 +17,18 @@ describe('withClaudeHookSettings', () => {
   it('leaves other agents and wrapper scripts untouched', () => {
     expect(withClaudeHookSettings('codex', ['resume'], '/s.json')).toEqual(['resume']);
     expect(withClaudeHookSettings('/opt/my-claude-wrapper', [], '/s.json')).toEqual([]);
+  });
+
+  it('appends --settings through a wrapper that launches claude as its first argument', () => {
+    expect(withClaudeHookSettings('caveman', ['claude', '--continue'], '/s.json')).toEqual([
+      'claude',
+      '--continue',
+      '--settings',
+      '/s.json',
+    ]);
+    expect(launchesClaude('caveman', ['claude'])).toBe(true);
+    expect(launchesClaude('caveman', ['--verbose', 'claude'])).toBe(false);
+    expect(launchesClaude('caveman', [])).toBe(false);
   });
 
   it('respects a user-supplied --settings instead of stacking a second one', () => {
