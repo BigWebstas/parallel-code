@@ -27,10 +27,12 @@ internal class DemoSession : PhoneClient {
     private val notes = mutableMapOf<String, String>()
     private val diffs = mutableMapOf<String, TaskDiff>()
     private val terminals = mutableMapOf<String, TerminalBuffer>()
-    private val usage = listOf(
-        ProviderUsage("Demo subscription", UsageWindow(32.0, null), UsageWindow(18.0, null), "ready", null),
-        ProviderUsage("Demo credits", null, null, "ready", null, CreditUsage(2.50, 20.0, "USD", 12.5)),
-    )
+    override val usage = MutableStateFlow(
+        listOf(
+            ProviderUsage("Demo subscription", UsageWindow(32.0, null), UsageWindow(18.0, null), "ready", null),
+            ProviderUsage("Demo credits", null, null, "ready", null, CreditUsage(2.50, 20.0, "USD", 12.5)),
+        ),
+    ).asStateFlow()
 
     init {
         chats["demo-review"] = MutableStateFlow(chat("Review the sample welcome screen and answer the requests below.").copy(
@@ -169,7 +171,7 @@ internal class DemoSession : PhoneClient {
         return diffs[taskId] ?: TaskDiff(SAMPLE_DIFF, false, false)
     }
 
-    override suspend fun fetchUsage() = usage
+    override suspend fun fetchUsage() = usage.value
 
     override suspend fun fetchMergeReadiness(taskId: String): MergeReadiness {
         val task = task(taskId)

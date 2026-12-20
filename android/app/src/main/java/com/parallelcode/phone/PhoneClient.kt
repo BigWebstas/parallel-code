@@ -9,6 +9,8 @@ interface PhoneClient {
     val agents: StateFlow<List<RemoteAgent>>
     val computers: StateFlow<List<SavedComputer>>
     val latencyMs: StateFlow<Long?>
+    /** The latest usage snapshot from any fetch: the usage card's poll, pull-to-refresh, a reconnect or the background poll. */
+    val usage: StateFlow<List<ProviderUsage>>
     fun start(holder: String)
     fun stop(holder: String)
     fun link(link: ConnectionLink)
