@@ -37,7 +37,11 @@ import {
   invalidateAgentActivity,
 } from '../agent-hooks/observations.js';
 import { HOOK_PTY_ENV_KEYS } from '../agent-hooks/hook-script.js';
-import { isClaudeCommand, withClaudeHookSettings } from '../agent-hooks/launch-args.js';
+import {
+  isClaudeCommand,
+  launchesClaude,
+  withClaudeHookSettings,
+} from '../agent-hooks/launch-args.js';
 import { hasCodexHookOverride, isCodexCommand } from '../agent-hooks/codex-hooks.js';
 import { createProgramStatusReporter } from '../agent-hooks/program-status.js';
 import {
@@ -815,7 +819,7 @@ export function applyAgentHookLaunch(
   spawnEnv: Record<string, string>,
   launchId: string,
 ): string[] {
-  if (!agentHookRuntime || args.isShell || args.dockerMode || !isClaudeCommand(command)) {
+  if (!agentHookRuntime || args.isShell || args.dockerMode || !launchesClaude(command, args.args)) {
     return args.args;
   }
   Object.assign(spawnEnv, agentHookRuntime.buildPtyEnv(args.agentId, args.taskId, launchId));
