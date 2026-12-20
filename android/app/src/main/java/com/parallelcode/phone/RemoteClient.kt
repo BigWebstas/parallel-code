@@ -536,8 +536,8 @@ class RemoteClient(
 
     private val usageRoute = MissingRoutes()
 
-    /** The last usage snapshot fetched, for the widget. */
-    val usage: StateFlow<List<ProviderUsage>> = _usage.asStateFlow()
+    /** The last usage snapshot fetched, for the usage card and the widget. */
+    override val usage: StateFlow<List<ProviderUsage>> = _usage.asStateFlow()
 
     /**
      * Close a task on the desktop: stops its agents and removes its worktree. Unless [force], the

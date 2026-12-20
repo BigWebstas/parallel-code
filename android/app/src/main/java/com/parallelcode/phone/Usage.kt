@@ -23,9 +23,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -176,13 +176,15 @@ private const val USAGE_POLL_MS = 60_000L
 /** The desktop status bar's subscription meters. Hidden until the desktop has a snapshot. */
 @Composable
 fun UsageStrip(client: PhoneClient, connected: Boolean) {
-    var usage by remember { mutableStateOf<List<ProviderUsage>>(emptyList()) }
+    // Follows the client's snapshot, so pull-to-refresh, reconnects and the background poll show
+    // here too, and the card keeps its reading when scrolled away and back.
+    val usage by client.usage.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
     // Reads on every (re)connect and tap, then once a minute.
-    LaunchedEffect(connected, refresh) {
+    LaunchedEffect(client, connected, refresh) {
         while (connected) {
             try {
-                usage = client.fetchUsage()
+                client.fetchUsage()
             } catch (_: ApiException) {
                 // Keep the last snapshot; the connection status already reports outages.
             }
