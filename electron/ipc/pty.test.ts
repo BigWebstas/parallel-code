@@ -128,10 +128,13 @@ import {
   validateCommand,
   writeToAgent,
   writeAgentPrompt,
+  writeDocumentPrompt,
   getAgentInputBlocker,
 } from './pty.js';
 import { startAgentHookServer } from '../agent-hooks/server.js';
 import { setProjectAgentEnv } from './project-env.js';
+import { taskCpuLimit } from '../task-cpu/controller.js';
+import { forgetSandboxedWorktree, sandboxedWorktreeOf } from './sandboxed-worktrees.js';
 
 let tempPaths: string[] = [];
 let agentCounter = 0;
@@ -373,6 +376,29 @@ describe('spawnAgent project env', () => {
   });
 });
 
+describe('spawnAgent task CPU limit', () => {
+  it('uses the native launcher and releases the PTY process on exit', async () => {
+    const release = vi.fn();
+    const track = vi.spyOn(taskCpuLimit, 'track').mockReturnValue(release);
+    const launch = { command: '/cpu-wrapper', args: ['claude', '--print', 'hello'] };
+    vi.spyOn(taskCpuLimit, 'command').mockReturnValue(launch);
+    await spawnAgent(createMockNotify(), buildSpawnArgs({ dockerMode: false }));
+    expect(getLastSpawnCall()).toMatchObject(launch);
+    const proc = mockPtySpawn.mock.results[0].value as ReturnType<typeof mockPtySpawn>;
+    expect(track).toHaveBeenCalledExactlyOnceWith(proc.pid);
+    proc.emitExit({ exitCode: 0, signal: undefined });
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the Docker CLI outside the native task budget', async () => {
+    const wrap = vi.spyOn(taskCpuLimit, 'command');
+    const track = vi.spyOn(taskCpuLimit, 'track');
+    await spawnAgent(createMockNotify(), buildSpawnArgs({ dockerMode: true }));
+    expect(wrap).not.toHaveBeenCalled();
+    expect(track).not.toHaveBeenCalled();
+  });
+});
+
 describe('spawnAgent docker mode', () => {
   it('uses --network host (not --add-host, which is incompatible with host networking on Linux)', async () => {
     await spawnAgent(createMockNotify(), buildSpawnArgs({ cwd: '/workspace/project' }));
@@ -494,21 +520,30 @@ describe('spawnAgent docker mode', () => {
     expect(logged).not.toContain('split-secret');
   });
 
-  it('redacts shell command strings in spawn debug logs', async () => {
-    await spawnAgent(
-      createMockNotify(),
-      buildSpawnArgs({
-        command: '/bin/sh',
-        args: ['-c', 'codex exec "prompt containing private context"'],
-        dockerMode: false,
-      }),
-    );
+  it.each([false, true])(
+    'redacts shell commands in spawn logs with a CPU wrapper: %s',
+    async (wrapped) => {
+      if (wrapped) {
+        vi.spyOn(taskCpuLimit, 'command').mockImplementation((command, args) => ({
+          command: '/app/mac-helper',
+          args: ['exec', '/temporary-gate', command, ...args],
+        }));
+      }
+      await spawnAgent(
+        createMockNotify(),
+        buildSpawnArgs({
+          command: '/bin/sh',
+          args: ['-c', 'codex exec "prompt containing private context"'],
+          dockerMode: false,
+        }),
+      );
 
-    const ctx = getSpawnCommandLogCtx();
+      const ctx = getSpawnCommandLogCtx();
 
-    expect(ctx.command).toBe('/bin/sh');
-    expect(ctx.args).toEqual(['-c', '<redacted>']);
-  });
+      expect(ctx.command).toBe('/bin/sh');
+      expect(ctx.args).toEqual(['-c', '<redacted>']);
+    },
+  );
 
   it('redacts a setup script run inside Docker, whose -e is not a docker flag', async () => {
     await spawnAgent(
@@ -849,46 +884,72 @@ describe('spawnAgent docker mode', () => {
   });
 
   describe('dockerMountWorktreeParent', () => {
-    it('mounts parent directory when dockerMountWorktreeParent is true', async () => {
-      await spawnAgent(
-        createMockNotify(),
-        buildSpawnArgs({
-          cwd: '/Users/alice/git/my-repo/.worktrees/task/coordinator-abc',
-          dockerMountWorktreeParent: true,
-        }),
-      );
-
-      const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
-      // Parent directory should be mounted
-      expect(volumeFlags).toContain(
-        '/Users/alice/git/my-repo/.worktrees/task:/Users/alice/git/my-repo/.worktrees/task',
-      );
-      // Coordinator worktree itself still mounted
-      expect(volumeFlags).toContain(
-        '/Users/alice/git/my-repo/.worktrees/task/coordinator-abc:/Users/alice/git/my-repo/.worktrees/task/coordinator-abc',
-      );
-    });
-
-    it('mounts the main git dir a relative worktree pointer names', async () => {
+    /** A repository with a linked worktree at `.worktrees/task/<name>`, as git makes one. */
+    function linkedWorktree(name: string): { repo: string; worktree: string; gitDir: string } {
       const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pty-gitdir-')));
-      try {
-        const worktree = path.join(repo, '.worktrees', 'task', 'child');
-        fs.mkdirSync(path.join(repo, '.git', 'objects'), { recursive: true });
-        fs.mkdirSync(path.join(repo, '.git', 'worktrees', 'child'), { recursive: true });
-        fs.mkdirSync(worktree, { recursive: true });
-        // What `git worktree add --relative-paths` writes.
-        fs.writeFileSync(path.join(worktree, '.git'), 'gitdir: ../../../.git/worktrees/child\n');
+      const worktree = path.join(repo, '.worktrees', 'task', name);
+      const gitDir = path.join(repo, '.git', 'worktrees', name);
+      fs.mkdirSync(path.join(repo, '.git', 'objects'), { recursive: true });
+      fs.mkdirSync(path.join(repo, '.git', 'refs'), { recursive: true });
+      // Every repository has one; without it the mounts can't tell whether the disk ignores case.
+      fs.writeFileSync(
+        path.join(repo, '.git', 'config'),
+        '[core]\n\trepositoryformatversion = 0\n',
+      );
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.mkdirSync(worktree, { recursive: true });
+      fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n');
+      fs.writeFileSync(path.join(gitDir, 'gitdir'), `${path.join(worktree, '.git')}\n`);
+      // What `git worktree add --relative-paths` writes.
+      fs.writeFileSync(path.join(worktree, '.git'), `gitdir: ../../../.git/worktrees/${name}\n`);
+      return { repo, worktree, gitDir };
+    }
 
+    it('shows sibling worktrees read-only and keeps the .git file read-only', async () => {
+      const { repo, worktree } = linkedWorktree('coordinator-abc');
+      try {
         await spawnAgent(
           createMockNotify(),
           buildSpawnArgs({ cwd: worktree, dockerMountWorktreeParent: true }),
         );
 
-        const mainGitDir = path.join(repo, '.git');
-        expect(getFlagValues(getLastSpawnCall().args, '-v')).toContain(
-          `${mainGitDir}:${mainGitDir}`,
-        );
+        const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
+        const parent = path.dirname(worktree);
+        expect(volumeFlags).toContain(`${parent}:${parent}:ro`);
+        // The worktree itself is still writable, all but its .git file.
+        expect(volumeFlags).toContain(`${worktree}:${worktree}`);
+        const pointer = path.join(worktree, '.git');
+        expect(volumeFlags).toContain(`${pointer}:${pointer}:ro`);
+        expect(sandboxedWorktreeOf(worktree)).toBe(worktree);
       } finally {
+        forgetSandboxedWorktree(worktree);
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('lets git in the container commit without making the repository config writable', async () => {
+      const { repo, worktree, gitDir } = linkedWorktree('child');
+      try {
+        await spawnAgent(
+          createMockNotify(),
+          buildSpawnArgs({ cwd: worktree, dockerMountWorktreeParent: true }),
+        );
+
+        const volumeFlags = getFlagValues(getLastSpawnCall().args, '-v');
+        const mainGitDir = path.join(repo, '.git');
+        expect(volumeFlags).toContain(`${mainGitDir}:${mainGitDir}:ro`);
+        for (const dir of ['objects', 'refs', 'logs']) {
+          const p = path.join(mainGitDir, dir);
+          expect(volumeFlags).toContain(`${p}:${p}`);
+        }
+        expect(volumeFlags).toContain(`${gitDir}:${gitDir}`);
+        for (const file of ['commondir', 'gitdir', 'config.worktree']) {
+          const p = path.join(gitDir, file);
+          expect(volumeFlags).toContain(`${p}:${p}:ro`);
+        }
+        expect(fs.readFileSync(path.join(gitDir, 'config.worktree'), 'utf8')).toBe('');
+      } finally {
+        forgetSandboxedWorktree(worktree);
         fs.rmSync(repo, { recursive: true, force: true });
       }
     });
@@ -1037,6 +1098,21 @@ describe('PTY hook launch ownership', () => {
     await spawnAgent(createMockNotify(), codexSpawnArgs('agent-codex-own', own));
     expect(lastSpawn().args).toEqual(own);
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('leaves out an extra folder that is gone, which would stop Copilot from starting', async () => {
+    const kept = makeTempHome([]);
+    const args = ['--add-dir', '/no/such/folder', '--add-dir', kept];
+    await spawnAgent(
+      createMockNotify(),
+      buildSpawnArgs({
+        agentId: 'agent-copilot-dirs',
+        command: 'copilot',
+        args,
+        dockerMode: false,
+      }),
+    );
+    expect(lastSpawn().args).toEqual(['--add-dir', kept]);
   });
 
   it('reads arbitrary program status only from a launch without hooks', async () => {
@@ -1649,6 +1725,84 @@ describe('peer prompt delivery', () => {
 
   afterEach(() => vi.useRealTimers());
 
+  it('refuses document input over an unfinished phone draft', async () => {
+    const { args, proc } = await launch();
+    writeToAgent(args.agentId, 'unsent phone draft');
+    await expect(
+      writeDocumentPrompt(args.taskId, args.agentId, 'Ask', () => false),
+    ).rejects.toThrow('unsent input');
+    expect(proc.write.mock.calls).toEqual([['unsent phone draft']]);
+  });
+
+  it('does not release a document prompt when Ctrl+U leaves text after the cursor', async () => {
+    const { args, proc } = await launch();
+    writeToAgent(args.agentId, 'unsent fragment');
+    writeToAgent(args.agentId, '\x1b[H');
+    writeToAgent(args.agentId, '\x15');
+    expect(getAgentInputBlocker(args.agentId)).toBe('unsent-input');
+    await expect(
+      writeDocumentPrompt(args.taskId, args.agentId, 'Ask', () => false),
+    ).rejects.toThrow('unsent input');
+    expect(proc.write).toHaveBeenCalledTimes(3);
+  });
+
+  it('releases document prompts once Ctrl+U clears a draft typed up to the cursor', async () => {
+    const { args } = await launch();
+    writeToAgent(args.agentId, 'unsent fragment');
+    writeToAgent(args.agentId, '\x15');
+    expect(getAgentInputBlocker(args.agentId)).not.toBe('unsent-input');
+    vi.advanceTimersByTime(5_000);
+    expect(getAgentInputBlocker(args.agentId)).toBeNull();
+  });
+
+  it('keeps holding after Ctrl+U on a draft that spans lines', async () => {
+    const { args } = await launch();
+    writeToAgent(args.agentId, 'first line');
+    writeToAgent(args.agentId, '\x1b\r');
+    writeToAgent(args.agentId, 'second line');
+    writeToAgent(args.agentId, '\x15');
+    expect(getAgentInputBlocker(args.agentId)).toBe('unsent-input');
+  });
+
+  it('submits the document alone and preserves competing phone input as a draft', async () => {
+    const { args, proc } = await launch();
+    writeToAgent(args.agentId, '\x15');
+    const delivery = writeDocumentPrompt(args.taskId, args.agentId, 'Ask', () => false);
+    writeToAgent(args.agentId, 'new phone draft');
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await delivery).toBe(true);
+    expect(proc.write.mock.calls).toEqual([
+      ['\x15'],
+      ['\x1b[I'],
+      ['\x1b[200~Ask\x1b[201~'],
+      ['\r'],
+      ['new phone draft'],
+    ]);
+    expect(getAgentInputBlocker(args.agentId)).toBe('unsent-input');
+  });
+
+  it('withholds document Enter when the agent asks for input during paste', async () => {
+    const { args, proc } = await launch();
+    const { agentId, taskId } = args;
+    const launchId = getAgentActivityEvidence(agentId)?.launchId;
+    if (!launchId) throw new Error('Missing launch');
+    const delivery = writeDocumentPrompt(taskId, agentId, 'Ask', () => false);
+    observeAgentHook({
+      agentId,
+      taskId,
+      launchId,
+      at: Date.now(),
+      event: 'PermissionRequest',
+      state: 'waiting',
+      prompt: 'permission',
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await delivery).toMatchObject({
+      pasteError: expect.stringContaining('needs your input'),
+    });
+    expect(proc.write).not.toHaveBeenCalledWith('\r');
+  });
+
   it('refuses output that is still being parsed, without writing', async () => {
     const { args, proc } = await launch();
     proc.emitData('\r\x1b[2Kworking');
@@ -1806,7 +1960,7 @@ describe('peer prompt delivery', () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(await writeAgentPrompt(args.agentId, 'peer', () => {})).toBe(false);
       expect(proc.write.mock.calls).toEqual([[draft]]);
-      writeToAgent(args.agentId, '\x15');
+      writeToAgent(args.agentId, '\x03');
       expect(await writeAgentPrompt(args.agentId, 'peer', () => {})).toBe(false);
       await vi.advanceTimersByTimeAsync(5_000);
       writeToAgent(args.agentId, '\x1b[I');
@@ -2028,6 +2182,27 @@ describe('validateCommand', () => {
 
   it('does not throw for a bare command found in PATH', () => {
     expect(() => validateCommand('sh')).not.toThrow();
+  });
+
+  it('looks a found command up once for the agents a restart brings back', () => {
+    const lookups = () =>
+      mockExecFileSync.mock.calls.filter(
+        ([command, args]) => command === 'which' && args?.[0] === 'restored-agent',
+      );
+    validateCommand('restored-agent');
+    validateCommand('restored-agent');
+    expect(lookups()).toHaveLength(1);
+  });
+
+  it('looks a missing command up again on every start', () => {
+    const lookups = () =>
+      mockExecFileSync.mock.calls.filter(
+        ([command, args]) => command === 'which' && args?.[0] === 'nonexistent-binary-xyz',
+      );
+    const before = lookups().length;
+    expect(() => validateCommand('nonexistent-binary-xyz')).toThrow(/not found in PATH/);
+    expect(() => validateCommand('nonexistent-binary-xyz')).toThrow(/not found in PATH/);
+    expect(lookups()).toHaveLength(before + 2);
   });
 
   it('throws for an empty command string', () => {

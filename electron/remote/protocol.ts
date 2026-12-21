@@ -90,14 +90,26 @@ export const REMOTE_BOARD_LANES = [
 ] as const;
 export type RemoteBoardLane = (typeof REMOTE_BOARD_LANES)[number];
 
-/** An agent the mobile "New Task" screen can launch, with the models it offers. */
+/** A model the mobile "New task" screen offers, with the reasoning levels it takes. */
+export interface RemoteModelChoice {
+  id: string;
+  label: string;
+  efforts: readonly string[];
+}
+
+/** An agent the mobile "New task" screen can launch, with the models it offers. */
 export interface RemoteAgentChoice {
   id: string;
   name: string;
-  /** The agent the desktop New Task dialog would preselect. */
+  /** The agent the desktop New task dialog would preselect. */
   isDefault: boolean;
   /** Model overrides; empty when the agent only runs with its configured model. */
-  models: { id: string; label: string }[];
+  models: RemoteModelChoice[];
+  /** Reasoning levels that apply while no model is picked; empty when it takes none. */
+  efforts: readonly string[];
+  /** What the agent's own arguments set, which "Default" keeps; empty when they set none. */
+  configuredModel: string;
+  configuredEffort: string;
 }
 
 /**
@@ -112,6 +124,20 @@ export interface RemoteTaskDiff {
   truncated: boolean;
   /** True when the task has no branch of its own, so there is nothing to compare. */
   unsupported?: boolean;
+}
+
+/** A text file in a task's folder; `truncated` when only its start was sent. */
+export interface RemoteTaskFile {
+  content: string;
+  truncated: boolean;
+}
+
+/** An image in a task's folder, for the phone's image list. */
+export interface RemoteTaskImage {
+  /** Relative to the task folder, with `/` separators. */
+  path: string;
+  /** Last modified, in ms since the epoch. */
+  modifiedAt: number;
 }
 
 /** One readiness row in a phone's merge dialog; mirrors the desktop's panel. */

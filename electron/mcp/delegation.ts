@@ -1,9 +1,8 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Coordinator } from './coordinator.js';
+import type { AgentChat } from '../chat/types.js';
 import type { CoordinatedTask } from './types.js';
 import { parseSignalDoneInput } from '../shared/completion-report.js';
 import { CLOSE_SUGGESTION_REASON_MAX } from '../shared/close-suggestion.js';
@@ -14,6 +13,10 @@ import {
   type CrossProjectReadAccess,
   type CrossProjectReadRequest,
 } from './cross-project-reads.js';
+import {
+  createCrossProjectCreates,
+  type CrossProjectCreateRequest,
+} from './cross-project-creates.js';
 import {
   coordinatorFollows,
   isKanbanAgentTaskId,
@@ -49,6 +52,7 @@ import {
   writeAgentPrompt,
   killAgent,
 } from '../ipc/pty.js';
+import { chatAcceptsPrompt, chatForSession, chatTranscript } from '../chat/peer-sessions.js';
 import { deleteTask } from '../ipc/tasks.js';
 import { errMessage, warn as logWarn } from '../log.js';
 import { projectTeardownOptions } from '../ipc/project-worktree.js';
@@ -73,8 +77,10 @@ import type {
   TaskProposalRequest,
   TaskProposalResult,
 } from '../shared/delegation-types.js';
+import { exec } from '../ipc/git-exec.js';
+import { cachedLookup, type CacheEntry } from '../ipc/git-diff-base.js';
+import { forgetSandboxedWorktree } from '../ipc/sandboxed-worktrees.js';
 
-const exec = promisify(execFile);
 const MAX_PROMPT_BYTES = 64 * 1024;
 // One sender may fill only a quarter of an inbox and a quarter of the global ceiling,
 // so a chatty agent cannot lock its peers out of a recipient or the project.
@@ -104,6 +110,8 @@ const WAITING_FOR_INPUT: Record<NonNullable<ReturnType<typeof getAgentInputBlock
   'unsent-input': 'Recipient has unsent input in its terminal',
   'recent-input': 'Waiting for recent input in the recipient to settle',
 };
+// How often waiting messages to Chat view sessions retry; the renderer polls terminals at 1s.
+const CHAT_DELIVERY_INTERVAL_MS = 1_000;
 // Peer text is untrusted; the envelope keeps it from reading as a user instruction.
 // Markers stay distinct on one line because the non-bracketed paste flattens newlines.
 const PEER_BEGIN = '--- begin peer message ---';
@@ -177,6 +185,16 @@ function isCheckoutCreator(task: Authority): boolean {
 }
 
 /**
+ * Whether peers can read and prompt this session: it runs in an agent terminal, or in the
+ * Chat view, whose transcript peers read and whose send action delivers their prompts.
+ */
+function isPeerTarget(session: SessionCaller): boolean {
+  if (chatForSession(session.agentId)) return true;
+  const meta = getAgentMeta(session.agentId);
+  return !!meta && !meta.isShell;
+}
+
+/**
  * Whether `git worktree list --porcelain -z` output names `realPath`. Git prints
  * each path as recorded, which need not be canonical (forward slashes on
  * Windows, a symlinked parent), so listed paths are compared by real path.
@@ -224,9 +242,25 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await exec('git', args, { cwd, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
 }
 
+const PROJECT_GIT_TTL = 30_000;
+interface ProjectGit {
+  commonDir: string;
+  /** `git worktree list --porcelain -z` output. */
+  worktrees: string;
+}
+async function readProjectGit(projectRoot: string): Promise<ProjectGit> {
+  const [common, worktrees] = await Promise.all([
+    git(projectRoot, 'rev-parse', '--git-common-dir'),
+    git(projectRoot, 'worktree', 'list', '--porcelain', '-z'),
+  ]);
+  return { commonDir: await realpath(resolve(projectRoot, common)), worktrees };
+}
+
 /** Identity comes only from acknowledged desktop lifecycle operations, never display broadcasts. */
 export class DelegationService {
   private readonly tasks = new Map<string, Authority>();
+  /** By project root; see `commonDirListing`. */
+  private readonly projectGit = new Map<string, CacheEntry<ProjectGit>>();
   private orchestrationEnabled: boolean;
   private orchestrationEpoch = 0;
   private readonly policies = new Map<string, ProjectDelegationPolicy>();
@@ -264,8 +298,19 @@ export class DelegationService {
   private readonly messageWaiters = new Set<() => void>();
   private readonly delivering = new Set<string>();
   private readonly readyMessages = new Map<string, number>();
+  private chatDeliveryTimer: ReturnType<typeof setInterval> | undefined;
   private readonly closes = new Map<string, Promise<{ detachedChildIds: string[] }>>();
   private readonly crossProject: ReturnType<typeof createCrossProjectReads>;
+  private readonly crossProjectCreates: ReturnType<typeof createCrossProjectCreates>;
+  /**
+   * Payload → launch of cross-project requests, kept once started: an agent whose call
+   * timed out while the user decided retries under a new request ID, possibly later.
+   * Forgotten when its task or its creator closes, so the same request then starts anew.
+   */
+  private readonly crossProjectLaunches = new Map<
+    string,
+    { promise: Promise<CreatedIndependentTask | ProposedTask>; taskId?: string }
+  >();
 
   constructor(
     private readonly options: {
@@ -283,6 +328,8 @@ export class DelegationService {
       ) => Promise<{ taskId: string; resumedSessionId: string | null }>;
       /** Asks the user; resolves true to allow. Agents never wait on it. */
       confirmCrossProjectRead: (request: CrossProjectReadRequest) => Promise<boolean>;
+      /** Asks the user; resolves true to allow. The creating agent waits for it. */
+      confirmCrossProjectCreate: (request: CrossProjectCreateRequest) => Promise<boolean>;
       /** Asks the renderer for lane, state and PR of tasks the coordinator follows. */
       createdTaskDetails?: (request: {
         coordinatorTaskId: string;
@@ -299,6 +346,7 @@ export class DelegationService {
   ) {
     this.orchestrationEnabled = options.orchestrationEnabled ?? true;
     this.crossProject = createCrossProjectReads(options.confirmCrossProjectRead);
+    this.crossProjectCreates = createCrossProjectCreates(options.confirmCrossProjectCreate);
   }
 
   /** Applies the saved per-creator cap; tasks already open past a lowered cap stay open. */
@@ -351,6 +399,27 @@ export class DelegationService {
     return task;
   }
 
+  /**
+   * The project's common git dir if its worktree list names `worktreePath`,
+   * else null. Startup registers a project's tasks one after another, so a
+   * listing that names the worktree serves a while; one that lacks it, such
+   * as a worktree created since, is read anew.
+   */
+  private async commonDirListing(
+    projectRoot: string,
+    worktreePath: string,
+  ): Promise<string | null> {
+    const read = () =>
+      cachedLookup(this.projectGit, projectRoot, PROJECT_GIT_TTL, () =>
+        readProjectGit(projectRoot),
+      );
+    const cached = await read();
+    if (await listsWorktree(cached.worktrees, worktreePath)) return cached.commonDir;
+    this.projectGit.delete(projectRoot);
+    const fresh = await read();
+    return (await listsWorktree(fresh.worktrees, worktreePath)) ? fresh.commonDir : null;
+  }
+
   async register(input: TaskAuthorityInput): Promise<void> {
     id(input.taskId, 'taskId');
     id(input.projectId, 'projectId');
@@ -368,16 +437,13 @@ export class DelegationService {
       realpath(input.worktreePath),
     ]);
     if (input.gitIsolation === 'worktree') {
-      const [projectCommon, taskCommon, worktrees] = await Promise.all([
-        git(projectRoot, 'rev-parse', '--git-common-dir'),
-        git(worktreePath, 'rev-parse', '--git-common-dir'),
-        git(projectRoot, 'worktree', 'list', '--porcelain', '-z'),
+      const [projectCommon, taskCommon] = await Promise.all([
+        this.commonDirListing(projectRoot, worktreePath),
+        git(worktreePath, 'rev-parse', '--git-common-dir').then((dir) =>
+          realpath(resolve(worktreePath, dir)),
+        ),
       ]);
-      const [a, b] = await Promise.all([
-        realpath(resolve(projectRoot, projectCommon)),
-        realpath(resolve(worktreePath, taskCommon)),
-      ]);
-      if (a !== b || !(await listsWorktree(worktrees, worktreePath)))
+      if (projectCommon === null || projectCommon !== taskCommon)
         throw new DelegationError('Task is not a worktree of this project');
       validateBranchName(input.branchName, 'branchName');
     }
@@ -469,7 +535,8 @@ export class DelegationService {
     if (
       typeof policy.allowPeerAccess !== 'boolean' ||
       typeof policy.projectName !== 'string' ||
-      (policy.confirmTasks !== undefined && typeof policy.confirmTasks !== 'boolean')
+      (policy.confirmTasks !== undefined && typeof policy.confirmTasks !== 'boolean') ||
+      (policy.takesTasks !== undefined && typeof policy.takesTasks !== 'boolean')
     )
       throw new DelegationError('Invalid project policy');
     this.policies.set(policy.projectId, {
@@ -478,6 +545,7 @@ export class DelegationService {
       projectName: policy.projectName.slice(0, 200),
       allowPeerAccess: policy.allowPeerAccess,
       confirmTasks: policy.confirmTasks !== false,
+      takesTasks: policy.takesTasks !== false,
     });
     this.closeUndeliverableMessages('Peer access disabled');
     this.options.persist();
@@ -656,6 +724,14 @@ export class DelegationService {
       );
     const requestId = id(params.requestId, 'requestId');
     const card = params.card === undefined ? undefined : text(params.card, 'card');
+    const target =
+      params.project === undefined
+        ? undefined
+        : this.otherProject(creatorTaskId, text(params.project, 'project'));
+    if (card !== undefined && target)
+      throw new DelegationError(
+        "card links a task to your own project's KANBAN.md; omit it when starting a task in another project",
+      );
     if (card !== undefined && !isKanbanAgentTaskId(creatorTaskId))
       throw new DelegationError('Only Project chat starts tasks from cards on KANBAN.md');
     if (card !== undefined && /[\r\n]/.test(card))
@@ -672,7 +748,13 @@ export class DelegationService {
         throw new DelegationError(error instanceof Error ? error.message : String(error));
       }
     }
-    const request = { creatorTaskId, name, prompt, ...(card !== undefined && { card }) };
+    const request = {
+      creatorTaskId,
+      name,
+      prompt,
+      ...(card !== undefined && { card }),
+      ...(target && { projectId: target.projectId }),
+    };
     const key = `${creatorTaskId}:${requestId}`;
     const payload = JSON.stringify(request);
     const previous = this.independentRequests.get(key);
@@ -681,13 +763,17 @@ export class DelegationService {
         throw new DelegationError('Request ID reused with a different assignment');
       return previous.promise;
     }
+    // The same task again from a retry under a new request ID; see crossProjectLaunches.
+    const launched = target && this.crossProjectLaunches.get(payload);
+    if (launched) return launched.promise;
     // A request proposed once stays a proposal, even after the user turns confirming off.
     // Confirming is on until the renderer's policy says off, so a missing policy fails safe.
-    if (
-      this.proposalRequests.has(key) ||
-      (isKanbanAgentTaskId(creatorTaskId) &&
-        this.policies.get(this.requireTask(creatorTaskId).projectId)?.confirmTasks !== false)
-    )
+    const confirmEach =
+      isKanbanAgentTaskId(creatorTaskId) &&
+      this.policies.get(this.requireTask(creatorTaskId).projectId)?.confirmTasks !== false;
+    // A proposal card names the project it starts in, so it confirms another project's
+    // task too; the session-wide dialog below is for agents that start tasks directly.
+    if (this.proposalRequests.has(key) || confirmEach)
       return this.propose(key, payload, { action: 'propose', ...request, requestId });
     const open = this.openCreatedBy(creatorTaskId);
     if (open >= this.maxIndependentPerCreator)
@@ -706,8 +792,14 @@ export class DelegationService {
       },
     });
     this.openIndependent.set(key, undefined);
-    const promise = this.options
-      .createIndependent({ ...request, requestId, launchId })
+    // shortcut: after a restart and confirming turned off, a retry of a request proposed
+    // for another project asks the dialog before the renderer answers with its card; ask
+    // the renderer first if that rare double confirmation ever matters.
+    const allowed = target
+      ? this.allowCrossProjectCreate(caller, target, { name, prompt })
+      : Promise.resolve();
+    const promise = allowed
+      .then(() => this.options.createIndependent({ ...request, requestId, launchId }))
       .then((created): CreatedIndependentTask | ProposedTask => {
         if (!('taskId' in created)) {
           // Proposed before a restart made this process forget it: the user's answer
@@ -736,7 +828,77 @@ export class DelegationService {
       })
       .finally(() => this.independentLaunches.delete(launchId));
     this.independentRequests.set(key, { payload, promise });
+    if (target) {
+      const launch: { promise: typeof promise; taskId?: string } = { promise };
+      this.crossProjectLaunches.set(payload, launch);
+      promise.then(
+        (created) => {
+          // A task closed before its launch resolved missed forgetLaunches; a proposal is
+          // answered where its card stands. Neither is a started task to reuse.
+          const taskId = 'taskId' in created ? created.taskId : undefined;
+          if (taskId && !this.tasks.get(taskId)?.closed) launch.taskId = taskId;
+          else this.crossProjectLaunches.delete(payload);
+        },
+        // A denied or failed launch may be asked for again.
+        () => this.crossProjectLaunches.delete(payload),
+      );
+    }
     return promise;
+  }
+
+  /**
+   * The project a `project` argument names, by ID or case-insensitive name, when it is
+   * not the creator's own. Unknown names fail with the names the agent can use.
+   */
+  private otherProject(
+    creatorTaskId: string,
+    value: string,
+  ): { projectId: string; projectName: string } | undefined {
+    const own = this.requireTask(creatorTaskId).projectId;
+    const wanted = value.trim().toLowerCase();
+    // Projects without a worktree to give a task are not offered, nor confused with one by name.
+    const projects = [...this.policies.values()].filter((p) => p.takesTasks || p.projectId === own);
+    const named = projects.filter((p) => p.projectName.trim().toLowerCase() === wanted);
+    // An agent naming its own project means it, whatever else shares the name.
+    if (named.some((p) => p.projectId === own)) return undefined;
+    // The dialog names the project, so two of the same name would be indistinguishable there.
+    if (named.length > 1)
+      throw new DelegationError(
+        `Several projects are named "${value.slice(0, 80)}"; ask the user to rename one of them.`,
+      );
+    const match = projects.find((p) => p.projectId === value) ?? named[0];
+    if (!match) {
+      const names = projects.map((p) => p.projectName).sort((a, b) => a.localeCompare(b));
+      throw new DelegationError(
+        `No project named "${value.slice(0, 80)}". Projects: ${names.join(', ').slice(0, 2000)}`,
+      );
+    }
+    return match.projectId === own
+      ? undefined
+      : { projectId: match.projectId, projectName: match.projectName };
+  }
+
+  /** Waits for the user's answer to this session starting tasks in another project. */
+  private async allowCrossProjectCreate(
+    caller: SessionCaller,
+    target: { projectId: string; projectName: string },
+    task: { name: string; prompt: string },
+  ): Promise<void> {
+    const creator = this.requireTask(caller.taskId);
+    const allowed = await this.crossProjectCreates.allowed({
+      sessionInstanceId: caller.sessionInstanceId,
+      taskName: creator.name,
+      projectName: this.projectOf(creator).projectName,
+      targetProjectId: target.projectId,
+      targetProjectName: target.projectName,
+      newTaskName: task.name,
+      newTaskPrompt: task.prompt,
+    });
+    if (!allowed)
+      throw new DelegationError(
+        `The user denied starting tasks in project "${target.projectName}" from this session. Do not retry; ask the user to start it there instead.`,
+        403,
+      );
   }
 
   /**
@@ -836,7 +998,7 @@ export class DelegationService {
         // Paused delegation holds every message, the coordinator's included.
         messagesPaused: task.delegationPaused === true || task.coordinatorMessagesHeld === true,
         sessions: sessions
-          .filter((s) => s.taskId === task.taskId && !getAgentMeta(s.agentId)?.isShell)
+          .filter((s) => s.taskId === task.taskId && isPeerTarget(s))
           .map((s) => ({ agentId: s.agentId, sessionInstanceId: s.sessionInstanceId })),
       };
     });
@@ -976,6 +1138,10 @@ export class DelegationService {
         return this.createIndependent(task.taskId, params, caller);
       if (params.relation !== 'child')
         throw new DelegationError("relation must be 'child' or 'independent'");
+      if (params.project !== undefined)
+        throw new DelegationError(
+          "Children work in your own project; use relation 'independent' to start a task in another project",
+        );
       this.creationGuard(task.taskId, caller);
       const requestId = id(params.requestId, 'requestId');
       const previous = this.requests.get(`${task.taskId}:${requestId}`);
@@ -1197,7 +1363,7 @@ export class DelegationService {
     if (
       !target ||
       target.agentId === caller.agentId ||
-      getAgentMeta(agentId)?.isShell ||
+      !isPeerTarget(target) ||
       (!across && !this.canContact(caller.taskId, target.taskId))
     )
       throw new DelegationError(
@@ -1231,7 +1397,7 @@ export class DelegationService {
         .filter(
           (s) =>
             s.agentId !== caller.agentId &&
-            !getAgentMeta(s.agentId)?.isShell &&
+            isPeerTarget(s) &&
             (this.canContact(caller.taskId, s.taskId) || this.listableAcross(caller, s.taskId)),
         )
         .map((s) => ({ ...this.peer(s), readOnly: !this.canContact(caller.taskId, s.taskId) }));
@@ -1276,9 +1442,7 @@ export class DelegationService {
         maxBytes > 65_536
       )
         throw new DelegationError('maxBytes must be between 1 and 65536');
-      const raw = getAgentScrollback(target.agentId);
-      if (raw === null) throw new DelegationError('Recipient exited', 404);
-      const decoded = Buffer.from(stripAnsi(Buffer.from(raw, 'base64').toString('utf8')));
+      const decoded = this.sessionOutput(target.agentId);
       return {
         ...this.projectOf(this.requireTask(target.taskId)),
         output: decoded.subarray(Math.max(0, decoded.length - maxBytes)).toString('utf8'),
@@ -1286,7 +1450,17 @@ export class DelegationService {
         observedAt: new Date().toISOString(),
       };
     }
-    return this.queueMessage(caller, target, params);
+    // Let the conversation link back to the thread even after its agent restarts.
+    return { ...this.queueMessage(caller, target, params), taskId: target.taskId };
+  }
+
+  /** What a peer reads of a session: its terminal scrollback, or its chat transcript. */
+  private sessionOutput(agentId: string): Buffer {
+    const chat = chatForSession(agentId);
+    if (chat) return Buffer.from(chatTranscript(chat.state));
+    const raw = getAgentScrollback(agentId);
+    if (raw === null) throw new DelegationError('Recipient exited', 404);
+    return Buffer.from(stripAnsi(Buffer.from(raw, 'base64').toString('utf8')));
   }
 
   private queueMessage(
@@ -1354,7 +1528,39 @@ export class DelegationService {
     this.messageRequests.set(caller.sessionInstanceId, requests);
     this.messageRequestCount++;
     this.messageChanged(message);
+    if (chatForSession(target.agentId)) this.scheduleChatDelivery();
     return this.receipt(message);
+  }
+
+  /**
+   * The renderer grants terminal deliveries, guarding the task composer's draft; a chat
+   * has no terminal input to guard and takes a message only while idle, so main retries
+   * its waiting messages here until none is left.
+   */
+  private scheduleChatDelivery(): void {
+    if (this.chatDeliveryTimer) return;
+    const tick = () => {
+      const waiting = [...this.messages.values()].filter(
+        (m) => m.state === 'waiting' && chatForSession(m.recipient.agentId),
+      );
+      if (!waiting.length) {
+        clearInterval(this.chatDeliveryTimer);
+        this.chatDeliveryTimer = undefined;
+        return;
+      }
+      if (!this.orchestrationEnabled) return;
+      // deliverMessage keeps each recipient's order: all but its first waiting message return.
+      for (const message of waiting)
+        void this.deliverMessage(message).catch((error: unknown) =>
+          logWarn('delegation', 'Chat message delivery failed', {
+            deliveryId: message.deliveryId,
+            err: errMessage(error),
+          }),
+        );
+    };
+    this.chatDeliveryTimer = setInterval(tick, CHAT_DELIVERY_INTERVAL_MS);
+    this.chatDeliveryTimer.unref?.();
+    tick();
   }
 
   private receipt(message: PeerMessage): {
@@ -1378,6 +1584,7 @@ export class DelegationService {
       this.messageRequests.delete(instance);
     }
     this.crossProject.forget(liveInstances);
+    this.crossProjectCreates.forget(liveInstances);
     for (const message of this.messages.values()) {
       if (
         message.state === 'waiting' &&
@@ -1464,6 +1671,8 @@ export class DelegationService {
       )
         throw new DelegationError('Recipient changed or delivery was canceled');
     };
+    const chat = chatForSession(agentId);
+    if (chat) return this.deliverToChat(message, chat, assertCurrent);
     const snapshot = getAgentPromptSnapshot(agentId);
     const readiness = snapshot ? getAgentPromptReadiness(snapshot.text) : undefined;
     if (!readiness?.ready) {
@@ -1512,6 +1721,41 @@ export class DelegationService {
       this.delivering.delete(agentId);
       // A still-waiting message already reported any new reason.
       if (message.state !== 'waiting') this.messageChanged(message);
+    }
+  }
+
+  /** A chat's idle state is exact, unlike a terminal's prompt, so it needs no settling time. */
+  private async deliverToChat(
+    message: PeerMessage,
+    chat: AgentChat,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    if (!chatAcceptsPrompt(chat)) {
+      this.setWaitingReason(
+        message,
+        chat.state.requests.length
+          ? 'Recipient is waiting for an answer in Chat'
+          : 'Recipient is working',
+      );
+      return;
+    }
+    const agentId = message.recipient.agentId;
+    this.delivering.add(agentId);
+    try {
+      assertCurrent();
+      await chat.send(
+        message.origin === 'user' ? message.prompt : peerEnvelope(message.sender, message.prompt),
+      );
+      message.state = 'delivered';
+      message.reason = undefined;
+    } catch (error) {
+      // The chat may have started the turn before failing; never send it twice.
+      message.state = 'closed';
+      message.deliveryFailed = true;
+      message.reason = `Delivery failed; inspect the recipient before resending: ${errMessage(error)}`;
+    } finally {
+      this.delivering.delete(agentId);
+      this.messageChanged(message);
     }
   }
 
@@ -1594,6 +1838,10 @@ export class DelegationService {
       case 'projectPolicy':
         this.updatePolicy(request.policy);
         return request.policy;
+      case 'projectRemoved':
+        // Nothing to save: policies only overlay projects the saved state still lists.
+        this.policies.delete(id(request.projectId, 'projectId'));
+        return { ok: true };
       case 'state': {
         const taskId = id(request.taskId);
         this.requireTask(taskId);
@@ -1861,6 +2109,9 @@ export class DelegationService {
   unregister(taskId: string): void {
     const task = this.tasks.get(taskId);
     if (task) task.closed = true;
+    // Its checkout stays; a later task there is no longer one a Docker agent writes.
+    if (task?.gitIsolation === 'direct' && task.dockerMode)
+      forgetSandboxedWorktree(task.worktreePath);
     this.forgetLaunches(taskId);
     this.expireMessages();
   }
@@ -1881,6 +2132,11 @@ export class DelegationService {
     for (const key of this.proposalRequests.keys())
       if (key.startsWith(prefix)) this.proposalRequests.delete(key);
     for (const key of this.attempts.keys()) if (key.startsWith(prefix)) this.attempts.delete(key);
+    for (const [payload, launch] of this.crossProjectLaunches) {
+      const { creatorTaskId } = JSON.parse(payload) as { creatorTaskId: string };
+      if (launch.taskId === taskId || creatorTaskId === taskId)
+        this.crossProjectLaunches.delete(payload);
+    }
   }
 
   /** Backend lifecycle fields override stale renderer snapshots after detach/stop/close. */

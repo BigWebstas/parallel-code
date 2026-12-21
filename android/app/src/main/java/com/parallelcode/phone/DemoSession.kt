@@ -38,11 +38,11 @@ internal class DemoSession : PhoneClient {
         chats["demo-review"] = MutableStateFlow(chat("Review the sample welcome screen and answer the requests below.").copy(
             requests = listOf(
                 ChatRequest("demo-approval", "approval", "Run the sample tests?", "Run tests",
-                    "Offline simulation: no commands will run.", emptyList(), false, true, "apply only to this demo session"),
+                    "Offline simulation: no commands will run.", emptyList(), false, true, "apply only to this demo session", emptyList()),
                 ChatRequest("demo-question", "question", "Choose a welcome message", null, null,
                     listOf(ChatQuestion("greeting", "Which greeting should the sample use?", false, false,
                         listOf(ChatOption("Welcome", "A short greeting"), ChatOption("Hello", "A friendly greeting")))),
-                    false, false, null),
+                    false, false, null, emptyList()),
             ),
         ))
         chats["demo-working"] = MutableStateFlow(chat("Simulated agent is working. Tap Stop to interrupt, then send another message.").copy(status = "working"))
@@ -131,11 +131,17 @@ internal class DemoSession : PhoneClient {
 
 
     override suspend fun fetchAgentChoices() = listOf(
-        MobileAgentChoice("demo-chat", "Demo chat agent", true, listOf(AgentModel("demo-model", "Sample model (offline)"))),
+        MobileAgentChoice(
+            "demo-chat",
+            "Demo chat agent",
+            true,
+            listOf(AgentModel("demo-model", "Sample model (offline)", listOf("low", "medium", "high"))),
+            efforts = listOf("low", "medium", "high"),
+        ),
         MobileAgentChoice("demo-terminal", "Demo terminal agent", false, emptyList()),
     )
 
-    override suspend fun createTask(projectId: String, name: String, prompt: String, agentId: String?, model: String?): String {
+    override suspend fun createTask(projectId: String, name: String, prompt: String, agentId: String?, model: String?, effort: String?): String {
         requireControl()
         if (prompt.isBlank() || name.isBlank()) throw ApiException("Describe the sample task first.")
         if (fetchProjects().none { it.id == projectId }) throw ApiException("Choose a sample project.")
@@ -165,6 +171,12 @@ internal class DemoSession : PhoneClient {
         task(taskId)
         return diffs[taskId] ?: TaskDiff(SAMPLE_DIFF, false, false)
     }
+
+    override suspend fun fetchTaskFile(taskId: String, path: String): TaskFile =
+        throw ApiException("The offline demo has no files.")
+
+    override suspend fun fetchTaskImage(taskId: String, path: String): ByteArray =
+        throw ApiException("The offline demo has no files.")
 
     override suspend fun fetchUsage() = usage.value
 
@@ -287,10 +299,10 @@ internal class DemoSession : PhoneClient {
                 val text = params.optString("text").trim()
                 if (text.isEmpty()) throw ApiException("Write a message first.")
                 if (text.length > 60_000) throw ApiException("This sample message is too long.")
-                flow.value = current.copy(status = "idle", items = current.items + listOf(item("user", text),
+                flow.value = current.copy(status = "ready", items = current.items + listOf(item("user", text),
                     item("assistant", "Demo reply received. Your message stays on this phone; no AI service was called.")))
             }
-            "interrupt" -> flow.value = current.copy(status = "idle", items = current.items + item("assistant", "Sample work interrupted. No real process was stopped."))
+            "interrupt" -> flow.value = current.copy(status = "ready", items = current.items + item("assistant", "Sample work interrupted. No real process was stopped."))
             "respond" -> {
                 val request = current.requests.firstOrNull { it.id == params.opt("requestId") }
                     ?: throw ApiException("This sample request is already answered.")
@@ -304,6 +316,14 @@ internal class DemoSession : PhoneClient {
                     else -> "Sample tests passed. No commands were run."
                 }
                 flow.value = current.copy(requests = current.requests.filterNot { it.id == request.id }, items = current.items + item("assistant", result))
+            }
+            "selectModel" -> {
+                if (current.status != "ready") throw ApiException("Wait for the sample agent to finish before changing models.")
+                val model = current.models.find { it.model == params.optString("model") }
+                    ?: throw ApiException("This sample model is not available.")
+                val effort = params.optString("reasoningEffort").ifEmpty { model.defaultReasoningEffort }
+                if (effort != null && effort !in model.reasoningEfforts) throw ApiException("The sample model does not support this reasoning level.")
+                flow.value = current.copy(model = model.model, reasoningEffort = effort)
             }
             else -> throw ApiException("Unknown sample action.")
         }
@@ -321,7 +341,7 @@ internal class DemoSession : PhoneClient {
         _agents.value = agents.value.map { if (it.taskId == id || it.agentId == id) transform(it) else it }
     }
     private fun item(kind: String, text: String) = ChatItem("demo-item-${++nextId}", kind, text, null)
-    private fun chat(text: String) = ChatState("idle", "Offline sample model", listOf(item("assistant", text)), emptyList(), null)
+    private fun chat(text: String) = ChatState("ready", "demo-model", null, CHAT_MODELS, listOf(item("assistant", text)), emptyList(), null)
     private fun agent(id: String, name: String, isChat: Boolean, attention: String, lastLine: String) = RemoteAgent(
         agentId = id, taskId = id, taskName = name, running = true, exitCode = null,
         lastLine = lastLine, projectName = "Sample project", agentName = if (isChat) "Demo chat agent" else "Demo terminal agent",
@@ -336,6 +356,11 @@ internal class DemoSession : PhoneClient {
     )
 
     private companion object {
+        val CHAT_MODELS = listOf(
+            ChatModel("demo-model", "Sample model", "medium", listOf("low", "medium", "high")),
+            ChatModel("demo-model-large", "Sample model large", "high", listOf("medium", "high", "max")),
+            ChatModel("demo-model-fast", "Sample model fast", null, emptyList()),
+        )
         val SAMPLE_DIFF = """
             diff --git a/welcome.ts b/welcome.ts
             --- a/welcome.ts

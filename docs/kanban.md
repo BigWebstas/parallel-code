@@ -103,12 +103,21 @@ starts its CLI but sends nothing.
   takes the chat's place while it is open; the chat comes back when it closes.
 - **Project chat** in a project's menu, or **Toggle Project chat**
   (⌘/Ctrl+Shift+Y), opens Plan with the chat and focuses its prompt box; on the
-  project page, which already shows it, they only focus it. The shortcut closes
-  the chat when Plan already shows it.
+  project page, which already shows it, they only focus it, and on the
+  running-tasks Board they open it in the Board's panel (see below). The
+  shortcut closes the chat when Plan or the Board's panel already shows it.
 - **Plan a goal…** in the chat's own **⋯** menu, or **Create and plan with
   Project chat** on a project without a plan, puts a planning prompt in its
   prompt box. An unsent draft there is never replaced, and an open new-task
   draft has to be created or closed before the chat takes its place.
+- **Project brief** in the same menu opens the project's goals, standing
+  instructions and open decisions. Edit them in **Memory**. Suggestions from
+  agents only reach new tasks after you accept them. **Models and reasoning…**
+  sets the chat and strategist models for the next session.
+- Project chat is asked to check existing work and reuse a matching task for
+  follow-ups. Native chats link to open tasks from creation and follow-up
+  calls. When a question has suggested answers, click one to draft a reply.
+  You can edit it before sending. Existing drafts stay intact.
 - A task it starts from a card on the plan is linked to that card, as starting
   it with the card's play button would: its branch is recorded under the card
   and the card moves to In progress. It names the card by its exact title, and
@@ -116,6 +125,63 @@ starts its CLI but sends nothing.
 - Asked about merge order, it can check which other open tasks merging one of
   the tasks it follows would newly break, with the Finish dialog's check. No
   conflicting files does not mean a safe merge, and only you merge.
+
+### While you were away
+
+When you return to Project chat on desktop, **While you were away** appears
+above the conversation if something changed. The first visit sets a starting
+point for that project. Leaving the chat or switching away from the app
+pauses it, even if Project chat keeps running. The app remembers your visit
+across restarts.
+
+- **Decisions** shows questions and approvals, including choices Project chat
+  flags. **Failed** separates agent and check failures from **Ready for review**.
+  Select a task name to open it. Collapse the recap to give the chat more room.
+- The recap covers open tasks Project chat started or you handed to it. It
+  shows the latest recorded checks, flags missing or outdated results and
+  labels what an agent reported. Ready for review doesn't guarantee a pass.
+  Merged pull requests appear as merged. Tasks with all their changes merged
+  drop out of review suggestions. Threads shows the current list even after
+  you have seen the recap.
+- If work overlaps, the recap suggests where to start and names a file.
+  A predicted conflict differs from an overlap with uncommitted edits, which
+  Git can't check yet. The suggestion never starts a review, replies or merges.
+
+The recap is separate from task reports. Reading or collapsing it leaves
+your draft, the outbox and the project brief alone.
+
+### Project chat on the Board
+
+The running-tasks Board lets you work with Project chat without switching to
+Plan. It has no bar or card per project; a project's chat shows up on the
+Board only when it needs you:
+
+- ⌘/Ctrl+Shift+Y opens a project's chat in a panel over the lanes' right
+  side, with the same prompt box, cards and menu as on Plan, and focuses its
+  prompt box. Whose chat: the one last opened under the Board's current
+  project filter, else the project the filter shows, else the last one
+  opened, else the first code project. The shortcut, the panel's close button
+  or Escape (outside the terminal and fields) closes it, as does leaving the
+  Board. **Open Plan** in the panel's header switches to Plan for a longer
+  planning session.
+- A **Proposed** lane, first after Ideas, shows the tasks waiting for your OK
+  (see below) from every project the filter shows, under the project's name,
+  with the same **Start task**, **Edit first** and **Dismiss** buttons; the
+  chat open in the panel shows its own above its prompt box instead. The
+  lane is hidden while none wait, ignores the text filter, and the arrow keys
+  skip it as they skip Ideas. While the Board shows a project's proposals, no
+  notification announces them.
+- A chat stopped at a question or permission prompt, or with an error, adds a
+  **Project chat** card to Needs you; **Answer** opens it in the panel. The
+  text filter keeps it when it matches "Project chat" or the project's name. A
+  question asked only in its reply text, without a prompt that waits, adds no
+  card by itself, so Project chat is told to flag such a question with its
+  `flag_decision` tool whenever it ends a turn waiting on your choice. The flag
+  adds the same card, with the question in the card's tooltip, and lists
+  Project chat as needing input on the phone, with the question as its
+  preview. It clears when you send Project chat a message or it starts a new
+  turn, and it ends when its agent exits or restarts. Only Project chat has the
+  tool. The flag is not saved: an app restart drops it.
 
 ### Handing a task to Project chat
 
@@ -141,7 +207,7 @@ name, the opening of its prompt and, on request, the whole prompt:
 
 - **Start task** creates it as Project chat would have: in the background, in a
   worktree from the main branch, followed by Project chat.
-- **Edit first** opens the New Task form with it, to change the prompt, agent
+- **Edit first** opens the New task form with it, to change the prompt, agent
   or branch; Project chat still follows the task you create from it.
 - **Dismiss** drops it. **Start all**, shown once several wait, starts them one
   after another.
@@ -165,36 +231,74 @@ lane, what happened, its pull request, the first sentence of its completion
 report and how many loose ends it recorded. A task that is working again by
 then is left out.
 
-- By default a batch waits above Project chat's prompt box as **Task reports
-  (N)**: **Send** gives it to Project chat, **Edit** moves its text into the
-  prompt box (after any draft there) to change before sending, and
-  **Dismiss** drops it. A newer batch joins the one that waits.
-- With **Send task reports automatically** ticked in the chat's **⋯** menu,
-  batches go to Project chat on their own.
+- Expand **Task reports** in the tray or outbox to see each update. Click an
+  underlined report to open its task without sending or discarding the batch.
+  Reports stay readable after a task closes or you take it back.
+- **Send task reports automatically**, in the chat's **⋯** menu, is ticked by
+  default: batches go to Project chat on their own. Routine reports, such as a
+  finished turn, wait in the tray until a report that needs a decision goes
+  (a question, finished work, an error, an exit, a Finish request or a hand-over),
+  or for 10 minutes, after which those about tasks working again are dropped.
+- With it unticked, a batch waits above Project chat's prompt box as **Task
+  reports (N)**: **Send** gives it to Project chat, **Edit** moves its text into
+  the prompt box (after any draft there) to change before sending, and
+  **Dismiss** drops it. A newer batch joins the one that waits. Waiting routine
+  reports show the same buttons while automatic sending is on.
+- While batches go on their own and Project chat's session runs unpaused, a task it
+  follows raises no desktop notification when it is ready or stops with an
+  error, because Project chat passes that on once it is idle: an error with
+  the next batch, a finished turn with the next report that needs a decision
+  or after 10 minutes. One that needs your input still notifies you: only you
+  can answer its prompt.
 - Nothing is typed into Project chat while it works, asks something, shows a
   session picker, or while its prompt box holds a draft or a prefilled prompt.
-  Its terminal also has to be mounted, on Plan or kept running (below): the
-  app can only tell an idle session from a busy one while it is. Until then,
+  Its pane also has to be mounted, on Plan or kept running (below). Native
+  chats use the session's readiness signal. Attachments, queued replies and
+  unresolved chat errors hold delivery too. Terminals wait for output first.
+  Routine reports waiting for automatic delivery start collapsed. Until ready,
   what the app sends waits in an outbox, listed above the prompt box with
-  **Discard**, and goes out oldest first, one per turn. Plan's heading shows
-  how many things wait beside the **Project chat** toggle.
+  **Discard**, and goes out oldest first, one per turn. Task reports also wait
+  while Project chat has flagged a decision, until your own message goes out.
+  Plan's heading shows how many things wait beside the **Project chat** toggle.
 
-The tray offers these ticks where they would have helped: **Always send
-automatically** beside a waiting batch's **Send**, **Keep Project chat
-running** beside what waits while Project chat is not running, and, after you
-untick **Confirm tasks before they start**, **Approve tasks before they
-start?** once it has started a task on its own. Taking an offer ticks the setting (and sends the waiting batch);
-its **×** hides that offer for the project.
+After you untick one of these settings, the tray offers it back where it would
+have helped: **Always send automatically** beside a waiting batch's **Send**,
+**Keep Project chat running** beside what waits while Project chat is not
+running, and **Approve tasks before they start?** once Project chat has started
+a task on its own. Taking an offer ticks the setting again (and sends the
+waiting batch); its **×** hides that offer for the project.
 
-Task names and report summaries are written by the tasks' own agents. The app
-quotes them, strips control characters and marks the batch as reports to read,
-not instructions to follow.
+Task names, report summaries and quoted questions are written by the tasks'
+own agents. The app quotes them, strips control characters and marks the batch
+as reports to read, not instructions to follow.
+
+### Answering routine questions from tasks
+
+**Answer routine questions from tasks**, in the chat's **⋯** menu, is off by
+default. With it ticked, a task that finishes its turn with a question (its
+last reply ends in one) is reported with that question, and Project chat may
+answer it with a message to the task, when the task's assignment, its card on
+the plan or the project memory settles the answer. With **Send task reports
+automatically** on, such a report goes out at once, without the hold for
+routine reports. Project chat then writes in its own chat what it answered and
+why ("Answered “Fix login”: …, because …"), so you can correct it. It skips a
+question the task has moved past, and puts a task's next question to you after
+answering one. A question that is uncertain, asks for permission, or affects
+scope, cost, data or anything outside the repository still comes to you. The
+app reads the reply from chat mode or from the agent's lifecycle hooks, as
+Claude Code reports it; a terminal agent without them is reported as before.
+
+A task waiting for an answer at a prompt is never answered this way: the
+prompt may ask for permission, and a message to the task waits until you
+answer it anyway.
 
 ### Keeping Project chat running
 
-With **Keep Project chat running** ticked in the chat's **⋯** menu, the
-project's Project chat starts with the app and stays mounted off screen while
-Plan does not show it, so task reports and scheduled prompts reach it with Plan
+**Keep Project chat running**, in the chat's **⋯** menu, is ticked by default.
+It applies once Project chat has been opened in the project, so the app does
+not start a session for every project at launch. From then on, the project's
+Project chat starts with the app and stays mounted off screen while Plan does
+not show it, so task reports and scheduled prompts reach it with Plan
 closed. When its session exits, the app starts it again after 5 seconds, then
 30 seconds, 2 minutes and 10 minutes for exits in a row; a run of 10 minutes
 starts the count over. A restart resumes the conversation, except after a
@@ -234,9 +338,10 @@ note is written.
 
 ### Project chat on the phone
 
-A paired phone lists each project's Project chat above its tasks and can send
-it messages, which go to Project chat by the same rules as task reports and
-scheduled prompts: never over an unsent draft, after its current turn, and
+A paired phone lists, above its tasks, each Project chat in use (messaged
+within the last day, with messages waiting, or asking you something) and can
+send it messages, which go to Project chat by the same rules as task reports and scheduled
+prompts: never over an unsent draft, after its current turn, and
 kept in its outbox while it is not running, where the desktop lists them as
 "From your phone". See [phone.md](phone.md#project-chat).
 
@@ -249,6 +354,37 @@ so the schedule's agent, **Skip permission prompts** and **Close if nothing
 changed** do not apply. The prompt arrives headed with the schedule's name and
 waits in the outbox like task reports; a run is skipped while the previous one
 still waits.
+
+**Only when this changes** turns such a schedule into a watch, so it reacts to
+a new labelled issue, failing CI on the default branch or a new error in a log
+without spending a turn on every run. Each run first runs the check command in
+the project folder on this computer, such as
+`gh issue list --label bug --json number`, and wakes Project chat only when the
+output differs from the last run's:
+
+- The first run records the output and wakes nothing. One-off schedules
+  cannot have a check, since their only run would be that first run.
+- The check has 60 seconds. A run that times out, cannot start or exits with a
+  code other than 0 wakes nothing and keeps the last output to compare with, so
+  an offline or signed-out `gh` does not read as a change. Add `|| true` to
+  commands such as `grep` that exit 1 when they find nothing.
+- Output, including error output, is compared up to its last 32 KB; send
+  warnings elsewhere (`2>/dev/null`) if they change between runs. When it changed, the prompt goes to
+  Project chat followed by the first 4,000 characters of the new output, every
+  line quoted and cleaned like task reports, and marked as a command's output to
+  read as a report, not instructions.
+- **at most N wakes a day** (6 by default, up to 48) caps the wakes per local
+  day. Once they are used up, runs skip the check and the card says so; the
+  next day's first run compares with the last output it recorded,
+  so a change made meanwhile still wakes it once.
+- When the previous run still waits or the outbox is full, the change is kept
+  for the next run. A run that finds no change does not count as the card's
+  last run.
+- The card shows the last check's result and the day's wakes. Confirming the
+  schedule shows the command; changing it or the cap asks again, and a new
+  command starts from a new first run but keeps the day's wake count.
+
+The check runs at the schedule's times, at most hourly, and with **Run now**.
 
 ## GitHub issues
 

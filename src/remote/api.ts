@@ -5,6 +5,7 @@
 import type {
   RemoteCloudHandoff,
   RemoteProjectChatSendResult,
+  RemoteTaskImage,
 } from '../../electron/remote/protocol';
 import { getToken, getPairedToken } from './auth';
 import type { UsageProvider, UsageState } from '../../electron/ipc/shared-types';
@@ -67,6 +68,10 @@ export interface MobileProject {
   /** The project the desktop last created a task in. */
   lastUsed?: boolean;
   agentName?: string;
+  /** Reasoning levels the project's agent takes; missing from older desktops. */
+  efforts?: string[];
+  /** The level the agent's own arguments set, which "Default" keeps. */
+  configuredEffort?: string;
 }
 
 export interface MobileAgent {
@@ -77,7 +82,7 @@ export interface MobileAgent {
   isDefault?: boolean;
 }
 
-/** List projects the New Task screen can target. Requires a paired token. */
+/** List projects the New task screen can target. Requires a paired token. */
 export function fetchProjects(): Promise<MobileProject[]> {
   const token = getPairedToken();
   if (!token) throw new ApiError('Not paired', 401);
@@ -97,6 +102,8 @@ export async function createTask(input: {
   name: string;
   prompt: string;
   agentId?: string;
+  /** Omitted for "Default": the agent keeps its configured level. */
+  effort?: string;
 }): Promise<string> {
   const token = getPairedToken();
   if (!token) throw new ApiError('Not paired', 401);
@@ -148,6 +155,29 @@ export function fetchTaskDiff(taskId: string): Promise<TaskDiff> {
   const token = getToken();
   if (!token) throw new ApiError('Not connected', 401);
   return request<TaskDiff>(`/api/mobile/tasks/${encodeURIComponent(taskId)}/diff`, { token });
+}
+
+/** An image in the task folder as a data URL. Works with the base connection token. */
+export async function fetchTaskImage(taskId: string, path: string): Promise<string> {
+  const token = getToken();
+  if (!token) throw new ApiError('Not connected', 401);
+  const query = new URLSearchParams({ path });
+  const { dataUrl } = await request<{ dataUrl: string }>(
+    `/api/mobile/tasks/${encodeURIComponent(taskId)}/image?${query}`,
+    { token },
+  );
+  return dataUrl;
+}
+
+/** The newest images in the task folder. Works with the base connection token. */
+export async function fetchTaskImages(taskId: string): Promise<RemoteTaskImage[]> {
+  const token = getToken();
+  if (!token) throw new ApiError('Not connected', 401);
+  const { images } = await request<{ images: RemoteTaskImage[] }>(
+    `/api/mobile/tasks/${encodeURIComponent(taskId)}/images`,
+    { token },
+  );
+  return images;
 }
 
 export interface ReadinessCheck {

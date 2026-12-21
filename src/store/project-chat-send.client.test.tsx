@@ -15,6 +15,11 @@ import {
 } from './project-chat-send';
 import type { Agent, Task } from './types';
 import { PROJECT_CHAT_OUTBOX_LIMITS } from '../lib/project-chat-outbox';
+import {
+  flagProjectChatDecision,
+  projectChatDecision,
+  resetProjectChatDecisions,
+} from './project-chat-decision';
 
 const mocks = vi.hoisted(() => ({
   sendPrompt: vi.fn(),
@@ -23,7 +28,10 @@ const mocks = vi.hoisted(() => ({
   tail: vi.fn(() => '> '),
 }));
 vi.mock('../lib/ipc', () => ({ invoke: vi.fn(), Channel: vi.fn() }));
-vi.mock('./tasks', () => ({ sendPrompt: mocks.sendPrompt }));
+vi.mock('./tasks', () => ({
+  sendPrompt: mocks.sendPrompt,
+  AgentInputBusyError: class extends Error {},
+}));
 vi.mock('./taskStatus', () => ({
   isAgentIdle: mocks.idle,
   isAgentSettled: mocks.settled,
@@ -90,6 +98,7 @@ beforeEach(() => {
   mocks.settled.mockReturnValue(true);
   mocks.tail.mockReturnValue('> ');
   resetProjectChatSendState();
+  resetProjectChatDecisions();
 });
 
 afterEach(() => {
@@ -141,6 +150,46 @@ describe('projectChatBlocker', () => {
   });
 });
 
+describe('a decision Project chat flagged', () => {
+  const reports = () => ({
+    kind: 'reports' as const,
+    reports: [
+      { key: 'task:a', name: 'A', event: 'turn-done' as const, at: new Date().toISOString() },
+    ],
+  });
+
+  it('holds the app’s reports, which would start a turn before the user answered', () => {
+    setup();
+    markProjectChatRendered('proj');
+    flagProjectChatDecision(CHAT, { question: 'API first?' });
+    expect(projectChatBlocker('proj')).toBeNull();
+    expect(sendToProjectChat('proj', reports())).toBe('waiting');
+    expect(mocks.sendPrompt).not.toHaveBeenCalled();
+    expect(projectChatDecision(CHAT)?.question).toBe('API first?');
+  });
+
+  it('lets the user’s own message through, with the reports queued ahead of it', () => {
+    setup();
+    markProjectChatRendered('proj');
+    flagProjectChatDecision(CHAT, { question: 'API first?' });
+    sendToProjectChat('proj', reports());
+    expect(sendToProjectChatFromPhone('proj', 'API first')).toEqual({
+      status: 'waiting',
+      reason: 'Older messages go to Project chat first.',
+    });
+    expect(mocks.sendPrompt).toHaveBeenCalledTimes(1);
+    expect(mocks.sendPrompt.mock.calls[0][2]).toContain('Task reports from the app');
+  });
+
+  it('sends a phone message at once when nothing else waits', () => {
+    setup();
+    markProjectChatRendered('proj');
+    flagProjectChatDecision(CHAT, { question: 'API first?' });
+    expect(sendToProjectChatFromPhone('proj', 'API first')).toEqual({ status: 'sending' });
+    expect(mocks.sendPrompt.mock.calls[0][2]).toBe('API first');
+  });
+});
+
 describe('sendToProjectChat', () => {
   it('sends at once when Project chat can take it, then empties the outbox', async () => {
     setup();
@@ -150,11 +199,32 @@ describe('sendToProjectChat', () => {
       CHAT,
       CHAT,
       expect.stringContaining('Scheduled prompt “Triage”'),
-      { appPrompt: false },
+      { appPrompt: false, canSend: expect.any(Function) },
     );
     await flush();
     expect(outbox()).toEqual([]);
     expect(store.projects[0]?.projectChatOutbox).toBeUndefined();
+  });
+
+  it('words task reports by the project’s setting for answering routine questions', () => {
+    setup();
+    setStore('projects', 0, 'projectChat', { answerTaskQuestions: true });
+    markProjectChatRendered('proj');
+    const report = {
+      key: 'task:a',
+      taskId: 'a',
+      name: 'Fix login',
+      event: 'turn-done',
+      at: '2026-12-08T10:00:00.000Z',
+      question: 'Should I also update the docs?',
+    } as const;
+    sendToProjectChat('proj', { kind: 'reports', reports: [report] });
+    expect(mocks.sendPrompt).toHaveBeenCalledWith(
+      CHAT,
+      CHAT,
+      expect.stringContaining('finished a turn with a question'),
+      { appPrompt: true, canSend: expect.any(Function) },
+    );
   });
 
   it('waits in the outbox until Project chat can take one, then sends one per turn', async () => {
@@ -184,7 +254,7 @@ describe('sendToProjectChat', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(mocks.sendPrompt).toHaveBeenCalledTimes(2);
     expect(mocks.sendPrompt.mock.calls[1][2]).toContain('Task reports from the app');
-    expect(mocks.sendPrompt.mock.calls[1][3]).toEqual({ appPrompt: true });
+    expect(mocks.sendPrompt.mock.calls[1][3]).toMatchObject({ appPrompt: true });
     expect(outbox()).toEqual([]);
     stop();
   });
@@ -225,6 +295,7 @@ describe('sendToProjectChatFromPhone', () => {
     // The user's own words: not the app's, so not marked as an app prompt.
     expect(mocks.sendPrompt).toHaveBeenCalledWith(CHAT, CHAT, 'How far is it?\nAnd the docs?', {
       appPrompt: false,
+      canSend: expect.any(Function),
     });
   });
 
