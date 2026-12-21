@@ -2,14 +2,30 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'solid-js/web';
 import { produce } from 'solid-js/store';
 import { setStore, store } from '../store/core';
-import { projectChatRendered, resetProjectChatSendState } from '../store/project-chat-send';
+import {
+  projectChatRendered,
+  projectChatBlocker,
+  resetProjectChatSendState,
+  sendToProjectChatFromPhone,
+  startProjectChatOutbox,
+} from '../store/project-chat-send';
+import { IPC } from '../../electron/ipc/channels';
+import { shouldShowDesktopNotificationForTask } from '../store/desktopNotifications';
 import { invoke } from '../lib/ipc';
 import { SUSPENDED_SIGNAL } from '../store/agent-suspend';
 import { holdTaskSuggestion } from '../store/task-suggestions';
 import type { Agent, Task } from '../store/types';
 import { ProjectChatTray } from './ProjectChatTray';
+import { AgentChatView } from './AgentChatView';
+import { composerMemoryFor } from './chat/composer-memory';
+import { flagProjectChatDecision, resetProjectChatDecisions } from '../store/project-chat-decision';
 
-vi.mock('../lib/ipc', () => ({ invoke: vi.fn(), Channel: vi.fn() }));
+vi.mock('../lib/ipc', () => ({
+  invoke: vi.fn(),
+  Channel: class {
+    dispose = vi.fn();
+  },
+}));
 
 const AT = '2026-12-08T10:00:00.000Z';
 let host: HTMLDivElement;
@@ -58,6 +74,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetProjectChatDecisions();
+  vi.useRealTimers();
+  vi.clearAllMocks();
   dispose?.();
   dispose = undefined;
   host.remove();
@@ -67,6 +86,9 @@ afterEach(() => {
       s.projects = [];
       s.tasks = {};
       s.agents = {};
+      s.taskOrder = [];
+      s.libraryProjectId = null;
+      s.activeTaskId = null;
     }),
   );
 });
@@ -78,24 +100,35 @@ function hasButton(name: string): boolean {
 }
 
 it('offers to send task reports automatically, which sends this batch too', () => {
-  setStore('projects', 0, { projectChatOutbox: undefined });
+  // On by default, so the offer shows only where it was turned off.
+  setStore('projects', 0, {
+    projectChatOutbox: undefined,
+    projectChat: { autoSendReports: false },
+  });
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
   button('Always send automatically').click();
-  expect(store.projects[0]?.projectChat).toEqual({ autoSendReports: true });
+  // On is the default, so nothing is stored.
+  expect(store.projects[0]?.projectChat).toBeUndefined();
   expect(store.projects[0]?.projectChatReports).toBeUndefined();
   expect(store.projects[0]?.projectChatOutbox?.map((item) => item.kind)).toEqual(['reports']);
 });
 
 it('hides the automatic-sending offer for the project once dismissed, or once it is on', () => {
-  setStore('projects', 0, { projectChatOutbox: undefined });
+  setStore('projects', 0, {
+    projectChatOutbox: undefined,
+    projectChat: { autoSendReports: false },
+  });
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
   button('Hide “Always send automatically” for this project').click();
-  expect(store.projects[0]?.projectChat).toEqual({ autoSendHintHidden: true });
+  expect(store.projects[0]?.projectChat).toEqual({
+    autoSendReports: false,
+    autoSendHintHidden: true,
+  });
   expect(hasButton('Always send automatically')).toBe(false);
   // Still staged: hiding the offer leaves the batch alone.
   expect(store.projects[0]?.projectChatReports?.reports).toHaveLength(2);
 
-  setStore('projects', 0, { projectChat: { autoSendReports: true } });
+  setStore('projects', 0, 'projectChat', 'autoSendReports', undefined);
   expect(hasButton('Always send automatically')).toBe(false);
 });
 
@@ -108,8 +141,159 @@ function chatAgent(status: 'running' | 'exited'): void {
   setStore('agents', 'agent-chat', { id: 'agent-chat', status } as unknown as Agent);
 }
 
+function nativeChat(id: string) {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  const taskId = 'kanban-agent-proj';
+  chatAgent('running');
+  setStore('tasks', taskId, { mainAgentView: 'chat' });
+  setStore('agents', 'agent-chat', {
+    taskId,
+    def: {
+      id,
+      name: id,
+      description: '',
+      command: id === 'codex' ? id : 'claude',
+      args: [],
+      resume_args: ['--resume'],
+      skip_permissions_args: [],
+    },
+    resumed: true,
+    chatState: { status: 'ready', items: [], requests: [] },
+  });
+  return store.tasks[taskId];
+}
+
+it('waits for attachments, queued follow-ups and in-flight messages in the native composer', async () => {
+  const task = nativeChat('codex');
+  dispose = render(
+    () => (
+      <>
+        <AgentChatView task={task} agentId="agent-chat" active />
+        <ProjectChatTray projectId="proj" />
+      </>
+    ),
+    host,
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  flagProjectChatDecision(task.id, { question: 'Which first?', answers: ['Docs'] });
+  const composer = composerMemoryFor(task, 'Codex', '');
+  expect(projectChatBlocker('proj')).toBeNull();
+  composer.setFiles(['README.md']);
+  expect(button('Docs').disabled).toBe(true);
+  expect(projectChatBlocker('proj')).toMatch(/draft/);
+  button('Edit').click();
+  expect(task.promptDraft).toContain('Fix login');
+  setStore('tasks', task.id, 'promptDraft', undefined);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(button('Docs').disabled).toBe(true);
+  expect(projectChatBlocker('proj')).toMatch(/draft/);
+  composer.setFiles([]);
+  composer.setQueuePaused(true);
+  composer.setQueue([{ text: 'First', images: [] }]);
+  expect(projectChatBlocker('proj')).toMatch(/draft/);
+  composer.setQueue([]);
+  composer.setSending(true);
+  expect(projectChatBlocker('proj')).toMatch(/draft/);
+  composer.setSending(false);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(projectChatBlocker('proj')).toBeNull();
+});
+
+it('rechecks the draft after fetching memory for the first automatic prompt', async () => {
+  const task = nativeChat('claude-code');
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  let release = () => {};
+  vi.mocked(invoke).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve([]);
+      }),
+  );
+  sendToProjectChatFromPhone('proj', 'Next?');
+  expect(invoke).toHaveBeenCalledWith(IPC.MemoryServed, expect.anything());
+  setStore('tasks', task.id, 'promptDraft', 'Still typing');
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(invoke).not.toHaveBeenCalledWith(IPC.AgentChat, expect.anything());
+  expect(store.projects[0]?.projectChatOutbox).toHaveLength(2);
+});
+
+it.each(['claude-code', 'codex'])(
+  'delivers queued messages to a ready %s chat without a terminal',
+  async (id) => {
+    const taskId = nativeChat(id).id;
+    startedByChat();
+    setStore('projects', 0, 'memoryInPrompts', false);
+    setStore('tasks', taskId, 'promptDraft', 'draft');
+    dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+    const stop = startProjectChatOutbox();
+    const state = (patch: Partial<NonNullable<Agent['chatState']>>) =>
+      setStore('agents', 'agent-chat', 'chatState', patch);
+    const sent = () =>
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([channel]) => channel === IPC.AgentChat)
+        .map(([, args]) => args);
+    try {
+      button('Send').click();
+      expect(sendToProjectChatFromPhone('proj', 'Next?').status).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1000);
+      setStore('tasks', taskId, 'promptDraft', undefined);
+      state({ status: 'starting' });
+      await vi.advanceTimersByTimeAsync(1000);
+      state({
+        status: 'ready',
+        requests: [{ id: '1', kind: 'approval', text: 'Allow?', since: 1 }],
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      state({ requests: [], backgroundTasks: 1 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent()).toEqual([]);
+      state({ backgroundTasks: undefined, error: 'API limit' });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent()).toEqual([]);
+      state({ error: undefined });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent()).toEqual([
+        expect.objectContaining({ action: 'send', text: expect.stringContaining('Triage') }),
+      ]);
+      state({ status: 'working' });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(sent()).toHaveLength(1);
+      state({ status: 'ready' });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(sent()[1]).toMatchObject({ text: expect.stringContaining('Fix login') });
+      expect(sent()[2]).toMatchObject({ text: 'Next?' });
+      expect(store.projects[0]?.projectChatOutbox).toBeUndefined();
+      state({ status: 'closed' });
+      expect(
+        shouldShowDesktopNotificationForTask('error', 'task-1', store.tasks, store.agents),
+      ).toBe(true);
+    } finally {
+      stop();
+    }
+  },
+);
+
+it('inserts a suggested answer as a draft without sending or replacing other input', () => {
+  chatAgent('running');
+  const id = 'kanban-agent-proj';
+  setStore('projects', 0, { projectChatOutbox: undefined, projectChatReports: undefined });
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  flagProjectChatDecision(id, { question: 'Which first?', answers: ['Docs', 'API'] });
+  expect(host.textContent).toContain('Which first?');
+  setStore('tasks', id, 'promptDraft', 'My answer');
+  expect(button('API').disabled).toBe(true);
+  setStore('tasks', id, 'promptDraft', undefined);
+  button('API').click();
+  expect(store.tasks[id].prefillPrompt).toBe('API');
+  expect(button('Docs').disabled).toBe(true);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it('offers to keep Project chat running while the outbox waits for it to start', () => {
-  setStore('projects', 0, { projectChatReports: undefined });
+  setStore('projects', 0, { projectChatReports: undefined, projectChat: { keepRunning: false } });
   chatAgent('running');
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
   expect(hasButton('Keep Project chat running')).toBe(false);
@@ -118,16 +302,39 @@ it('offers to keep Project chat running while the outbox waits for it to start',
   setStore('agents', 'agent-chat', 'status', 'exited');
   expect(host.textContent).toContain('Waiting until Project chat runs again');
   button('Keep Project chat running').click();
-  expect(store.projects[0]?.projectChat).toEqual({ keepRunning: true });
+  expect(store.projects[0]?.projectChat).toBeUndefined();
   expect(hasButton('Keep Project chat running')).toBe(false);
 });
 
+it('says the outbox waits for the user’s answer while only reports wait on a decision', () => {
+  setStore('projects', 0, {
+    projectChatReports: undefined,
+    projectChatOutbox: [
+      {
+        id: 'r1',
+        kind: 'reports',
+        createdAt: AT,
+        reports: [{ key: 'task:a', name: 'Fix login', event: 'waiting', at: AT }],
+      },
+    ],
+  });
+  chatAgent('running');
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  expect(host.textContent).toContain('Waiting until Project chat is idle');
+  flagProjectChatDecision('kanban-agent-proj', { question: 'API first?' });
+  expect(host.textContent).toContain('Waiting until you answer Project chat');
+  resetProjectChatDecisions();
+});
+
 it('hides the keep-running offer for the project once dismissed', () => {
-  setStore('projects', 0, { projectChatReports: undefined });
+  setStore('projects', 0, { projectChatReports: undefined, projectChat: { keepRunning: false } });
   chatAgent('exited');
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
   button('Hide “Keep Project chat running” for this project').click();
-  expect(store.projects[0]?.projectChat).toEqual({ keepRunningHintHidden: true });
+  expect(store.projects[0]?.projectChat).toEqual({
+    keepRunning: false,
+    keepRunningHintHidden: true,
+  });
   expect(hasButton('Keep Project chat running')).toBe(false);
 });
 
@@ -276,6 +483,50 @@ it('does not offer keeping a suspended Project chat running', () => {
   expect(hasButton('Keep Project chat running')).toBe(false);
 });
 
+it('opens a followed task from staged and queued reports without sending or discarding them', () => {
+  startedByChat();
+  setStore('taskOrder', ['task-1']);
+  setStore('libraryProjectId', 'proj');
+  setStore('projects', 0, 'projectChatReports', 'reports', 0, 'taskId', 'task-1');
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  const label = '“Fix login” is waiting for an answer';
+  button(label).click();
+  expect(store.projects[0]?.projectChatThreadTaskId).toBe('task-1');
+  expect(store.projects[0]?.projectChatReports?.reports).toHaveLength(2);
+  expect(hasButton('“Docs” finished a turn')).toBe(false);
+
+  setStore('projects', 0, 'projectChatThreadTaskId', undefined);
+  button('Send').click();
+  const summary = host.querySelector<HTMLElement>('.project-chat-tray-item summary');
+  expect(summary?.textContent).toBe('Task reports (2)');
+  summary?.click();
+  button(label).click();
+  expect(store.projects[0]?.projectChatThreadTaskId).toBe('task-1');
+  expect(store.projects[0]?.projectChatOutbox).toHaveLength(2);
+
+  setStore('tasks', 'task-1', 'collapsed', true);
+  expect(hasButton(label)).toBe(false);
+  setStore('tasks', 'task-1', { collapsed: false, createdByTaskId: undefined });
+  expect(hasButton(label)).toBe(false);
+  expect(host.textContent).toContain(label);
+  button('Discard Task reports (2)').click();
+  expect(store.projects[0]?.projectChatOutbox?.map((item) => item.kind)).toEqual(['schedule']);
+});
+
+it('folds only routine reports waiting for automatic delivery', () => {
+  setStore('projects', 0, 'projectChatReports', 'reports', (reports) => reports.slice(1));
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  expect(host.querySelector('details')?.open).toBe(false);
+  setStore('projects', 0, 'projectChat', { autoSendReports: false });
+  expect(host.querySelector('details')?.open).toBe(true);
+});
+
+it('says staged reports are not sent without Send task reports automatically', () => {
+  setStore('projects', 0, 'projectChat', { autoSendReports: false });
+  dispose = render(() => <ProjectChatTray projectId="proj" />, host);
+  expect(host.textContent).toContain('Task reports (2), not sent yet');
+});
+
 it('says the terminal is mounted for as long as it is', () => {
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
   expect(projectChatRendered('proj')).toBe(true);
@@ -286,8 +537,12 @@ it('says the terminal is mounted for as long as it is', () => {
 
 it('shows staged reports for the user to send, and what waits for Project chat', () => {
   dispose = render(() => <ProjectChatTray projectId="proj" />, host);
-  expect(host.textContent).toContain('Task reports (2), not sent yet');
+  // Held by automatic sending, which is on by default.
+  expect(host.textContent).toContain(
+    'Task reports (2), sent within 10 minutes, or sooner with a report that needs a decision',
+  );
   expect(host.textContent).toContain('“Fix login” is waiting for an answer');
+  expect(host.querySelector('details')?.open).toBe(true);
   expect(host.textContent).toContain('Scheduled: Triage');
   button('Send').click();
   // Into the outbox, behind the scheduled prompt that waited first.

@@ -4,6 +4,7 @@ import {
   AGENT_INPUT_WAITING_MESSAGE,
   followTerminalDraft,
   hasTerminalUserActivity,
+  type TerminalDraft,
 } from '../shared/terminal-input.js';
 import { stopAgentChat, stopAllAgentChats, runningAgentChatIds } from '../chat/sessions.js';
 import { execFileSync, execFile, spawn as cpSpawn } from 'child_process';
@@ -23,6 +24,7 @@ import {
 } from './git.js';
 import { loadEnvFile } from './env-file.js';
 import { projectAgentEnv } from './project-env.js';
+import { withAddDirMemory, withoutMissingAddDirs } from './add-dir-launch.js';
 import {
   createTerminalQueryResponder,
   MIRROR_SCROLLBACK_LINES,
@@ -48,6 +50,9 @@ import {
 } from '../agent-hooks/session-recorder.js';
 import { debug as logDebug, warn as logWarn } from '../log.js';
 import { utf8Text } from './utf8-text.js';
+import { type DockerGitMounts, dockerGitMounts } from './docker-git-mounts.js';
+import { markSandboxedCheckout, markSandboxedWorktree } from './sandboxed-worktrees.js';
+import { taskCpuLimit } from '../task-cpu/controller.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,7 +76,7 @@ interface PtySession {
   scrollback: RingBuffer;
   queries: TerminalQueryResponder;
   lastInputAt: number;
-  inputPending: boolean;
+  inputDraft: TerminalDraft;
   /** Present while a peer prompt and any competing input are being written. */
   peerInputQueue?: { data: string; at: number }[];
   /** Assigned container name when running in Docker mode, null otherwise. */
@@ -437,6 +442,12 @@ function redactEnvAssignment(value: string): string {
   return `${value.slice(0, eqIdx)}=<redacted>`;
 }
 
+// A restart brings back every agent at once, mostly with the same command,
+// and each `which` blocks the main thread. One uninstalled since then fails
+// at spawn instead, with a less helpful error.
+const FOUND_COMMAND_TTL_MS = 10_000;
+const foundCommands = new Map<string, number>();
+
 /** Verify that a command exists in PATH. Throws a descriptive error if not found. */
 export function validateCommand(command: string): void {
   if (!command || !command.trim()) {
@@ -453,9 +464,11 @@ export function validateCommand(command: string): void {
       );
     }
   }
+  if ((foundCommands.get(command) ?? 0) > Date.now()) return;
   // Bare names: resolve via `which` (execFileSync — no shell interpolation)
   try {
     execFileSync('which', [command], { encoding: 'utf8', timeout: 3000 });
+    foundCommands.set(command, Date.now() + FOUND_COMMAND_TTL_MS);
   } catch {
     throw new Error(
       `Command '${command}' not found in PATH. Make sure it is installed and available in your terminal.`,
@@ -498,46 +511,14 @@ export function buildPtySpawnEnv(
   return spawnEnv;
 }
 
-/** Returns `-v mainGitDir:mainGitDir` mount args so git works inside the container.
- *  Walks up from startPath to find the .git file (worktrees may be nested directories). */
-function resolveWorktreeGitDirMount(startPath: string): string[] {
-  try {
-    let dir = startPath;
-    while (true) {
-      const gitFile = path.join(dir, '.git');
-      if (fs.existsSync(gitFile)) {
-        if (!fs.statSync(gitFile).isFile()) return []; // real .git dir, no extra mount needed
-        const content = fs.readFileSync(gitFile, 'utf8').trim();
-        const match = content.match(/^gitdir:\s*(.+)$/m);
-        if (!match) return [];
-        // Walk up from the gitdir pointer until we find the dir containing objects/
-        // (the main .git dir). Avoids hard-coding a fixed number of levels. A
-        // relative pointer (`git worktree add --relative-paths`) starts at `dir`.
-        let candidate = path.resolve(dir, match[1].trim());
-        while (true) {
-          if (fs.existsSync(path.join(candidate, 'objects'))) {
-            return ['-v', `${candidate}:${candidate}`];
-          }
-          const parent = path.dirname(candidate);
-          if (parent === candidate) return [];
-          candidate = parent;
-        }
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) return []; // filesystem root
-      dir = parent;
-    }
-  } catch {
-    return [];
-  }
-}
-
 interface PtySpawnSpec {
   spawnCommand: string;
   spawnArgs: string[];
   cwd: string | undefined;
   env: Record<string, string>;
   containerName: string | null;
+  /** A folder the container can write, to mark before it starts. */
+  sandboxed: DockerGitMounts['sandboxed'];
 }
 
 /** The predictable name a Docker agent's container is stopped and cleaned up by. */
@@ -554,17 +535,20 @@ function buildPtySpawnSpec(
   const containerName = args.dockerMode ? dockerContainerName(args.agentId) : null;
 
   if (!args.dockerMode) {
+    const native = taskCpuLimit.command(command, args.args);
     return {
-      spawnCommand: command,
-      spawnArgs: args.args,
+      spawnCommand: native.command,
+      spawnArgs: native.args,
       cwd,
       env: spawnEnv,
       containerName,
+      sandboxed: null,
     };
   }
 
   const name = containerName as string;
   const image = args.dockerImage || DOCKER_DEFAULT_IMAGE;
+  const gitMounts = dockerGitMounts(cwd, args.dockerMountWorktreeParent === true);
   return {
     spawnCommand: 'docker',
     spawnArgs: [
@@ -583,9 +567,7 @@ function buildPtySpawnSpec(
       '512',
       '--user',
       `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-      ...(args.dockerMountWorktreeParent
-        ? ['-v', `${path.dirname(cwd)}:${path.dirname(cwd)}`, ...resolveWorktreeGitDirMount(cwd)]
-        : []),
+      ...gitMounts.args,
       ...(args.dockerReadOnlyMounts ?? []).flatMap((dir) => ['-v', `${dir}:${dir}:ro`]),
       '-v',
       `${cwd}:${cwd}`,
@@ -613,6 +595,7 @@ function buildPtySpawnSpec(
     // read those values from its own environment instead of from argv.
     env: spawnEnv,
     containerName,
+    sandboxed: gitMounts.sandboxed,
   };
 }
 
@@ -737,7 +720,9 @@ function attachPtyOutputHandlers(
     }
   });
 
+  const releaseCpuRoot = containerName ? undefined : taskCpuLimit.track(session.proc.pid);
   session.proc.onExit(({ exitCode, signal }) => {
+    releaseCpuRoot?.();
     session.queries.dispose();
     retireAgentLaunch(args.agentId, session.launchId);
     finishSessionRecording(session.launchId);
@@ -923,7 +908,13 @@ export async function spawnAgent(
   // Docker skips project variables: values such as `~/.claude-work` name host
   // paths the container does not mount.
   const projectEnv = args.dockerMode ? {} : projectAgentEnv(args.projectId);
-  const spawnEnv = buildPtySpawnEnv(args.env, fileEnv, projectEnv);
+  // A container's folders are not host paths, so only host launches are checked.
+  if (!args.dockerMode) args = { ...args, args: withoutMissingAddDirs(command, args.args) };
+  const spawnEnv = withAddDirMemory(
+    buildPtySpawnEnv(args.env, fileEnv, projectEnv),
+    command,
+    args.args,
+  );
   const launchId = crypto.randomUUID();
 
   // Backfill sandbox placeholders for pre-existing worktrees (and anywhere
@@ -958,16 +949,24 @@ export async function spawnAgent(
   const reportsProgramStatus = !args.isShell && (!hasHooks || codexWithHooks);
   const spawnSpec = buildPtySpawnSpec({ ...args, args: launchArgs }, command, cwd, spawnEnv);
 
+  const loggedCommand = spawnSpec.containerName ? spawnSpec.spawnCommand : command;
   logDebug('pty', `spawn command ${args.agentId}`, {
     taskId: args.taskId,
-    command: spawnSpec.spawnCommand,
-    args: redactedSpawnArgs(spawnSpec.spawnCommand, spawnSpec.spawnArgs),
+    command: loggedCommand,
+    args: redactedSpawnArgs(
+      loggedCommand,
+      spawnSpec.containerName ? spawnSpec.spawnArgs : launchArgs,
+    ),
     cwd,
     dockerMode: args.dockerMode === true,
   });
 
   // Trusted main-process admission runs after asynchronous setup, immediately before launch.
   beforeSpawn?.();
+  // Before the container can write anything, so host git there is guarded from the start.
+  const { sandboxed } = spawnSpec;
+  if (sandboxed?.checkout) markSandboxedCheckout(sandboxed.path);
+  else if (sandboxed) markSandboxedWorktree(sandboxed.path);
   registerAgentLaunch(args.agentId, args.taskId, launchId);
   let proc: pty.IPty;
   try {
@@ -1004,7 +1003,7 @@ export async function spawnAgent(
     resizeSubscribers: new Map(),
     scrollback: new RingBuffer(),
     lastInputAt: -Infinity,
-    inputPending: false,
+    inputDraft: { pending: false, partialKill: false },
     queries: createTerminalQueryResponder({
       cols: args.cols,
       rows: args.rows,
@@ -1084,13 +1083,13 @@ function writeSessionInput(session: PtySession, data: string): void {
       (inspect) => session.queries.readScreenAfterOutput(inspect),
     );
   if (!inDialog) {
-    const draft = followTerminalDraft(session.inputPending, data);
+    const draft = followTerminalDraft(session.inputDraft, data);
     if (draft.submitted) {
       invalidateAgentActivity(session.agentId, session.launchId);
       if (session.isShell) session.shellCommandSubmitted = true;
       else emitPtyEvent('prompt-submitted', session.agentId);
     }
-    session.inputPending = draft.pending;
+    session.inputDraft = { pending: draft.pending, partialKill: draft.partialKill };
   }
   // Claude Code fires no Stop hook for a user interrupt, so consumers that
   // trust hook state (the coordinator) need to hear about the keystroke.
@@ -1111,7 +1110,7 @@ export function getAgentInputBlocker(
 ): 'busy' | 'unsent-input' | 'recent-input' | null {
   const session = sessions.get(agentId);
   if (!session || handingOff.has(agentId) || session.peerInputQueue) return 'busy';
-  if (session.inputPending) return 'unsent-input';
+  if (session.inputDraft.pending) return 'unsent-input';
   if (Date.now() - session.lastInputAt < 5_000) return 'recent-input';
   return null;
 }
@@ -1130,7 +1129,47 @@ export async function writeAgentPrompt(
   if (!session || getAgentInputBlocker(agentId)) return false;
   const snapshot = session.queries.snapshot();
   if (!snapshot) return false;
+  return writeQueuedPrompt(session, snapshot.bracketedPaste, prompt, assertCurrent, onSubmitted);
+}
 
+/** A user-requested document prompt may follow a clear key immediately. The PTY
+ *  also sees phone drafts, which the desktop renderer cannot check. */
+export async function writeDocumentPrompt(
+  taskId: string,
+  agentId: string,
+  prompt: string,
+  automationBusy: () => boolean,
+): Promise<boolean | { pasteError: string }> {
+  const session = sessions.get(agentId);
+  if (!session || session.taskId !== taskId || session.isShell)
+    throw new Error('The task terminal is no longer available.');
+  const blocker = getAgentInputBlocker(agentId);
+  if (blocker === 'unsent-input')
+    throw new Error('Send or cancel the unsent input in the agent terminal first.');
+  if (blocker === 'busy') return false;
+  const snapshot = session.queries.snapshot({ parsedSoFar: true });
+  if (!snapshot) return false;
+  try {
+    return await writeQueuedPrompt(session, snapshot.bracketedPaste, prompt, () => {
+      if (automationBusy()) throw new Error('Another prompt is being delivered.');
+      if (getAgentActivityEvidence(agentId)?.activity === 'waiting')
+        throw new Error(AGENT_INPUT_WAITING_MESSAGE);
+    });
+  } catch (error) {
+    if (session.inputDraft.pending && sessions.get(agentId) === session)
+      return { pasteError: error instanceof Error ? error.message : String(error) };
+    throw error;
+  }
+}
+
+async function writeQueuedPrompt(
+  session: PtySession,
+  bracketedPaste: boolean,
+  prompt: string,
+  assertCurrent: () => void,
+  onSubmitted?: () => void,
+): Promise<boolean> {
+  const { agentId } = session;
   const queue: { data: string; at: number }[] = [];
   session.peerInputQueue = queue;
   const isCurrentSession = () => sessions.get(agentId) === session && !handingOff.has(agentId);
@@ -1146,7 +1185,7 @@ export async function writeAgentPrompt(
       assertSession();
       // Without bracketed paste, newlines submit and tabs invoke completion.
       // Keep the fallback on one line until the authorized Enter below.
-      const body = snapshot.bracketedPaste
+      const body = bracketedPaste
         ? `\x1b[200~${prompt}\x1b[201~`
         : prompt.replace(/\r\n?|\n|\t/g, ' ');
       writeSessionInput(session, body);

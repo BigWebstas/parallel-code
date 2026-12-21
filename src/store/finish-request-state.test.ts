@@ -61,6 +61,20 @@ describe('describeFinish without a pull request', () => {
     expect(describeFinish(facts({ otherOpenPrs: 1 })).kind).toBe('blocked');
   });
 
+  it('blocks on conflicts with the base before any merge is tried, naming the files', () => {
+    expect(describeFinish(facts({ conflicts: { base: 'main', files: ['a.ts', 'b.ts'] } }))).toEqual(
+      { kind: 'blocked', text: 'Conflicts with main in a.ts, b.ts', conflicts: true },
+    );
+    const many = { base: 'dev', files: ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'] };
+    expect(describeFinish(facts({ conflicts: many })).text).toBe(
+      'Conflicts with dev in a.ts, b.ts and 3 more files',
+    );
+    // A new commit outdates the check that found them.
+    expect(describeFinish(facts({ headSha: 'fff9999eee8888', conflicts: many })).kind).toBe(
+      'stale',
+    );
+  });
+
   it('says Merging while a merge runs, whatever else holds', () => {
     expect(describeFinish(facts({ merging: true, headSha: 'fff9999eee8888' })).kind).toBe(
       'merging',
@@ -70,11 +84,11 @@ describe('describeFinish without a pull request', () => {
 
 describe('describeFinish with a pull request', () => {
   it('unlocks Merge only once every check passed on the requested commit', () => {
-    expect(viaPr(checks())).toEqual({ kind: 'ready', text: 'PR #7: all checks passed' });
+    expect(viaPr(checks())).toEqual({ kind: 'ready', text: 'All checks passed' });
     expect(viaPr(checks({ overall: 'pending' })).kind).toBe('waiting');
     expect(viaPr(checks({ overall: 'failure', failing: 1 }))).toEqual({
       kind: 'failed',
-      text: 'PR #7: CI failed',
+      text: 'CI failed',
     });
   });
 
@@ -100,12 +114,12 @@ describe('describeFinish with a pull request', () => {
     const noCi = checks({ overall: 'none', passing: 0 });
     expect(viaPr(noCi, { now: REQUESTED_AT + 60_000 })).toEqual({
       kind: 'waiting',
-      text: 'PR #7: waiting for CI to start',
+      text: 'Waiting for CI to start',
       refresh: true,
     });
     expect(viaPr(noCi, { now: REQUESTED_AT + 2 * 60_000 })).toEqual({
       kind: 'ready',
-      text: 'PR #7: no CI checks',
+      text: 'No CI checks',
       // CI that starts late could still come; a chat approval does not cover that.
       needsClick: true,
     });
@@ -119,10 +133,10 @@ describe('describeFinish with a pull request', () => {
       checks({ passing: names.length, checks: pass(names), checkedAt });
     const first = green(['lint', 'unit'], '2026-12-04T10:00:00.000Z');
     const firstGreen = { at: firstAt, checks: 2 };
-    const held = { kind: 'ready', text: 'PR #7: all checks passed', confirming: true };
+    const held = { kind: 'ready', text: 'All checks passed', confirming: true };
 
     // Without the approval nothing merges unattended, so nothing needs confirming.
-    expect(viaPr(first)).toEqual({ kind: 'ready', text: 'PR #7: all checks passed' });
+    expect(viaPr(first)).toEqual({ kind: 'ready', text: 'All checks passed' });
     expect(viaPr(first, { request: approved })).toEqual(held);
     // Not yet a minute old: no point asking GitHub again.
     expect(
@@ -138,20 +152,35 @@ describe('describeFinish with a pull request', () => {
     });
     expect(viaPr(green(['lint', 'unit'], later), { request: approved, firstGreen })).toEqual({
       kind: 'ready',
-      text: 'PR #7: all checks passed',
+      text: 'All checks passed',
     });
     expect(viaPr(green(['lint', 'unit', 'e2e'], later), { request: approved, firstGreen })).toEqual(
-      { kind: 'ready', text: 'PR #7: all checks passed' },
+      { kind: 'ready', text: 'All checks passed' },
     );
   });
 
   it('names what GitHub still holds a green PR back for', () => {
-    expect(viaPr(checks({ isDraft: true }))).toEqual({ kind: 'blocked', text: 'PR #7: Draft' });
+    expect(viaPr(checks({ isDraft: true }))).toEqual({ kind: 'blocked', text: 'Draft' });
     expect(viaPr(checks({ reviewDecision: 'REVIEW_REQUIRED' }))).toEqual({
       kind: 'blocked',
-      text: 'PR #7: Review needed',
+      text: 'Review needed',
     });
     expect(viaPr(checks({ mergeable: 'UNKNOWN' })).kind).toBe('waiting');
+  });
+
+  it('blocks on GitHub’s conflict, whatever CI says, and ignores the local check', () => {
+    const conflicted = {
+      kind: 'blocked',
+      text: 'PR #7 has conflicts with its base branch',
+      conflicts: true,
+    };
+    expect(viaPr(checks({ mergeable: 'CONFLICTING' }))).toEqual(conflicted);
+    // GitHub runs no CI on a conflicted branch; its lone failing check is the conflict.
+    expect(viaPr(checks({ mergeable: 'CONFLICTING', overall: 'failure', failing: 1 }))).toEqual(
+      conflicted,
+    );
+    // The local base may hold commits GitHub never saw; GitHub decides for a PR.
+    expect(viaPr(checks(), { conflicts: { base: 'main', files: ['a.ts'] } }).kind).toBe('ready');
   });
 
   it('reports a PR merged on GitHub, and blocks a PR on another branch', () => {

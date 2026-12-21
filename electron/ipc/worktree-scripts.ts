@@ -1,10 +1,12 @@
-import { execFile, spawn } from 'child_process';
-import { promisify } from 'util';
+import { spawn } from 'child_process';
+import { spawnTask } from '../task-cpu/controller.js';
+import { trackOwnedProcess } from './process-owners.js';
 import fs from 'fs';
 import path from 'path';
 import { resolveUserShell } from '../user-shell.js';
 import { stripAnsi } from '../shared/prompt-detect.js';
 import { utf8Text } from './utf8-text.js';
+import { exec } from './git-exec.js';
 
 /**
  * Per-project worktree scripts: setup, teardown, suspend and resume.
@@ -26,7 +28,6 @@ const KILL_GRACE_MS = 3_000;
 const EXIT_DRAIN_MS = 500;
 
 /** Shells that understand `-e -c <script>` with POSIX semantics. */
-const execFileAsync = promisify(execFile);
 
 const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash']);
 
@@ -137,7 +138,7 @@ export function buildWorktreeScriptEnv(args: {
 
 /** Linked worktrees of a repository (the main checkout excluded), as real paths. */
 export async function listLinkedWorktrees(projectRoot: string): Promise<string[]> {
-  const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], {
+  const { stdout } = await exec('git', ['worktree', 'list', '--porcelain'], {
     cwd: projectRoot,
     maxBuffer: 8 * 1024 * 1024,
   });
@@ -167,6 +168,8 @@ export interface WorktreeScriptRequest {
   script: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** The task the script counts toward in the Resources panel, when known. */
+  taskId?: string;
 }
 
 export interface WorktreeScriptDeps {
@@ -288,14 +291,22 @@ function spawnWorktreeScript(
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawnImpl(invocation.file, invocation.args, {
-        cwd: request.worktreePath,
-        env: { ...process.env, ...request.env, NO_COLOR: '1', FORCE_COLOR: '0' },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: platform !== 'win32',
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-      });
+      child = trackOwnedProcess(
+        spawnTask(
+          invocation.file,
+          invocation.args,
+          {
+            cwd: request.worktreePath,
+            env: { ...process.env, ...request.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: platform !== 'win32',
+            windowsHide: true,
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          },
+          spawnImpl,
+        ),
+        request.taskId ? { kind: 'task', taskId: request.taskId } : undefined,
+      );
     } catch (err) {
       resolve({
         status: 'error',

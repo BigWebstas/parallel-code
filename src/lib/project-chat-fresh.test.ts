@@ -63,18 +63,35 @@ describe('freshProjectChatBrief', () => {
   it('carries the reports the old session had not seen', () => {
     const brief = freshProjectChatBrief({ tasks: [detail()], proposals: [], reports: [report] });
     expect(brief).toContain('Task reports from the app');
-    expect(brief).toContain('- “Docs” (Needs you) is waiting for an answer.');
+    expect(brief).toContain(
+      '- “Docs” (Needs you) is waiting for an answer from the user; suggest one to the user if you know it.',
+    );
+  });
+
+  it('words the reports by the project’s setting for answering routine questions', () => {
+    const brief = freshProjectChatBrief({
+      tasks: [],
+      proposals: [],
+      reports: [report],
+      reportsOptions: { answerQuestions: true },
+    });
+    expect(brief).toContain('Never answer it yourself: it may ask for permission');
   });
 
   it('lists its proposals still waiting, so it does not propose them again', () => {
     const brief = freshProjectChatBrief({
       tasks: [],
-      proposals: [{ title: 'Fix auth' }, { title: 'Signup\nform', card: 'Signup flow' }],
+      proposals: [
+        { title: 'Fix auth' },
+        { title: 'Signup\nform', card: 'Signup flow' },
+        { title: 'Fix docs', project: 'Other App' },
+      ],
       reports: [],
     });
     expect(brief).toContain('Do not propose them again');
     expect(brief).toContain('- “Fix auth”.');
     expect(brief).toContain('- “Signup form” for the card “Signup flow”.');
+    expect(brief).toContain('- “Fix docs” in project “Other App”.');
     expect(freshProjectChatBrief({ tasks: [], proposals: [], reports: [] })).not.toContain(
       'Tasks you proposed',
     );

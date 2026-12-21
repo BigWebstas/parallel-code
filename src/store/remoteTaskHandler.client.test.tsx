@@ -11,6 +11,7 @@ import type { Task } from './types';
 import { finishRequest } from './finish-request-state';
 import { dismissFinishRequest } from './finish-requests';
 import { visualizationOffer } from './visualization-offers';
+import { projectChatDecision, resetProjectChatDecisions } from './project-chat-decision';
 
 vi.mock('../lib/ipc', () => ({ invoke: vi.fn() }));
 vi.mock('./persistence', () => ({ saveState: vi.fn(async () => undefined) }));
@@ -203,7 +204,14 @@ it('adds a task created from a phone without taking focus from the active task',
     description: '',
   };
   setStore('projects', [
-    { id: 'project', name: 'Project', path: '/tmp/project', color: '', defaultBaseBranch: 'main' },
+    {
+      id: 'project',
+      name: 'Project',
+      path: '/tmp/project',
+      color: '',
+      defaultBaseBranch: 'main',
+      extraFolders: ['/tmp/api'],
+    },
   ]);
   setStore('availableAgents', [agentDef]);
   setStore('taskOrder', ['task']);
@@ -232,6 +240,8 @@ it('adds a task created from a phone without taking focus from the active task',
   expect(store.taskOrder).toContain('phone-task');
   expect(store.activeTaskId).toBe('task');
   expect(store.activeAgentId).toBe('agent');
+  // The phone has no box to untick, so it gets what New task offers ticked.
+  expect(store.tasks['phone-task']?.extraFolders).toEqual(['/tmp/api']);
 });
 
 it('creates an agent-requested independent task with the creator agent and sandbox', async () => {
@@ -299,6 +309,96 @@ it('creates an agent-requested independent task with the creator agent and sandb
     prompt: 'Fix it',
   });
   expect(missing).toMatchObject({ ok: false, error: 'Creating task not found' });
+});
+
+it('starts an agent’s task in another project the user allowed', async () => {
+  setStore('projects', [
+    { id: 'project', name: 'Project', path: '/tmp/project', color: '', defaultBaseBranch: 'main' },
+    { id: 'other', name: 'Other', path: '/tmp/other', color: '', defaultBaseBranch: 'main' },
+  ]);
+  setStore('agents', 'agent', {
+    id: 'agent',
+    taskId: 'task',
+    def: {
+      id: 'claude',
+      name: 'Claude',
+      command: 'claude',
+      args: [],
+      resume_args: [],
+      skip_permissions_args: [],
+      description: '',
+    },
+    resumed: false,
+    status: 'running',
+    exitCode: null,
+  });
+  vi.mocked(invoke).mockImplementation(async (channel: string) => {
+    if (channel === IPC.GetGitignoredDirs) return [];
+    if (channel === IPC.CreateTask)
+      return { id: 'elsewhere', branch_name: 'task/fix', worktree_path: '/tmp/fix' };
+    return undefined;
+  });
+  // The user let this agent hand on skipped prompts in its own project only.
+  setStore('tasks', 'task', 'propagateSkipPermissions', true);
+
+  const reply = await phoneRequest(IPC.MCP_CreateIndependentTaskRequest, {
+    creatorTaskId: 'task',
+    name: 'Fix it',
+    prompt: 'Fix the bug over there',
+    projectId: 'other',
+    launchId: 'launch-1',
+  });
+
+  expect(reply).toMatchObject({ ok: true, data: { taskId: 'elsewhere' } });
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    IPC.CreateTask,
+    expect.objectContaining({ projectRoot: '/tmp/other' }),
+  );
+  expect(store.tasks.elsewhere).toMatchObject({
+    projectId: 'other',
+    createdByTaskId: 'task',
+    skipPermissions: false,
+  });
+
+  // A task in the creator's own project still inherits the skipped prompts.
+  vi.mocked(invoke).mockClear();
+  vi.mocked(invoke).mockImplementation(async (channel: string) => {
+    if (channel === IPC.GetGitignoredDirs) return [];
+    if (channel === IPC.CreateTask)
+      return { id: 'nearby', branch_name: 'task/near', worktree_path: '/tmp/near' };
+    return undefined;
+  });
+  const own = await phoneRequest(IPC.MCP_CreateIndependentTaskRequest, {
+    creatorTaskId: 'task',
+    name: 'Near',
+    prompt: 'Fix the bug here',
+    launchId: 'launch-own',
+  });
+  expect(own).toMatchObject({ ok: true, data: { taskId: 'nearby' } });
+  expect(store.tasks.nearby).toMatchObject({ projectId: 'project', skipPermissions: true });
+
+  vi.mocked(invoke).mockClear();
+  const gone = await phoneRequest(IPC.MCP_CreateIndependentTaskRequest, {
+    creatorTaskId: 'task',
+    name: 'Fix it',
+    prompt: 'Fix',
+    projectId: 'removed',
+    launchId: 'launch-2',
+  });
+  expect(gone).toMatchObject({ ok: false, error: 'Project not found' });
+
+  // Without a worktree the agent would work straight in the other project's folder.
+  setStore('projects', 1, 'isGitRepo', false);
+  vi.mocked(invoke).mockClear();
+  const plain = await phoneRequest(IPC.MCP_CreateIndependentTaskRequest, {
+    creatorTaskId: 'task',
+    name: 'Fix it',
+    prompt: 'Fix',
+    projectId: 'other',
+    launchId: 'launch-3',
+  });
+  expect(plain).toMatchObject({ ok: false, error: expect.stringContaining('Git worktree') });
+  expect(vi.mocked(invoke)).not.toHaveBeenCalledWith(IPC.CreateTask, expect.anything());
 });
 
 it('starts Project chat’s task from a plan card only when the board has the card', async () => {
@@ -387,6 +487,38 @@ it('answers for a request Project chat proposed before a restart instead of star
     data: { proposal: { status: 'dismissed', proposalId: 'suggestion_abcd1234' } },
   });
   expect(vi.mocked(invoke)).not.toHaveBeenCalledWith(IPC.CreateTask, expect.anything());
+});
+
+it('keeps the other project Project chat proposes a task in on its card', async () => {
+  setStore('projects', [
+    { id: 'project', name: 'Project', path: '/tmp/project', color: '' },
+    { id: 'other', name: 'Other', path: '/tmp/other', color: '' },
+  ]);
+  const chat = 'kanban-agent-project';
+  setStore('tasks', chat, { ...task, id: chat, taskSuggestions: [] });
+
+  const reply = await phoneRequest(IPC.MCP_TaskProposalRequest, {
+    action: 'propose',
+    creatorTaskId: chat,
+    requestId: 'r1',
+    name: 'Fix auth',
+    prompt: 'Fix the login flow',
+    projectId: 'other',
+  });
+  expect(reply).toMatchObject({ ok: true, data: { status: 'awaiting_approval' } });
+  expect(store.tasks[chat].taskSuggestions).toMatchObject([
+    { title: 'Fix auth', projectId: 'other' },
+  ]);
+  vi.mocked(invoke).mockClear();
+  const bad = await phoneRequest(IPC.MCP_TaskProposalRequest, {
+    action: 'propose',
+    creatorTaskId: chat,
+    requestId: 'r2',
+    name: 'Fix auth',
+    prompt: 'Fix',
+    projectId: 7,
+  });
+  expect(bad).toMatchObject({ ok: false, error: 'Invalid proposal request' });
 });
 
 it('brings an agent-requested worktree back as a background task resuming its session', async () => {
@@ -584,6 +716,56 @@ it('keeps project env vars, which may be secrets, out of the phone project list'
   expect(reply.data).toEqual([expect.not.objectContaining({ agentEnv: expect.anything() })]);
 });
 
+it('lists the reasoning levels of the agent a phone task runs with', async () => {
+  mockPhoneTaskIpc();
+  setStore('lastAgentId', 'claude');
+  setStore(
+    'availableAgents',
+    phoneAgents.map((agent) =>
+      agent.id === 'claude' ? { ...agent, args: ['--effort', 'medium'] } : agent,
+    ),
+  );
+  const reply = await phoneRequest(IPC.Remote_GetProjectsRequest, {});
+  expect(reply.data).toEqual([
+    expect.objectContaining({
+      agentName: 'Claude',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      configuredEffort: 'medium',
+    }),
+  ]);
+});
+
+it('offers no reasoning levels when the cached Codex models name none', async () => {
+  mockPhoneTaskIpc();
+  const reply = await phoneRequest(IPC.Remote_GetProjectsRequest, {});
+  expect(reply.data).toEqual([expect.objectContaining({ agentName: 'Codex', efforts: [] })]);
+});
+
+it.each([
+  // The configured model stays; only the level is added.
+  { agentId: 'claude', args: ['--model', 'sonnet', '--effort', 'high'] },
+  { agentId: 'codex', args: ['-c', 'model_reasoning_effort="high"'] },
+])('launches a phone task at the chosen reasoning level: $agentId', async ({ agentId, args }) => {
+  mockPhoneTaskIpc();
+  vi.mocked(invoke).mockImplementation(async (channel: string) => {
+    if (channel === IPC.ListCodexModels)
+      return [{ slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] }];
+    if (channel === IPC.CreateTask)
+      return { id: 'phone-task', branch_name: 'task/phone', worktree_path: '/tmp/phone' };
+    return channel === IPC.GetGitignoredDirs ? [] : undefined;
+  });
+  const reply = await phoneRequest(IPC.Remote_CreateTaskRequest, {
+    projectId: 'project',
+    name: 'From phone',
+    prompt: 'Do it',
+    agentId,
+    effort: 'high',
+  });
+  expect(reply).toMatchObject({ ok: true });
+  const launched = store.tasks['phone-task']?.agentIds[0] ?? '';
+  expect(store.agents[launched]?.def.args).toEqual(args);
+});
+
 it('lists available agents with the models a phone may pick', async () => {
   mockPhoneTaskIpc();
   const reply = await phoneRequest(IPC.Remote_GetAgentsRequest, {});
@@ -592,11 +774,57 @@ it('lists available agents with the models a phone may pick', async () => {
       id: 'claude',
       name: 'Claude',
       isDefault: false,
-      models: ['fable', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, label: id })),
+      models: ['fable', 'opus', 'sonnet', 'haiku'].map((id) => ({
+        id,
+        label: id,
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      })),
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      configuredModel: 'sonnet',
+      configuredEffort: '',
     },
-    { id: 'codex', name: 'Codex', isDefault: true, models: [{ id: 'gpt-5', label: 'GPT-5' }] },
-    { id: 'gemini', name: 'Gemini', isDefault: false, models: [] },
+    {
+      id: 'codex',
+      name: 'Codex',
+      isDefault: true,
+      models: [{ id: 'gpt-5', label: 'GPT-5', efforts: [] }],
+      efforts: [],
+      configuredModel: '',
+      configuredEffort: '',
+    },
+    {
+      id: 'gemini',
+      name: 'Gemini',
+      isDefault: false,
+      models: [],
+      efforts: [],
+      configuredModel: '',
+      configuredEffort: '',
+    },
   ]);
+});
+
+it('lists the reasoning levels each Codex model takes, and the shared ones for the default', async () => {
+  mockPhoneTaskIpc();
+  vi.mocked(invoke).mockImplementation(async (channel: string) =>
+    channel === IPC.ListCodexModels
+      ? [
+          { slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] },
+          { slug: 'gpt-5-mini', displayName: 'GPT-5 mini', efforts: ['low'] },
+        ]
+      : undefined,
+  );
+  const reply = await phoneRequest(IPC.Remote_GetAgentsRequest, {});
+  expect(reply.data).toContainEqual(
+    expect.objectContaining({
+      id: 'codex',
+      models: [
+        { id: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] },
+        { id: 'gpt-5-mini', label: 'GPT-5 mini', efforts: ['low'] },
+      ],
+      efforts: ['low'],
+    }),
+  );
 });
 
 it('launches a phone task with the chosen agent and model', async () => {
@@ -619,7 +847,11 @@ it.each([
   { agentId: 'unknown', error: 'Agent not available' },
   { agentId: 'gemini', model: 'opus', error: 'Model not available for this agent' },
   { agentId: 'claude', model: 'gpt-5', error: 'Model not available for this agent' },
-])('rejects a stale agent or model choice: $agentId $model', async (choice) => {
+  { agentId: 'gemini', effort: 'high', error: 'Reasoning level not available for this agent' },
+  { agentId: 'claude', effort: 'minimal', error: 'Reasoning level not available for this agent' },
+  // The cached Codex model names no levels, so none can be checked.
+  { agentId: 'codex', effort: 'high', error: 'Reasoning level not available for this agent' },
+])('rejects a stale agent, model or reasoning choice: $agentId $model $effort', async (choice) => {
   mockPhoneTaskIpc();
   const reply = await phoneRequest(IPC.Remote_CreateTaskRequest, {
     projectId: 'project',
@@ -627,6 +859,7 @@ it.each([
     prompt: 'Do it',
     agentId: choice.agentId,
     model: choice.model,
+    effort: choice.effort,
   });
   expect(reply).toMatchObject({ ok: false, error: choice.error });
   expect(vi.mocked(invoke)).not.toHaveBeenCalledWith(IPC.CreateTask, expect.anything());
@@ -699,7 +932,7 @@ it('checks unmerged commits against the task’s own base branch', async () => {
   expect(reply).toMatchObject({ ok: true, data: { closed: true } });
 });
 
-it('checks the task branch the way the desktop Close Task dialog does', async () => {
+it('checks the task branch the way the desktop Close task dialog does', async () => {
   setStore('tasks', 'task', 'baseBranch', 'develop');
   vi.mocked(invoke).mockImplementation(async (channel: string) =>
     channel === IPC.GetWorktreeStatus
@@ -744,6 +977,19 @@ it('reports an unknown task instead of closing', async () => {
       IPC.Remote_RendererReply,
       expect.objectContaining({ ok: false, error: 'Task not found' }),
     ),
+  );
+});
+
+it('answers a phone image request with the task folder, or refuses an unknown task', () => {
+  listeners.get(IPC.Remote_GetTaskFolderRequest)?.({ reqId: 'a', taskId: 'task' });
+  listeners.get(IPC.Remote_GetTaskFolderRequest)?.({ reqId: 'b', taskId: 'missing' });
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    IPC.Remote_RendererReply,
+    expect.objectContaining({ reqId: 'a', ok: true, data: { folder: '/tmp/task' } }),
+  );
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    IPC.Remote_RendererReply,
+    expect.objectContaining({ reqId: 'b', ok: false, error: 'Task not found' }),
   );
 });
 
@@ -908,4 +1154,23 @@ it('hands a paired phone’s message to Project chat, for a code project only', 
     });
   }
   expect(store.projects[0]?.projectChatOutbox).toHaveLength(1);
+});
+
+it('flags a decision for Project chat only, and refuses any other task', async () => {
+  const chat = 'kanban-agent-project';
+  setStore('tasks', chat, { ...task, id: chat, agentIds: ['chat-agent'] });
+  setStore('agents', 'chat-agent', { id: 'chat-agent', status: 'running' } as never);
+  const ok = await request(IPC.MCP_FlagDecisionRequest, {
+    taskId: chat,
+    input: { question: 'API first?' },
+  });
+  expect(ok?.ok).toBe(true);
+  expect(projectChatDecision(chat)?.question).toBe('API first?');
+
+  const refused = await request(IPC.MCP_FlagDecisionRequest, {
+    taskId: 'task',
+    input: { question: 'Merge?' },
+  });
+  expect(refused).toMatchObject({ ok: false, error: 'Only Project chat can flag a decision.' });
+  resetProjectChatDecisions();
 });

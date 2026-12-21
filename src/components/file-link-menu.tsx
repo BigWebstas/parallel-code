@@ -3,11 +3,13 @@ import { IPC } from '../../electron/ipc/channels';
 import { isImagePath } from '../../electron/shared/image-file';
 import { editAsDocument } from '../documents/store';
 
+import { isEditableDocumentPath } from '../lib/document-path';
 import { fileLinkKind } from '../lib/file-kind';
 import { invoke } from '../lib/ipc';
 import { errMessage } from '../lib/log';
 import { isMac } from '../lib/platform';
 import { openFileInEditor, openInEditor, revealItemInDir } from '../lib/shell';
+import { viewHtmlPage } from '../store/html-page';
 import { showNotification, store } from '../store/store';
 import {
   CopyIcon,
@@ -36,6 +38,8 @@ export interface ChangesLink {
 
 export interface FileLinkContext {
   worktreePath: string;
+  /** The task the link was clicked in; a document opened from it uses that task's terminal. */
+  taskId?: string;
   openDialog: (filePath: string) => void;
   /** Where Cmd/Ctrl+click sends Markdown when that isn't always the dialog. */
   openMarkdown?: (filePath: string) => void;
@@ -110,10 +114,11 @@ function changesOpener(filePath: string, ctx: FileLinkContext): (() => void) | u
   return () => changes.open(relative);
 }
 
+/** `asDocument`: the document viewer replaces the dialog, which then never shows. */
 function markdownActions(
   filePath: string,
   ctx: FileLinkContext,
-  isShortcut: boolean,
+  { isShortcut, asDocument }: { isShortcut: boolean; asDocument: boolean },
 ): TerminalLinkAction[] {
   const relative = worktreeRelativePath(ctx.worktreePath, filePath);
   const sidePanel = ctx.openInSidePanel;
@@ -125,19 +130,24 @@ function markdownActions(
           {
             label: 'Open',
             title: isShortcut
-              ? `What ${shortcut} does: the workspace for its files, else the dialog`
+              ? `What ${shortcut} does: the workspace for its files, else the ${asDocument ? 'document viewer' : 'dialog'}`
               : undefined,
             icon: () => <EyeIcon size={14} />,
             run: () => openMarkdown(filePath),
           },
         ]
       : []),
-    {
-      label: 'Open in dialog',
-      title: ctx.openMarkdown || !isShortcut ? undefined : `${shortcut} opens the dialog directly`,
-      icon: () => <EyeIcon size={14} />,
-      run: () => ctx.openDialog(filePath),
-    },
+    ...(asDocument
+      ? editAsDocumentActions(filePath, isShortcut && !openMarkdown, ctx.taskId)
+      : [
+          {
+            label: 'Open in dialog',
+            title:
+              ctx.openMarkdown || !isShortcut ? undefined : `${shortcut} opens the dialog directly`,
+            icon: () => <EyeIcon size={14} />,
+            run: () => ctx.openDialog(filePath),
+          },
+        ]),
     ...(sidePanel && relative
       ? [
           {
@@ -150,16 +160,48 @@ function markdownActions(
   ];
 }
 
-function editAsDocumentActions(filePath: string): TerminalLinkAction[] {
-  if (!store.documentWorkspacesEnabled) return [];
+function editAsDocumentActions(
+  filePath: string,
+  isShortcut: boolean,
+  taskId?: string,
+): TerminalLinkAction[] {
   return [
     {
       label: 'Edit as document',
-      title: `Edit ${filePath} as a document (nothing is committed here)`,
+      title: isShortcut
+        ? `What ${shortcut} does: edit ${filePath} as a document (nothing is committed here)`
+        : `Edit ${filePath} as a document (nothing is committed here)`,
       icon: () => <DocumentIcon size={14} />,
-      run: () => editAsDocument(filePath),
+      run: () => editAsDocument(filePath, taskId),
     },
   ];
+}
+
+/** A worktree file's path as the changes list shows it; a folder's goes without its trailing "/". */
+function copyRelativeItems(filePath: string, worktreePath: string): TerminalLinkAction[] {
+  const relative = worktreeRelativePath(worktreePath, filePath)?.replace(/\/$/, '');
+  return relative
+    ? [
+        {
+          label: 'Copy relative path',
+          icon: () => <CopyIcon size={14} />,
+          run: () => copyPath(relative),
+        },
+      ]
+    : [];
+}
+
+/**
+ * For surfaces that open a file on a plain click (changes rows, chat links):
+ * "What Cmd+click does: x" hints become plain "X", and other shortcut hints go.
+ */
+export function withoutClickHints(actions: TerminalLinkAction[]): TerminalLinkAction[] {
+  return actions.map((action) => {
+    const title = action.title?.replace(/^What \S+\+click does: (.)/, (_, first: string) =>
+      first.toUpperCase(),
+    );
+    return { ...action, title: title?.includes('+click') ? undefined : title };
+  });
 }
 
 /** Every place a file an agent printed can open, offered when its link is clicked. */
@@ -183,15 +225,26 @@ export function fileLinkMenu(
   const openImage = ctx.openImage;
   const viewer =
     openImage && openable && isImagePath(filePath) ? () => openImage(filePath) : undefined;
+  const pageViewer =
+    openable && kind === 'html' ? () => viewHtmlPage(filePath, ctx.taskId) : undefined;
   const openChanges = kind === 'folder' ? undefined : changesOpener(filePath, ctx);
+  // With document workspaces on, Markdown and HTML open in the document viewer (a page
+  // built by a script in the page viewer instead), even when the task changed them;
+  // "Open in changes" stays in the menu for the diff. Without them, HTML opens in the page viewer.
+  // Tours are generated, so they keep the read-only dialog.
+  const asDocument = store.documentWorkspacesEnabled && isEditableDocumentPath(filePath);
   // Images, videos and other binaries open in a viewer even when changed: a diff can't show them.
-  const changesLeads = openChanges && kind !== 'binary';
+  const changesLeads = openChanges && kind !== 'binary' && !asDocument;
   const open =
     (changesLeads ? openChanges : undefined) ??
     {
       folder: defaultApp,
-      markdown: () => (ctx.openMarkdown ?? ctx.openDialog)(filePath),
-      html: defaultApp,
+      markdown: () =>
+        (
+          ctx.openMarkdown ??
+          (asDocument ? (path: string) => editAsDocument(path, ctx.taskId) : ctx.openDialog)
+        )(filePath),
+      html: asDocument ? () => editAsDocument(filePath, ctx.taskId) : (pageViewer ?? defaultApp),
       binary: viewer ?? defaultApp,
       executable: editor,
       text: editor,
@@ -209,15 +262,18 @@ export function fileLinkMenu(
   const primary = {
     folder: [{ label: 'Open folder', icon: () => <FolderIcon size={14} />, run: defaultApp }],
     markdown: [
-      // A changed file's Cmd/Ctrl+click goes to the changes dialog instead.
-      ...markdownActions(filePath, ctx, !openChanges),
-      ...editAsDocumentActions(filePath),
+      // A changed file's Cmd/Ctrl+click goes to the changes dialog instead, unless it opens as a document.
+      ...markdownActions(filePath, ctx, { isShortcut: !changesLeads, asDocument }),
       ...editorItems,
     ],
+    // Viewing comes before editing, though Cmd/Ctrl+click opens the document (its title says so).
     // Without an editor its entry would repeat "Open in browser".
     html: [
+      ...(pageViewer
+        ? [{ label: 'View page', icon: () => <EyeIcon size={14} />, run: pageViewer }]
+        : []),
+      ...(asDocument ? editAsDocumentActions(filePath, true, ctx.taskId) : []),
       defaultAppItem,
-      ...editAsDocumentActions(filePath),
       ...(editor === defaultApp ? [] : editorItems),
     ],
     binary: [
@@ -262,6 +318,7 @@ export function fileLinkMenu(
           ]
         : []),
       { label: 'Copy path', icon: () => <CopyIcon size={14} />, run: () => copyPath(filePath) },
+      ...copyRelativeItems(filePath, ctx.worktreePath),
     ],
     open,
   };

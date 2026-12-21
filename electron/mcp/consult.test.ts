@@ -41,6 +41,7 @@ describe('ConsultService', () => {
     const { run, send } = take(runs, consultId);
     expect(run).toEqual({
       requestId: 'c1',
+      taskId: 't1',
       prompt: 'Is this right?',
       provider: 'codex',
       cwd: '/work/tree',
@@ -136,6 +137,30 @@ describe('ConsultService', () => {
       error: 'Request timed out after 15 minutes.',
       answer: 'partial',
     });
+  });
+
+  it('lets the resolved context pick who answers and with which model', async () => {
+    const { service, runs } = setup({
+      resolve: vi.fn(async () => ({
+        cwd: '/repo',
+        provider: 'claude' as const,
+        model: 'opus',
+        effort: 'high',
+      })),
+    });
+    const { consultId } = await service.start(caller, ask());
+    expect(take(runs, consultId).run).toEqual({
+      requestId: 'c1',
+      taskId: 't1',
+      prompt: 'Is this right?',
+      provider: 'claude',
+      cwd: '/repo',
+      model: 'opus',
+      effort: 'high',
+    });
+    expect(service.result('t1', consultId)).toMatchObject({ agent: 'claude' });
+    // A retry names the agent first asked for, not the one that answers.
+    expect(await service.start(caller, ask())).toEqual({ consultId, state: 'running' });
   });
 
   it('returns the first consult for a retried requestId and rejects a changed one', async () => {

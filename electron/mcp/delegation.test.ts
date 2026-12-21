@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { promisify } from 'node:util';
+import path from 'node:path';
 import type { Coordinator } from './coordinator.js';
 import type { CoordinatedTask } from './types.js';
 import type { CompletionRecord, CompletionReport } from '../shared/completion-report.js';
@@ -16,7 +17,16 @@ import type {
 } from '../shared/delegation-types.js';
 import { DEFAULT_INDEPENDENT_TASKS_PER_CREATOR } from '../shared/coordinator-limits.js';
 import { setProjectWorktreeSettings } from '../ipc/project-worktree.js';
+import {
+  forgetSandboxedWorktree,
+  markSandboxedCheckout,
+  markSandboxedWorktree,
+  sandboxedWorktreeOf,
+} from '../ipc/sandboxed-worktrees.js';
 import type { CrossProjectReadRequest } from './cross-project-reads.js';
+import type { CrossProjectCreateRequest } from './cross-project-creates.js';
+import type { AgentChat } from '../chat/types.js';
+import type { AgentChatState, ChatItem } from '../shared/agent-chat-types.js';
 
 const mocks = vi.hoisted(() => ({
   git: vi.fn(),
@@ -51,6 +61,22 @@ vi.mock('./canvas-config.js', () => ({
     command === 'codex' && !args.includes('--mcp-config'),
 }));
 const { DelegationService } = await import('./delegation.js');
+const { linkChatSession } = await import('../chat/peer-sessions.js');
+
+const unlinks: Array<() => void> = [];
+/** A Chat view session as peers see it: its state and its send action. */
+function fakeChat(items: ChatItem[]) {
+  const state: AgentChatState = { status: 'ready', items, requests: [] };
+  return {
+    state,
+    send: vi.fn(async (_text: string) => {
+      state.status = 'working';
+    }),
+  } as unknown as AgentChat & {
+    state: AgentChatState;
+    send: Mock<(text: string) => Promise<void>>;
+  };
+}
 const head = 'a'.repeat(40);
 const completion: CompletionRecord = {
   id: 'completion-1',
@@ -99,6 +125,7 @@ let importWorktree: Mock<
   (request: ImportWorktreeRequest) => Promise<{ taskId: string; resumedSessionId: string | null }>
 >;
 let confirmCrossProjectRead: Mock<(request: CrossProjectReadRequest) => Promise<boolean>>;
+let confirmCrossProjectCreate: Mock<(request: CrossProjectCreateRequest) => Promise<boolean>>;
 /** Answers the oldest open cross-project confirmation. */
 let answers: Array<(allowed: boolean) => void>;
 
@@ -236,6 +263,7 @@ beforeEach(() => {
   confirmCrossProjectRead = vi.fn(
     () => new Promise<boolean>((resolveAnswer) => answers.push(resolveAnswer)),
   );
+  confirmCrossProjectCreate = vi.fn(async () => true);
   service = new DelegationService({
     coordinator: async () => core as unknown as Coordinator,
     currentCoordinator: () => core as unknown as Coordinator,
@@ -246,10 +274,12 @@ beforeEach(() => {
     createIndependent,
     importWorktree,
     confirmCrossProjectRead,
+    confirmCrossProjectCreate,
   });
 });
 afterEach(() => {
   vi.useRealTimers();
+  for (const unlink of unlinks.splice(0)) unlink();
 });
 
 describe('delegation authority and creation', () => {
@@ -350,6 +380,21 @@ describe('delegation authority and creation', () => {
     expect(service.getTask('parent')?.projectRoot).toBe('/repo');
   });
 
+  it('reads the project once for its tasks registering in turn, and anew for a later worktree', async () => {
+    worktrees.set('/external/a', '/repo');
+    worktrees.set('/external/b', '/repo');
+    const projectReads = () =>
+      mocks.git.mock.calls.filter(([, , options]) => options.cwd === '/repo').length;
+    await service.register(task('a'));
+    await service.register(task('b'));
+    expect(projectReads()).toBe(2);
+
+    // Created after that read, so the listing it holds does not name it yet.
+    await register('c');
+    expect(projectReads()).toBe(4);
+    await expect(service.register(task('missing'))).rejects.toThrow('not a worktree');
+  });
+
   it('accepts a worktree that git lists by a path other than its real path', async () => {
     worktrees.set('/external/child', '/repo');
     const git = mocks.git.getMockImplementation();
@@ -443,6 +488,29 @@ describe('delegation authority and creation', () => {
 
     await service.request({ action: 'orchestrationSetting', enabled: false });
     expect(service.capabilities(pageTask)).toBeUndefined();
+  });
+
+  it("drops a direct Docker task's checkout mark when the task closes", async () => {
+    const checkout = '/direct-docker-checkout';
+    const worktree = '/external/docker-worktree';
+    await register('direct-docker', {
+      gitIsolation: 'direct',
+      worktreePath: checkout,
+      branchName: 'main',
+      dockerMode: true,
+    });
+    await register('docker-worktree', { worktreePath: worktree, dockerMode: true });
+    markSandboxedCheckout(checkout);
+    markSandboxedWorktree(worktree);
+
+    await service.request({ action: 'unregister', taskId: 'direct-docker' });
+    await service.request({ action: 'unregister', taskId: 'docker-worktree' });
+
+    expect(sandboxedWorktreeOf(checkout)).toBeNull();
+    // A worktree's mark goes when the worktree itself is removed.
+    // Marks are kept resolved, which on Windows adds a drive letter.
+    expect(sandboxedWorktreeOf(worktree)).toBe(path.resolve(worktree));
+    forgetSandboxedWorktree(worktree);
   });
 
   it('lets a top-level task working in the checkout create independent tasks only', async () => {
@@ -1161,6 +1229,78 @@ describe('held peer messages and access', () => {
         sessionInstanceId: peer.sessionInstanceId,
       }),
     ).resolves.toMatchObject({ output: 'Hello peer', truncated: false });
+  });
+
+  // A Chat view session has no terminal: peers read its transcript and its send action
+  // takes their prompts. Its tool session's agent ID is its own, unknown to the PTY layer.
+  it('lists, reads and prompts a Chat view session once it is idle', async () => {
+    vi.useFakeTimers();
+    await register('parent');
+    await register('peer');
+    policy(true);
+    const parent = session('parent'),
+      chat = session('peer', 'chat-instance');
+    chat.agentId = 'chat-canvas-id';
+    mocks.meta.mockImplementation((agentId: string) =>
+      agentId === chat.agentId ? undefined : { agentId, isShell: false },
+    );
+    const peerChat = fakeChat([
+      { id: '1', kind: 'user', text: 'Fix the login' },
+      { id: '2', kind: 'assistant', text: 'Fixed it; tests pass.' },
+    ]);
+    unlinks.push(linkChatSession(chat.agentId, () => peerChat));
+    const target = { agentId: chat.agentId, sessionInstanceId: chat.sessionInstanceId };
+
+    await expect(service.callTool(parent, 'list_agent_sessions', {})).resolves.toEqual([
+      expect.objectContaining(target),
+    ]);
+    await expect(service.callTool(parent, 'get_agent_output', target)).resolves.toMatchObject({
+      output: '> Fix the login\n\nFixed it; tests pass.',
+      truncated: false,
+    });
+
+    // A working chat refuses input, so the prompt waits and says why.
+    peerChat.state.status = 'working';
+    const receipt = await send(parent, chat);
+    expect(receipt).toMatchObject({ state: 'waiting', reason: 'Recipient is working' });
+    expect(peerChat.send).not.toHaveBeenCalled();
+    peerChat.state.status = 'ready';
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(peerChat.send).toHaveBeenCalledOnce();
+    expect(peerChat.send.mock.calls[0]?.[0]).toContain('agent agent-parent in task parent');
+    expect(peerChat.send.mock.calls[0]?.[0]).toContain('Please inspect this');
+    await expect(
+      service.callTool(parent, 'wait_for_agent_prompt', { deliveryId: receipt.deliveryId }),
+    ).resolves.toMatchObject({ state: 'delivered' });
+    expect(mocks.writePrompt).not.toHaveBeenCalled();
+
+    // An ended chat is gone, as an exited terminal is.
+    peerChat.state.status = 'closed';
+    await expect(service.callTool(parent, 'list_agent_sessions', {})).resolves.toEqual([]);
+    await expect(service.callTool(parent, 'get_agent_output', target)).rejects.toThrow(
+      'Recipient unavailable',
+    );
+  });
+
+  it('fails a chat delivery once without resending it', async () => {
+    vi.useFakeTimers();
+    await register('parent');
+    await register('peer');
+    policy(true);
+    const parent = session('parent'),
+      chat = session('peer', 'chat-instance');
+    chat.agentId = 'chat-canvas-id';
+    const peerChat = fakeChat([]);
+    peerChat.send.mockRejectedValue(new Error('Claude chat stopped'));
+    unlinks.push(linkChatSession(chat.agentId, () => peerChat));
+    await send(parent, chat);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(peerChat.send).toHaveBeenCalledOnce();
+    expect(service.state('peer').messages[0]).toMatchObject({
+      state: 'closed',
+      deliveryFailed: true,
+      reason: expect.stringContaining('Claude chat stopped'),
+    });
   });
 
   it('lets a top-level peer read another top-level task diff only after opt-in', async () => {
@@ -2316,6 +2456,178 @@ describe('cross-project reads', () => {
   });
 });
 
+describe('cross-project task creation', () => {
+  async function setup() {
+    await register('caller');
+    policy(false);
+    service.updatePolicy({ projectId: 'other', projectName: 'Other App', allowPeerAccess: false });
+    return session('caller');
+  }
+  // The same name and prompt again is a retry of the same task; see the timed-out retry tests.
+  const create = (caller: SessionCaller, requestId: string, project?: string, name = 'Fix it') =>
+    service.callTool(caller, 'create_task', {
+      requestId,
+      relation: 'independent',
+      name,
+      prompt: 'Fix the bug over there',
+      ...(project !== undefined && { project }),
+    });
+
+  it('starts the task in the named project once the user allows it, asking once per session', async () => {
+    const caller = await setup();
+    await expect(create(caller, 'r1', 'other app')).resolves.toEqual({
+      taskId: 'sibling',
+      relation: 'independent',
+    });
+    expect(confirmCrossProjectCreate).toHaveBeenCalledOnce();
+    expect(confirmCrossProjectCreate).toHaveBeenCalledWith({
+      sessionInstanceId: 'instance-caller',
+      taskName: 'caller',
+      projectName: 'Project',
+      targetProjectId: 'other',
+      targetProjectName: 'Other App',
+      newTaskName: 'Fix it',
+      newTaskPrompt: 'Fix the bug over there',
+    });
+    expect(createIndependent).toHaveBeenCalledWith(
+      expect.objectContaining({ creatorTaskId: 'caller', projectId: 'other' }),
+    );
+    await create(caller, 'r2', 'other', 'Fix more');
+    expect(confirmCrossProjectCreate).toHaveBeenCalledOnce();
+    expect(createIndependent).toHaveBeenCalledTimes(2);
+
+    // A new session of the same task asks again.
+    await create(session('caller', 'instance-2'), 'r3', 'Other App', 'Fix again');
+    expect(confirmCrossProjectCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts nothing when the user denies, and remembers the answer for the session', async () => {
+    const caller = await setup();
+    confirmCrossProjectCreate.mockResolvedValueOnce(false);
+    await expect(create(caller, 'r1', 'Other App')).rejects.toThrow('denied');
+    await expect(create(caller, 'r2', 'Other App')).rejects.toThrow('denied');
+    expect(confirmCrossProjectCreate).toHaveBeenCalledOnce();
+    expect(createIndependent).not.toHaveBeenCalled();
+  });
+
+  it('asks again after a dialog failed instead of remembering it', async () => {
+    const caller = await setup();
+    confirmCrossProjectCreate.mockRejectedValueOnce(new Error('window closed'));
+    await expect(create(caller, 'r1', 'Other App')).rejects.toThrow('window closed');
+    await expect(create(caller, 'r2', 'Other App')).resolves.toMatchObject({ taskId: 'sibling' });
+    expect(confirmCrossProjectCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('lists the project names when the name matches none, without asking', async () => {
+    const caller = await setup();
+    await expect(create(caller, 'r1', 'Nope')).rejects.toThrow(
+      'No project named "Nope". Projects: Other App, Project',
+    );
+    expect(confirmCrossProjectCreate).not.toHaveBeenCalled();
+    expect(createIndependent).not.toHaveBeenCalled();
+  });
+
+  it('refuses a name two projects share, and forgets removed projects', async () => {
+    const caller = await setup();
+    service.updatePolicy({ projectId: 'twin', projectName: 'other app', allowPeerAccess: false });
+    await expect(create(caller, 'r1', 'Other App')).rejects.toThrow('Several projects');
+    await service.request({ action: 'projectRemoved', projectId: 'twin' });
+    await service.request({ action: 'projectRemoved', projectId: 'other' });
+    await expect(create(caller, 'r2', 'Other App')).rejects.toThrow('No project named');
+    expect(confirmCrossProjectCreate).not.toHaveBeenCalled();
+  });
+
+  it('starts one task when an agent whose call timed out retries under a new request ID', async () => {
+    const caller = await setup();
+    let allow: (allowed: boolean) => void = () => undefined;
+    confirmCrossProjectCreate.mockReturnValueOnce(
+      new Promise<boolean>((resolveAnswer) => (allow = resolveAnswer)),
+    );
+    const first = create(caller, 'r1', 'Other App');
+    const retry = create(caller, 'r2', 'Other App');
+    allow(true);
+    await expect(Promise.all([first, retry])).resolves.toEqual([
+      { taskId: 'sibling', relation: 'independent' },
+      { taskId: 'sibling', relation: 'independent' },
+    ]);
+    expect(createIndependent).toHaveBeenCalledOnce();
+  });
+
+  it('starts one task when the retry comes after the user allowed and the task started', async () => {
+    const caller = await setup();
+    await create(caller, 'r1', 'Other App');
+    await expect(create(caller, 'r2', 'Other App')).resolves.toEqual({
+      taskId: 'sibling',
+      relation: 'independent',
+    });
+    expect(createIndependent).toHaveBeenCalledOnce();
+  });
+
+  it('starts the task again once the user closed the one it started', async () => {
+    const caller = await setup();
+    await create(caller, 'r1', 'Other App');
+    await register('sibling');
+    await service.request({ action: 'unregister', taskId: 'sibling' });
+    await create(caller, 'r2', 'Other App');
+    expect(createIndependent).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts the task again when the user closed it before its launch finished', async () => {
+    const caller = await setup();
+    createIndependent.mockImplementationOnce(async () => {
+      await register('sibling');
+      await service.request({ action: 'unregister', taskId: 'sibling' });
+      return { taskId: 'sibling' };
+    });
+    await create(caller, 'r1', 'Other App');
+    await create(caller, 'r2', 'Other App');
+    expect(createIndependent).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats its own project's name as its own project when another shares it", async () => {
+    const caller = await setup();
+    service.updatePolicy({ projectId: 'twin', projectName: 'project', allowPeerAccess: false });
+    await create(caller, 'r1', 'Project');
+    expect(confirmCrossProjectCreate).not.toHaveBeenCalled();
+    expect(createIndependent).toHaveBeenCalledWith(
+      expect.not.objectContaining({ projectId: expect.anything() }),
+    );
+  });
+
+  it('leaves projects that cannot take a task out of name lookup', async () => {
+    const caller = await setup();
+    const notes = { projectName: 'Other App', allowPeerAccess: false, takesTasks: false };
+    service.updatePolicy({ projectId: 'notes', ...notes });
+    await expect(create(caller, 'r1', 'Other App')).resolves.toMatchObject({ taskId: 'sibling' });
+    service.updatePolicy({ projectId: 'docs', ...notes, projectName: 'Docs' });
+    await expect(create(caller, 'r2', 'Docs')).rejects.toThrow('No project named "Docs"');
+    expect(createIndependent).toHaveBeenCalledOnce();
+  });
+
+  it('treats its own project as no project: no dialog, no target', async () => {
+    const caller = await setup();
+    await create(caller, 'r1', 'Project');
+    expect(confirmCrossProjectCreate).not.toHaveBeenCalled();
+    expect(createIndependent).toHaveBeenCalledWith(
+      expect.not.objectContaining({ projectId: expect.anything() }),
+    );
+  });
+
+  it('refuses a child task in another project', async () => {
+    const caller = await setup();
+    await expect(
+      service.callTool(caller, 'create_task', {
+        requestId: 'r1',
+        relation: 'child',
+        name: 'Fix it',
+        prompt: 'Fix',
+        project: 'Other App',
+      }),
+    ).rejects.toThrow("relation 'independent'");
+    expect(core.createTask).not.toHaveBeenCalled();
+  });
+});
+
 describe('project coordinator', () => {
   const coordinatorId = 'kanban-agent-project';
 
@@ -2474,7 +2786,7 @@ describe('project coordinator', () => {
       service.request({ action: 'handOver', taskId: 'mine', to: coordinatorId }),
     ).resolves.toEqual({ handedToTaskId: coordinatorId });
     const queued = await send(lead, mine);
-    expect(queued).toMatchObject({ state: 'waiting' });
+    expect(queued).toMatchObject({ state: 'waiting', taskId: 'mine' });
     await expect(service.callTool(lead, 'list_created_tasks', {})).resolves.toEqual([
       expect.objectContaining({ taskId: 'mine', createdBy: 'user' }),
     ]);
@@ -2693,6 +3005,7 @@ describe('project coordinator', () => {
       createIndependent,
       importWorktree,
       confirmCrossProjectRead,
+      confirmCrossProjectCreate,
       createdTaskDetails,
     });
     const lead = await coordinator();
@@ -2734,6 +3047,24 @@ describe('project coordinator', () => {
     ).rejects.toMatchObject({ statusCode: 403 });
   });
 
+  // Without the session IDs Project chat could not read a Chat task's answer or prompt it.
+  it('gives the session IDs of a task it follows whose agent runs in the Chat view', async () => {
+    const lead = await coordinator();
+    await register('owned', { createdByTaskId: coordinatorId });
+    const chat = session('owned', 'chat-instance');
+    chat.agentId = 'chat-canvas-id';
+    mocks.meta.mockImplementation((agentId: string) =>
+      agentId === chat.agentId ? undefined : { agentId, isShell: false },
+    );
+    unlinks.push(linkChatSession(chat.agentId, () => fakeChat([])));
+    await expect(service.callTool(lead, 'list_created_tasks', {})).resolves.toEqual([
+      expect.objectContaining({
+        taskId: 'owned',
+        sessions: [{ agentId: 'chat-canvas-id', sessionInstanceId: 'chat-instance' }],
+      }),
+    ]);
+  });
+
   it('checks the merge impact of a task it follows, and of no other', async () => {
     const mergeImpact = vi.fn(async () => ({ taskId: 'owned', impacts: [] }));
     service = new DelegationService({
@@ -2746,6 +3077,7 @@ describe('project coordinator', () => {
       createIndependent,
       importWorktree,
       confirmCrossProjectRead,
+      confirmCrossProjectCreate,
       mergeImpact,
     });
     const lead = await coordinator();
@@ -2793,6 +3125,7 @@ describe('project coordinator', () => {
         createIndependent,
         importWorktree,
         confirmCrossProjectRead,
+        confirmCrossProjectCreate,
         taskProposals,
       });
     });
@@ -2848,6 +3181,39 @@ describe('project coordinator', () => {
       confirmTasks(true);
       await expect(create(lead, 'r2')).resolves.toMatchObject({ taskId: 'direct' });
       expect(createIndependent).toHaveBeenCalledTimes(1);
+    });
+
+    it('proposes Project chat’s task in another project as a card, without the dialog', async () => {
+      const lead = await coordinator();
+      confirmTasks(true);
+      service.updatePolicy({
+        projectId: 'other',
+        projectName: 'Other App',
+        allowPeerAccess: false,
+      });
+      const across = (requestId: string, extra: Record<string, unknown> = {}) =>
+        service.callTool(lead, 'create_task', {
+          requestId,
+          relation: 'independent',
+          name: 'Fix auth',
+          prompt: 'Fix the login flow',
+          project: 'Other App',
+          ...extra,
+        });
+
+      await expect(across('r1')).resolves.toMatchObject({ status: 'awaiting_approval' });
+      expect(taskProposals).toHaveBeenCalledWith({
+        action: 'propose',
+        creatorTaskId: coordinatorId,
+        requestId: 'r1',
+        name: 'Fix auth',
+        prompt: 'Fix the login flow',
+        projectId: 'other',
+      });
+      expect(confirmCrossProjectCreate).not.toHaveBeenCalled();
+      expect(createIndependent).not.toHaveBeenCalled();
+      // A plan card still belongs to Project chat's own project.
+      await expect(across('r2', { card: 'Some card' })).rejects.toThrow('own project');
     });
 
     it('proposes Project chat’s tasks before any policy arrives, or one that leaves confirming out', async () => {

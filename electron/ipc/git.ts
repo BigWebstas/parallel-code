@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { debug as logDebug, warn as logWarn } from '../log.js';
 import { exec, MAX_BUFFER, plainPatchArgs } from './git-exec.js';
+import { stageAll } from './sandboxed-git-ops.js';
 import { UNSEEN_FILES_ERROR } from '../shared/commit-errors.js';
 import { originBranchState } from './git-origin-branch.js';
 import {
@@ -64,6 +65,8 @@ const NO_INDEX_REFRESH = ['-c', 'diff.autoRefreshIndex=false'];
 /** Git's well-known empty tree SHA — used to diff the initial commit against nothing. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
+const BINARY_SNIFF_BYTES = 8000;
+
 /** Check if a file is binary by looking for null bytes in the first 8KB (same heuristic as git). */
 async function isBinaryFile(filePath: string): Promise<boolean> {
   let fd: fs.promises.FileHandle;
@@ -73,8 +76,8 @@ async function isBinaryFile(filePath: string): Promise<boolean> {
     return true; // unreadable files are safer treated as binary
   }
   try {
-    const buf = Buffer.alloc(8000);
-    const { bytesRead } = await fd.read(buf, 0, 8000, 0);
+    const buf = Buffer.alloc(BINARY_SNIFF_BYTES);
+    const { bytesRead } = await fd.read(buf, 0, BINARY_SNIFF_BYTES, 0);
     return buf.subarray(0, bytesRead).includes(0);
   } finally {
     await fd.close();
@@ -231,8 +234,12 @@ export async function countReadableTextLines(filePath: string): Promise<number> 
     // character with a 0x0a byte, so counting raw newlines skips the decode.
     const buf = await fs.promises.readFile(filePath);
     let lines = 0;
-    for (let i = buf.indexOf(NEWLINE); i !== -1; i = buf.indexOf(NEWLINE, i + 1)) lines++;
-    if (buf.length > 0 && buf[buf.length - 1] !== NEWLINE) lines++;
+    // Binary files count as zero, matching git numstat's `-` for tracked binaries
+    // and the "Binary files differ" body the diff view shows for them.
+    if (!buf.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
+      for (let i = buf.indexOf(NEWLINE); i !== -1; i = buf.indexOf(NEWLINE, i + 1)) lines++;
+      if (buf.length > 0 && buf[buf.length - 1] !== NEWLINE) lines++;
+    }
     if (lineCountCache.size >= LINE_COUNT_CACHE_MAX) lineCountCache.clear();
     lineCountCache.set(filePath, {
       size: stat.size,
@@ -309,10 +316,13 @@ export async function getChangedFiles(
   // git ls-files --others --exclude-standard — untracked files (no index lock needed).
   // Both commands run in parallel since they are independent.
   const [uncommittedResult, untrackedResult] = await Promise.all([
-    exec('git', [...NO_INDEX_REFRESH, 'diff', '--raw', '--numstat', '-z', headHash], {
-      cwd: worktreePath,
-      maxBuffer: MAX_BUFFER,
-    }).catch(() => ({ stdout: '' })),
+    // Measured from the head, the diff above already is this one.
+    diffBase.sha === headHash
+      ? { stdout: finalDiffStr }
+      : exec('git', [...NO_INDEX_REFRESH, 'diff', '--raw', '--numstat', '-z', headHash], {
+          cwd: worktreePath,
+          maxBuffer: MAX_BUFFER,
+        }).catch(() => ({ stdout: '' })),
     exec('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
       cwd: worktreePath,
       maxBuffer: MAX_BUFFER,
@@ -797,20 +807,26 @@ export async function getWorktreeStatus(
   // feature branch" (adoptable) apart from "agent is sitting on main" (not).
   const resolvedBaseBranch = baseBranch ?? (await detectMainBranch(worktreePath).catch(() => null));
 
-  const mergeBase = await detectMergeBase(worktreePath, 'HEAD', resolvedBaseBranch ?? undefined);
+  // The head of the status snapshot, which the diff base then needn't look up.
+  const head = headSha ?? 'HEAD';
+  const mergeBase = await detectMergeBase(worktreePath, head, resolvedBaseBranch ?? undefined);
+  // A head still on its base has no commits or changed lines of its own.
+  const onBase = mergeBase === headSha;
   let hasCommittedChanges = false;
-  try {
-    // One commit is enough to answer "any?"; don't list the whole branch.
-    const { stdout: logOut } = await exec(
-      'git',
-      ['log', '-1', '--format=%H', `${mergeBase}..HEAD`],
-      {
-        cwd: worktreePath,
-      },
-    );
-    hasCommittedChanges = logOut.trim().length > 0;
-  } catch {
-    /* ignore */
+  if (!onBase) {
+    try {
+      // One commit is enough to answer "any?"; don't list the whole branch.
+      const { stdout: logOut } = await exec(
+        'git',
+        ['log', '-1', '--format=%H', `${mergeBase}..${head}`],
+        {
+          cwd: worktreePath,
+        },
+      );
+      hasCommittedChanges = logOut.trim().length > 0;
+    } catch {
+      /* ignore */
+    }
   }
 
   // Finish and Close need actual branch history. The diff base above can omit
@@ -847,7 +863,9 @@ export async function getWorktreeStatus(
     current_branch: currentBranch,
     base_branch: resolvedBaseBranch,
     head_sha: headSha,
-    ...(await countChangedLines(worktreePath, mergeBase)),
+    ...(onBase
+      ? { lines_added: 0, lines_removed: 0 }
+      : await countChangedLines(worktreePath, mergeBase, head)),
   };
 }
 
@@ -865,13 +883,14 @@ function parseShortstat(out: string): { lines_added: number; lines_removed: numb
 async function countChangedLines(
   worktreePath: string,
   mergeBase: string,
+  head: string,
 ): Promise<{ lines_added?: number; lines_removed?: number }> {
   try {
     // Tree to tree: never reads the working tree or the index an agent may be locking.
     // -M: a renamed file counts its edits, not its whole content twice.
     const { stdout } = await exec(
       'git',
-      ['diff-tree', '-r', '-M', '--shortstat', mergeBase, 'HEAD'],
+      ['diff-tree', '-r', '-M', '--shortstat', mergeBase, head],
       {
         cwd: worktreePath,
         maxBuffer: MAX_BUFFER,
@@ -952,9 +971,7 @@ export async function commitAll(
       (p) => !shown.has(p) && !isNestedRepoRoot(worktreePath, p),
     );
     if (unseen.length > 0) throw refuse(unseen);
-    await exec('git', ['add', '-A', '--', '.', ...nested.map((p) => `:(exclude,literal)${p}`)], {
-      cwd: worktreePath,
-    });
+    await stageAll(worktreePath, ['.', ...nested.map((p) => `:(exclude,literal)${p}`)]);
     const before = new Set(stagedBefore);
     const late = (await stagedAdditions(worktreePath)).filter(
       (p) => !before.has(p) && !shown.has(p),
@@ -979,9 +996,11 @@ export async function commitAll(
       throw refuse(late);
     }
   } else {
-    await exec('git', ['add', '-A'], { cwd: worktreePath });
+    await stageAll(worktreePath);
   }
-  await exec('git', ['commit', '-m', message], { cwd: worktreePath });
+  // Attached, a message such as `--sub` is not taken for an option by the rules
+  // for folders a Docker agent writes.
+  await exec('git', ['commit', `--message=${message}`], { cwd: worktreePath });
 }
 
 /**
@@ -1119,13 +1138,18 @@ export async function getBranchCommits(
   recentFallback?: number,
 ): Promise<CommitInfo[]> {
   if (!fs.existsSync(worktreePath)) return [];
-  const mergeBase = await detectMergeBase(worktreePath, 'HEAD', baseBranch);
+  const head = await pinHead(worktreePath);
+  const mergeBase = await detectMergeBase(worktreePath, head, baseBranch);
   try {
-    const { stdout } = await exec(
-      'git',
-      ['log', `${mergeBase}..HEAD`, '--pretty=format:%H%x00%s', '--reverse'],
-      { cwd: worktreePath, maxBuffer: MAX_BUFFER },
-    );
+    // A head still on its base has no commits of its own to list.
+    const { stdout } =
+      mergeBase === head
+        ? { stdout: '' }
+        : await exec(
+            'git',
+            ['log', `${mergeBase}..${head}`, '--pretty=format:%H%x00%s', '--reverse'],
+            { cwd: worktreePath, maxBuffer: MAX_BUFFER },
+          );
     if (!stdout.trim()) {
       // No branch-specific commits (e.g. direct mode on main). If a recent
       // fallback count was requested, list the last N commits from HEAD so

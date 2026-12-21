@@ -1,5 +1,14 @@
 import './project-chat.css';
-import { For, Show, createEffect, createSignal, onCleanup, onMount, untrack } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onMount,
+  untrack,
+  type JSX,
+} from 'solid-js';
 import { kanbanAgentTaskId } from '../documents/task-id';
 import { setStore, store } from '../store/core';
 import {
@@ -14,22 +23,26 @@ import { HiddenAgentPane } from './HiddenAgentPane';
 import { ProjectChatHandoverStatus, ProjectChatMenu } from './ProjectChatMenu';
 import { writingHandover } from '../store/project-chat-fresh-handover';
 import { ProjectChatTray } from './ProjectChatTray';
+import { ProjectCatchUp } from './ProjectCatchUp';
+import { SubTaskStrip } from './SubTaskStrip';
 
 /**
  * In the app root: the one owner of every Project chat terminal. Each renders
  * into the slot a chat pane offers (on Plan or the project page) or, kept running, into an off-screen
  * holder; see `src/store/project-chat-host.ts`.
  */
-export function ProjectChatHost() {
+export function ProjectChatHost(props: { focused: boolean }) {
   return (
     // Inert: a control that shows itself with `visibility` must not take focus off screen.
     <div class="project-chat-holders" aria-hidden="true" inert>
-      <For each={hostedProjectChatIds()}>{(id) => <HostedProjectChat projectId={id} />}</For>
+      <For each={hostedProjectChatIds()}>
+        {(id) => <HostedProjectChat projectId={id} focused={props.focused} />}
+      </For>
     </div>
   );
 }
 
-function HostedProjectChat(props: { projectId: string }) {
+function HostedProjectChat(props: { projectId: string; focused: boolean }) {
   const projectId = untrack(() => props.projectId);
   let holder: HTMLDivElement | undefined;
   const [placed, setPlaced] = createSignal<HTMLElement>();
@@ -37,9 +50,19 @@ function HostedProjectChat(props: { projectId: string }) {
   // its owner, so Plan's own handlers, such as Escape, would miss them.
   const body = (
     <div class="project-chat-body">
+      <Show when={placed() && placed() !== holder}>
+        <ProjectCatchUp projectId={projectId} focused={props.focused} />
+      </Show>
       {/* Keyed: a new place remounts the terminal, which re-attaches to the session. */}
       <Show when={placed()} keyed>
-        {(place) => <ProjectChatBody projectId={projectId} onScreen={place !== holder} />}
+        {(place) => (
+          <ProjectChatBody
+            projectId={projectId}
+            onScreen={place !== holder}
+            // The project page lists them in its Threads view beside the chat.
+            showTasks={!place.closest('.project-page-split')}
+          />
+        )}
       </Show>
     </div>
   ) as HTMLDivElement;
@@ -55,16 +78,22 @@ function HostedProjectChat(props: { projectId: string }) {
   return <div ref={holder} class="project-chat-holder" />;
 }
 
-function ProjectChatBody(props: { projectId: string; onScreen: boolean }) {
+function ProjectChatBody(props: { projectId: string; onScreen: boolean; showTasks: boolean }) {
   const taskId = kanbanAgentTaskId(untrack(() => props.projectId));
   return (
-    <HiddenAgentPane
-      task={store.tasks[taskId]}
-      visible={props.onScreen}
-      fallback={<AgentPaneFallback />}
-      onSelectAgent={(agentId) => setStore('tasks', taskId, 'selectedAgentId', agentId)}
-      beforePrompt={<ProjectChatTray projectId={props.projectId} />}
-    />
+    <>
+      {/* The tasks it started, as a task's own strip lists its subtasks. */}
+      <Show when={props.showTasks}>
+        <SubTaskStrip coordinatorTaskId={taskId} label="Tasks" />
+      </Show>
+      <HiddenAgentPane
+        task={store.tasks[taskId]}
+        visible={props.onScreen}
+        fallback={<AgentPaneFallback />}
+        onSelectAgent={(agentId) => setStore('tasks', taskId, 'selectedAgentId', agentId)}
+        beforePrompt={<ProjectChatTray projectId={props.projectId} />}
+      />
+    </>
   );
 }
 
@@ -72,7 +101,7 @@ function ProjectChatBody(props: { projectId: string; onScreen: boolean }) {
 export function ProjectChatPane(props: {
   project: Project;
   agentPane: AgentPaneState;
-  hint: string;
+  hint: JSX.Element;
 }) {
   const projectId = untrack(() => props.project.id);
   return (

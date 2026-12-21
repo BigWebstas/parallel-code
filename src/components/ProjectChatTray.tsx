@@ -1,17 +1,25 @@
 import './TaskSuggestionCards.css';
 import './project-chat.css';
-import { For, Show, onCleanup, untrack } from 'solid-js';
+import { For, Show, createMemo, onCleanup, untrack } from 'solid-js';
 import { kanbanAgentTaskId } from '../documents/task-id';
-import { outboxItemLabel, taskReportLabel } from '../lib/project-chat-outbox';
+import { agentThreads, openThread } from '../store/agent-threads';
+import { store } from '../store/core';
+import { triggerFocus } from '../store/focused-panel';
+import { projectChatDecision } from '../store/project-chat-decision';
+import { setPrefillPrompt } from '../store/tasks';
+import { outboxItemLabel, taskReportLabel, type TaskReport } from '../lib/project-chat-outbox';
 import {
+  autoSends,
   dismissStagedReports,
   editStagedReports,
+  routineReports,
   sendStagedReports,
   stagedTaskReports,
 } from '../store/project-chat-reports';
 import {
   discardFromOutbox,
   markProjectChatRendered,
+  outboxWaitsForDecision,
   projectChatOutbox,
 } from '../store/project-chat-send';
 import { taskProposals } from '../store/task-proposals';
@@ -24,38 +32,117 @@ import {
 } from './ProjectChatHints';
 import { TaskProposalCards } from './TaskSuggestionCards';
 
+function ReportList(props: { chatTaskId: string; reports: TaskReport[] }) {
+  // A saved report can outlive its task or the user's handover.
+  const threads = createMemo(() => agentThreads(props.chatTaskId));
+  return (
+    <ul class="project-chat-tray-list">
+      <For each={props.reports}>
+        {(report) => (
+          <li>
+            <Show
+              when={threads().find((task) => task.id === report.taskId && !task.closingStatus)}
+              fallback={taskReportLabel(report)}
+            >
+              {(task) => (
+                <button
+                  type="button"
+                  class="project-chat-report-link"
+                  title={`Open the task ${task().name}`}
+                  onClick={() => openThread(task().id)}
+                >
+                  {taskReportLabel(report)}
+                </button>
+              )}
+            </Show>
+          </li>
+        )}
+      </For>
+    </ul>
+  );
+}
+
 /**
- * Above Project chat's prompt box: the tasks it proposed while the user
- * confirms tasks first, a staged batch of task reports with Send, Edit and
- * Dismiss, and what waits in the outbox with Discard. Rendered with the chat's
- * terminal (see HiddenAgentPane's `beforePrompt`), so it also tells the outbox
- * that the terminal is mounted and its readiness can be read.
+ * Suggestions, staged reports and pending deliveries beside the composer.
+ * Mounted with the chat or terminal, so the outbox knows when to check readiness.
  */
 export function ProjectChatTray(props: { projectId: string }) {
-  // One mount per terminal: the pane keys it by task, and a task is one project's.
+  // One mount per session: the pane keys it by task, and a task is one project's.
   onCleanup(markProjectChatRendered(untrack(() => props.projectId)));
   const chatTaskId = () => kanbanAgentTaskId(props.projectId);
+  const decision = () => projectChatDecision(chatTaskId());
+  const draftBusy = () => {
+    const task = store.tasks[chatTaskId()];
+    return (
+      !task ||
+      !!(
+        task.promptDraftActive ||
+        task.promptDraft ||
+        task.prefillPrompt ||
+        task.initialPrompt ||
+        task.terminalInputPending
+      )
+    );
+  };
+  function draftAnswer(answer: string) {
+    if (draftBusy() || !decision()?.answers?.includes(answer)) return;
+    const taskId = chatTaskId();
+    setPrefillPrompt(taskId, answer);
+    queueMicrotask(() => triggerFocus(`${taskId}:prompt`));
+  }
   const staged = () => stagedTaskReports(props.projectId);
   const outbox = () => projectChatOutbox(props.projectId);
   const startedTask = createConfirmHintTask(untrack(() => props.projectId));
   return (
     <Show
       when={
-        taskProposals(chatTaskId()).length > 0 || staged() || outbox().length > 0 || startedTask()
+        decision()?.answers ||
+        taskProposals(chatTaskId()).length > 0 ||
+        staged() ||
+        outbox().length > 0 ||
+        startedTask()
       }
     >
       <section class="task-suggestions project-chat-tray" aria-label="For Project chat">
+        <Show when={decision()?.answers}>
+          {(answers) => (
+            <article class="task-suggestion" aria-label="Suggested answers">
+              <div class="task-suggestion-title">{decision()?.question}</div>
+              <div class="task-suggestion-actions">
+                <For each={answers()}>
+                  {(answer) => (
+                    <button
+                      type="button"
+                      disabled={draftBusy()}
+                      title="Put this answer in the prompt box to edit before sending"
+                      onClick={() => draftAnswer(answer)}
+                    >
+                      {answer}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </article>
+          )}
+        </Show>
         <ConfirmTasksHint projectId={props.projectId} task={startedTask()} />
         <TaskProposalCards creatorTaskId={chatTaskId()} />
         <Show when={staged()}>
           {(batch) => (
-            <article class="task-suggestion" aria-label="Task reports">
-              <div class="task-suggestion-label">
-                Task reports ({batch().reports.length}), not sent yet
-              </div>
-              <ul class="project-chat-tray-list">
-                <For each={batch().reports}>{(report) => <li>{taskReportLabel(report)}</li>}</For>
-              </ul>
+            <details
+              class="task-suggestion"
+              aria-label="Task reports"
+              open={
+                !autoSends(props.projectId) || !routineReports(props.projectId, batch().reports)
+              }
+            >
+              <summary>
+                Task reports ({batch().reports.length}),{' '}
+                {autoSends(props.projectId)
+                  ? 'sent within 10 minutes, or sooner with a report that needs a decision'
+                  : 'not sent yet'}
+              </summary>
+              <ReportList chatTaskId={chatTaskId()} reports={batch().reports} />
               <div class="task-suggestion-actions">
                 <button
                   type="button"
@@ -81,7 +168,7 @@ export function ProjectChatTray(props: { projectId: string }) {
                 </button>
                 <AutoSendHint projectId={props.projectId} />
               </div>
-            </article>
+            </details>
           )}
         </Show>
         <Show when={outbox().length > 0}>
@@ -90,7 +177,9 @@ export function ProjectChatTray(props: { projectId: string }) {
               <span>
                 {outboxWaitsForStart(props.projectId)
                   ? 'Waiting until Project chat runs again'
-                  : 'Waiting until Project chat is idle and its prompt box is empty'}
+                  : outboxWaitsForDecision(props.projectId)
+                    ? 'Waiting until you answer Project chat’s question'
+                    : 'Waiting until Project chat is idle and its prompt box is empty'}
               </span>
               <KeepRunningHint projectId={props.projectId} />
             </div>
@@ -98,7 +187,17 @@ export function ProjectChatTray(props: { projectId: string }) {
               <For each={outbox()}>
                 {(item) => (
                   <li class="project-chat-tray-item">
-                    <span>{outboxItemLabel(item)}</span>
+                    <Show
+                      when={item.kind === 'reports' && item.reports}
+                      fallback={<span>{outboxItemLabel(item)}</span>}
+                    >
+                      {(reports) => (
+                        <details>
+                          <summary>{outboxItemLabel(item)}</summary>
+                          <ReportList chatTaskId={chatTaskId()} reports={reports()} />
+                        </details>
+                      )}
+                    </Show>
                     <button
                       type="button"
                       aria-label={`Discard ${outboxItemLabel(item)}`}
