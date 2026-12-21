@@ -1,7 +1,6 @@
 import { errMessage, warn as logWarn } from '../log.js';
-import { appExecFile } from './git-exec.js';
+import { exec } from './git-exec.js';
 
-const execFileAsync = appExecFile;
 const MAX_NAMED = 3;
 
 /**
@@ -10,7 +9,7 @@ const MAX_NAMED = 3;
  */
 export async function worktreeStatus(cwd: string): Promise<Set<string> | undefined> {
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await exec(
       'git',
       // Without the index lock the task's own agent may need meanwhile.
       ['--no-optional-locks', 'status', '--porcelain'],

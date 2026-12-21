@@ -1,15 +1,15 @@
 import { CONSULT_LIMITS } from '../shared/consult.js';
-import { existsSync, readFileSync } from 'fs';
-import { homedir } from 'os';
-import { join } from 'path';
+import { spawnTask } from '../task-cpu/controller.js';
+import { trackOwnedProcess, type ProcessOwner } from './process-owners.js';
 import type { BrowserWindow } from 'electron';
 import { validateCommand, ENV_BLOCK_LIST } from './pty.js';
+import { restrictedClaudeLogin } from './claude-login.js';
 import { loadEnvFile } from './env-file.js';
 import { resolveWindowsLaunch } from '../windows-launch.js';
 import { spawnStreamed, type StreamedProcess } from './off-thread-spawn.js';
 import { utf8Text } from './utf8-text.js';
 import { projectAgentEnv } from './project-env.js';
-import { warn as logWarn } from '../log.js';
+import { neutralFolder, neutralFolderEnv, sandboxedWorktreeOf } from './sandboxed-worktrees.js';
 import { defaultCodexEffort, defaultCodexModel, listCodexModels } from './codex-models.js';
 import {
   ASK_CODE_CLAUDE_EFFORT,
@@ -53,6 +53,30 @@ interface AskCodeRequest {
   envFile?: string;
   /** Project whose agent env vars apply, as set with `SetProjectAgentEnv`. */
   projectId?: string;
+  /** The task the CLI counts toward in the Resources panel; unset outside a task. */
+  taskId?: string;
+}
+
+const taskOwner = (args: AskCodeRequest): ProcessOwner | undefined =>
+  args.taskId ? { kind: 'task', taskId: args.taskId } : undefined;
+
+/**
+ * Starts the CLI with piped stdio. In the desktop app on Windows the launch
+ * happens on a worker thread (see `spawnStreamed`); elsewhere it is a task
+ * process, counted toward `owner` in the Resources panel and CPU-limited.
+ */
+function spawnAskProcess(
+  launch: { file: string; args: string[] },
+  options: { cwd: string; env: Record<string, string>; windowsHide: boolean },
+  owner: ProcessOwner | undefined,
+): StreamedProcess {
+  if (process.versions.electron && process.platform === 'win32') {
+    return spawnStreamed(launch.file, launch.args, { cwd: options.cwd, env: options.env });
+  }
+  return trackOwnedProcess(
+    spawnTask(launch.file, launch.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] }),
+    owner,
+  ) as unknown as StreamedProcess;
 }
 
 const activeRequests = new RequestRegistry<StreamedProcess>({
@@ -69,16 +93,21 @@ const consultRequests = new RequestRegistry<StreamedProcess>({
 /** One consult run: another agent's question, answered read-only in the caller's worktree. */
 export interface ConsultRun {
   requestId: string;
+  /** The task whose agent asked; the CLI counts toward it in the Resources panel. */
+  taskId: string;
   prompt: string;
   cwd: string;
   provider: 'claude' | 'codex';
   envFile?: string;
   projectId?: string;
+  /** Validated by the caller; the CLI's own default when unset. */
+  model?: string;
+  effort?: string;
 }
 
 /**
  * Runs a consult with the same CLI launch as a review, but with the CLI's own default
- * model, a consult's deadline, and no saved session (a saved Codex session would be the
+ * model unless one is given, a consult's deadline, and no saved session (a saved Codex session would be the
  * one the user's next Codex pane resumes). `send` gets the ask-code channel messages.
  */
 export function runConsult(run: ConsultRun, send: (msg: unknown) => void): void {
@@ -121,66 +150,22 @@ export function askCodeEnv(envFile?: string, projectId?: string): Record<string,
   return filtered;
 }
 
-// Only what logs the CLI in: the rest of the file could run code (hooks) or
-// widen reads past the worktree (permissions.additionalDirectories).
-const LOGIN_SETTINGS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport'] as const;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readUserSettings(env: Record<string, string>): Record<string, unknown> {
-  const file = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json');
-  if (!existsSync(file)) return {};
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    return isRecord(parsed) ? parsed : {};
-  } catch (err) {
-    logWarn('askCode', 'Could not read the Claude settings for a review', {
-      file,
-      err: String(err),
-    });
-    return {};
-  }
-}
-
-/**
- * A request that reads the worktree runs `--restricted`, which skips the user's settings file, where
- * their Claude login or endpoint may live, so its login part is passed back:
- * the helper commands as `--settings`, and its `env` through the environment,
- * where an API key in it stays out of the process list.
- * shortcut: project and local settings stay skipped — pass them too if a
- * project ever sets its login there.
- */
-function reviewLogin(env: Record<string, string>): { args: string[]; env: Record<string, string> } {
-  const settings = readUserSettings(env);
-  const helpers = Object.fromEntries(
-    LOGIN_SETTINGS.filter((key) => typeof settings[key] === 'string').map((key) => [
-      key,
-      settings[key],
-    ]),
-  );
-  const extra = isRecord(settings.env) ? settings.env : {};
-  const loginEnv = { ...env };
-  for (const [key, value] of Object.entries(extra)) {
-    if (typeof value === 'string' && !ENV_BLOCK_LIST.has(key)) loginEnv[key] = value;
-  }
-  return {
-    args: Object.keys(helpers).length > 0 ? ['--settings', JSON.stringify(helpers)] : [],
-    env: loginEnv,
-  };
-}
-
 export function askAboutCode(win: BrowserWindow, args: AskCodeRequest): void {
   const { requestId, channelId, prompt, provider } = args;
 
   // Route to MiniMax backend when configured
   if (provider === 'minimax') {
     // It answers from the prompt alone, so a check of the code would be made up.
-    if (args.purpose === 'understand-code')
-      throw new Error('Checking against the code needs Claude Code or Codex as the provider.');
+    if (args.purpose === 'understand-code' || args.purpose === 'tour-code')
+      throw new Error('Reading the code needs Claude Code or Codex as the provider.');
     activeRequests.cancel(requestId);
-    askAboutCodeMinimax(win, { requestId, channelId, prompt, purpose: args.purpose });
+    askAboutCodeMinimax(win, {
+      requestId,
+      channelId,
+      prompt,
+      purpose: args.purpose,
+      model: args.model,
+    });
     return;
   }
 
@@ -211,18 +196,28 @@ function askAboutCodeClaude(
   validateCommand('claude');
   const baseEnv = askCodeEnv(envFile, args.projectId);
   const reads = readsWorktree(args.purpose);
-  const login = reads ? reviewLogin(baseEnv) : { args: [], env: baseEnv };
+  const login = reads ? restrictedClaudeLogin(baseEnv) : { args: [], env: baseEnv };
+  // In a folder a Docker agent writes, the settings Claude Code loads there
+  // (hooks, MCP servers, an API key helper) are the agent's to choose. A run
+  // that reads the worktree loads none (--restricted); one that answers from
+  // its prompt alone runs in the app's empty folder instead, with the user's
+  // own settings only.
+  const away = !reads && sandboxedWorktreeOf(cwd) !== null;
 
-  const env = login.env;
+  const env = away ? { ...login.env, ...neutralFolderEnv() } : login.env;
   const launch = resolveWindowsLaunch(
     'claude',
     [
       '-p',
       '--output-format',
       'text',
-      // A consult runs the model the user's own Claude sessions use; there is no level to show.
+      // A consult runs the model the user's own Claude sessions use, unless Project
+      // chat's strategist names one; there is no level to show.
       ...(consult
-        ? []
+        ? [
+            ...(args.model ? ['--model', args.model] : []),
+            ...(args.effort ? ['--effort', args.effort] : []),
+          ]
         : [
             '--model',
             args.model ?? ASK_CODE_MODELS.claude,
@@ -238,6 +233,7 @@ function askAboutCodeClaude(
       '--tools',
       reads ? 'Read,Grep,Glob' : '',
       ...(reads ? ['--restricted', '--strict-mcp-config', ...login.args] : []),
+      ...(away ? ['--setting-sources', 'user', '--strict-mcp-config'] : []),
       '--no-session-persistence',
       // A title replaces Claude Code's prompt: appended to it, the repository
       // context there (status, recent commits) leads Haiku to answer a vague
@@ -248,9 +244,13 @@ function askAboutCodeClaude(
         : '--append-system-prompt',
       askCodeSystemPrompt(args.purpose),
     ],
-    login.env,
+    env,
   );
-  const proc = spawnStreamed(launch.file, launch.args, { cwd, env });
+  const proc = spawnAskProcess(
+    launch,
+    { cwd: away ? neutralFolder() : cwd, env, windowsHide: consult },
+    taskOwner(args),
+  );
 
   const session = AskCodeSession.start(
     registry,
@@ -377,6 +377,11 @@ function asText(value: unknown): string {
  * MCP servers and web search are switched off. shortcut: Codex has no flag for its own shell tool, so the
  * read-only sandbox is the ceiling here — drop the tool itself once the CLI
  * supports it.
+ *
+ * That sandbox lets the shell read any file on this computer, and Codex loads
+ * instructions and runs git where it starts. So in a folder a Docker agent
+ * writes, a run that answers from its prompt alone starts in the app's empty
+ * folder, and one that reads the worktree is refused.
  */
 function askAboutCodeCodex(
   args: AskCodeRequest,
@@ -384,13 +389,19 @@ function askAboutCodeCodex(
   registry: RequestRegistry<StreamedProcess>,
 ): void {
   validateCommand('codex');
+  const away = sandboxedWorktreeOf(args.cwd) !== null;
+  if (away && readsWorktree(args.purpose)) {
+    throw new Error(
+      "Codex can read any file on this computer, so it does not read a Docker task's files. Choose Claude Code for this.",
+    );
+  }
   const consult = args.purpose === 'consult';
   const env = askCodeEnv(args.envFile, args.projectId);
   // Named even when the reader picked none, so the model shown is the one that runs.
-  // A consult runs the model the user's own Codex sessions use.
+  // A consult runs the model the user's own Codex sessions use, unless one is named.
   const listed = consult ? [] : listCodexModels();
-  const model = consult ? '' : args.model || defaultCodexModel(listed);
-  const effort = consult ? '' : args.effort || defaultCodexEffort(model, listed);
+  const model = consult ? (args.model ?? '') : args.model || defaultCodexModel(listed);
+  const effort = consult ? (args.effort ?? '') : args.effort || defaultCodexEffort(model, listed);
   const launch = resolveWindowsLaunch(
     'codex',
     [
@@ -412,7 +423,15 @@ function askAboutCodeCodex(
     ],
     env,
   );
-  const proc = spawnStreamed(launch.file, launch.args, { cwd: args.cwd, env });
+  const proc = spawnAskProcess(
+    launch,
+    {
+      cwd: away ? neutralFolder() : args.cwd,
+      env: { ...env, ...(away ? neutralFolderEnv() : {}) },
+      windowsHide: consult,
+    },
+    taskOwner(args),
+  );
 
   const session = AskCodeSession.start(
     registry,

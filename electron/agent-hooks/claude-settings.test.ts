@@ -7,7 +7,11 @@ import {
 
 describe('buildClaudeHookSettings', () => {
   // Explicit platform so this POSIX expectation holds on Windows dev machines too.
-  const settings = buildClaudeHookSettings('/Users/me/Library/App Support/hook.sh', 'darwin');
+  const settings = buildClaudeHookSettings(
+    '/Users/me/Library/App Support/hook.sh',
+    '/guard.sh',
+    'darwin',
+  );
 
   it('registers turn, sub-agent, tool, and notification events', () => {
     expect(Object.keys(settings.hooks).sort()).toEqual(
@@ -43,6 +47,13 @@ describe('buildClaudeHookSettings', () => {
     );
   });
 
+  it("adds Project chat's edit guard after the status hook, for file-writing tools only", () => {
+    expect(settings.hooks.PreToolUse[1]).toEqual({
+      matcher: 'Edit|Write|MultiEdit|NotebookEdit',
+      hooks: [{ type: 'command', command: "/bin/sh '/guard.sh'", timeout: 10 }],
+    });
+  });
+
   it('runs the script through /bin/sh with the path quoted and a short timeout', () => {
     const hook = settings.hooks.Stop[0].hooks[0];
     expect(hook).toEqual({
@@ -53,7 +64,12 @@ describe('buildClaudeHookSettings', () => {
   });
 
   it('runs the batch script through cmd.exe from Git Bash with path rewriting off', () => {
-    const win = buildClaudeHookSettings('C:\\Users\\me\\App Data\\hook.cmd', 'win32', 'bash');
+    const win = buildClaudeHookSettings(
+      'C:\\Users\\me\\App Data\\hook.cmd',
+      '/guard.sh',
+      'win32',
+      'bash',
+    );
     expect(win.hooks.Stop[0].hooks[0]).toEqual({
       type: 'command',
       command:
@@ -64,7 +80,12 @@ describe('buildClaudeHookSettings', () => {
   });
 
   it('runs the batch script directly from PowerShell when Git Bash is missing', () => {
-    const win = buildClaudeHookSettings('C:\\Users\\me\\App Data\\hook.cmd', 'win32', 'powershell');
+    const win = buildClaudeHookSettings(
+      'C:\\Users\\me\\App Data\\hook.cmd',
+      '/guard.sh',
+      'win32',
+      'powershell',
+    );
     expect(win.hooks.Stop[0].hooks[0]).toEqual({
       type: 'command',
       command: '& "C:\\Users\\me\\App Data\\hook.cmd"',
@@ -157,10 +178,10 @@ describe('buildStatusLineSetting', () => {
   });
 
   it('adds the status line next to the hooks only when given one', () => {
-    expect(buildClaudeHookSettings('/hook.sh').statusLine).toBeUndefined();
+    expect(buildClaudeHookSettings('/hook.sh', '/guard.sh', 'darwin').statusLine).toBeUndefined();
     const statusLine = buildStatusLineSetting(script, null);
-    expect(buildClaudeHookSettings('/hook.sh', 'darwin', undefined, statusLine).statusLine).toBe(
-      statusLine,
-    );
+    expect(
+      buildClaudeHookSettings('/hook.sh', '/guard.sh', 'darwin', undefined, statusLine).statusLine,
+    ).toBe(statusLine);
   });
 });

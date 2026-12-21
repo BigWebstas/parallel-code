@@ -11,6 +11,7 @@ import {
   validateVerifyCommand,
   VERIFY_COMMAND_MAX_LENGTH,
 } from './verify.js';
+import { getOwnedProcessRoots } from './process-owners.js';
 
 const tmpDirs: string[] = [];
 
@@ -38,7 +39,14 @@ afterEach(() => {
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const runner = () => createVerificationRunner({ shell: '/bin/sh' });
+// A literal /bin/sh is not spawnable on Windows; use the Git for Windows one there.
+const POSIX_SHELL =
+  process.platform === 'win32'
+    ? (['C:\\Program Files\\Git\\usr\\bin\\sh.exe', 'C:\\Program Files\\Git\\bin\\sh.exe'].find(
+        (candidate) => fs.existsSync(candidate),
+      ) ?? 'sh')
+    : '/bin/sh';
+const runner = () => createVerificationRunner({ shell: POSIX_SHELL });
 
 /** Alive and not a zombie: a killed orphan stays one where init never reaps it. */
 function isRunning(pid: number): boolean {
@@ -60,6 +68,7 @@ describe('verification runner', () => {
   it('reports a passing command with its output and no git pin outside a checkout', async () => {
     const chunks: string[] = [];
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: 'echo hello; exit 0',
@@ -81,6 +90,7 @@ describe('verification runner', () => {
   it('keeps a character whole when the output splits it between two writes', async () => {
     const chunks: string[] = [];
     const run = await runner().start({
+      taskId: 't1',
       key: 'utf8',
       worktreePath: tmpDir(),
       // é is the two bytes \303\251: the pause has them arrive as two chunks.
@@ -98,6 +108,7 @@ describe('verification runner', () => {
       const dir = tmpDir();
       const pidFile = path.join(dir, 'server.pid');
       const run = await runner().start({
+        taskId: 't1',
         key: 'leftover',
         worktreePath: dir,
         // The backgrounded server keeps the output pipes open after the shell
@@ -113,30 +124,35 @@ describe('verification runner', () => {
     10_000,
   );
 
-  it('runs a low-priority command, and the processes it forks, at a lower priority', async () => {
-    const base = os.getPriority();
-    const run = await runner().start({
-      key: 'nice',
-      worktreePath: tmpDir(),
-      // The forked `sh` reports its own niceness, inherited from the shell.
-      command: `sh -c 'ps -o nice= -p $$'`,
-      lowPriority: true,
-    });
+  it.skipIf(process.platform === 'win32')(
+    'runs a low-priority command, and the processes it forks, at a lower priority',
+    async () => {
+      const base = os.getPriority();
+      const run = await runner().start({
+        taskId: 't1',
+        key: 'nice',
+        worktreePath: tmpDir(),
+        // The forked `sh` reports its own niceness, inherited from the shell.
+        command: `sh -c 'ps -o nice= -p $$'`,
+        lowPriority: true,
+      });
 
-    expect(run.status).toBe('passed');
-    expect(Number(run.outputTail.trim())).toBeGreaterThan(base);
-  });
+      expect(run.status).toBe('passed');
+      expect(Number(run.outputTail.trim())).toBeGreaterThan(base);
+    },
+  );
 
   it.each(['dirty', 'new-head'] as const)(
     'holds queued automatic checks when the tree becomes %s',
     async (change) => {
       const { repo, head } = initRepo();
-      const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+      const r = createVerificationRunner({ shell: POSIX_SHELL, maxConcurrent: 1 });
       let started: (() => void) | undefined;
       const ready = new Promise<void>((resolve) => {
         started = resolve;
       });
       const blocker = r.start({
+        taskId: 't1',
         key: 'blocker',
         worktreePath: repo,
         command: 'echo ready; sleep 30',
@@ -144,6 +160,7 @@ describe('verification runner', () => {
       });
       await ready;
       const queued = r.start({
+        taskId: 't1',
         key: 'evidence',
         worktreePath: repo,
         command: 'echo executed',
@@ -163,6 +180,7 @@ describe('verification runner', () => {
       expect(held.outputTail).toBe('');
       expect(held.message).toContain('worktree changed');
       const explicit = await r.start({
+        taskId: 't1',
         key: 'manual',
         worktreePath: repo,
         command: 'echo explicit',
@@ -174,6 +192,7 @@ describe('verification runner', () => {
   it('runs automatic checks when the expected commit is still clean', async () => {
     const { repo, head } = initRepo();
     const result = await runner().start({
+      taskId: 't1',
       key: 'evidence',
       worktreePath: repo,
       command: 'echo checked',
@@ -185,6 +204,7 @@ describe('verification runner', () => {
 
   it('reports a failing command with its exit code and stderr', async () => {
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: 'echo boom >&2; exit 3',
@@ -197,6 +217,7 @@ describe('verification runner', () => {
 
   it('strips ANSI colour codes from the captured tail', async () => {
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: "printf '\\033[31mred\\033[0m'",
@@ -207,6 +228,7 @@ describe('verification runner', () => {
 
   it('times out and kills the process tree', async () => {
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: 'sleep 30',
@@ -219,7 +241,12 @@ describe('verification runner', () => {
 
   it('cancels a running command by key', async () => {
     const r = runner();
-    const pending = r.start({ key: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
+    const pending = r.start({
+      key: 't1',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'sleep 30',
+    });
     await sleep(100);
 
     expect(r.isRunning('t1')).toBe(true);
@@ -233,9 +260,14 @@ describe('verification runner', () => {
 
   it('starting a run for the same key cancels the previous one', async () => {
     const r = runner();
-    const first = r.start({ key: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
+    const first = r.start({ key: 't1', taskId: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
     await sleep(100);
-    const second = r.start({ key: 't1', worktreePath: tmpDir(), command: 'echo second' });
+    const second = r.start({
+      key: 't1',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'echo second',
+    });
 
     const [firstRun, secondRun] = await Promise.all([first, second]);
     expect(firstRun.status).toBe('cancelled');
@@ -244,15 +276,17 @@ describe('verification runner', () => {
   });
 
   it('queues runs beyond the concurrency cap in FIFO order', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
+    const r = createVerificationRunner({ shell: POSIX_SHELL, maxConcurrent: 1 });
     const order: string[] = [];
     const a = r.start({
+      taskId: 't1',
       key: 'a',
       worktreePath: tmpDir(),
       command: 'sleep 0.3; echo a',
       onOutput: (chunk) => order.push(chunk.trim()),
     });
     const b = r.start({
+      taskId: 't1',
       key: 'b',
       worktreePath: tmpDir(),
       command: 'echo b',
@@ -264,9 +298,19 @@ describe('verification runner', () => {
   });
 
   it('cancelling a queued run settles it at once, not when a slot frees up', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
-    const blocker = r.start({ key: 'a', worktreePath: tmpDir(), command: 'sleep 30' });
-    const queued = r.start({ key: 'b', worktreePath: tmpDir(), command: 'echo never' });
+    const r = createVerificationRunner({ shell: POSIX_SHELL, maxConcurrent: 1 });
+    const blocker = r.start({
+      key: 'a',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'sleep 30',
+    });
+    const queued = r.start({
+      key: 'b',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'echo never',
+    });
     expect(r.cancel('b')).toBe(true);
 
     const run = await Promise.race([queued, sleep(500).then(() => 'still queued')]);
@@ -277,9 +321,9 @@ describe('verification runner', () => {
   });
 
   it('cancelAll stops running and queued runs', async () => {
-    const r = createVerificationRunner({ shell: '/bin/sh', maxConcurrent: 1 });
-    const a = r.start({ key: 'a', worktreePath: tmpDir(), command: 'sleep 30' });
-    const b = r.start({ key: 'b', worktreePath: tmpDir(), command: 'echo never' });
+    const r = createVerificationRunner({ shell: POSIX_SHELL, maxConcurrent: 1 });
+    const a = r.start({ key: 'a', taskId: 't1', worktreePath: tmpDir(), command: 'sleep 30' });
+    const b = r.start({ key: 'b', taskId: 't1', worktreePath: tmpDir(), command: 'echo never' });
     await sleep(100);
 
     r.cancelAll();
@@ -292,8 +336,18 @@ describe('verification runner', () => {
 
   it("cancelPrefix stops one task's suite checks and leaves other runs alone", async () => {
     const r = runner();
-    const unit = r.start({ key: 't1:suite:unit', worktreePath: tmpDir(), command: 'sleep 30' });
-    const e2e = r.start({ key: 't1:suite:e2e', worktreePath: tmpDir(), command: 'sleep 30' });
+    const unit = r.start({
+      key: 't1:suite:unit',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'sleep 30',
+    });
+    const e2e = r.start({
+      key: 't1:suite:e2e',
+      taskId: 't1',
+      worktreePath: tmpDir(),
+      command: 'sleep 30',
+    });
     await sleep(100);
     expect(r.isRunning('t1:suite:e2e')).toBe(true);
 
@@ -304,12 +358,27 @@ describe('verification runner', () => {
     expect(runs.map((run) => run.status)).toEqual(['cancelled', 'cancelled']);
   });
 
+  it('counts the running command toward its task in the Resources panel', async () => {
+    const owned = () =>
+      getOwnedProcessRoots().filter((r) => r.owner.kind === 'task' && r.owner.taskId === 'own');
+    const run = runner().start({
+      taskId: 'own',
+      key: 'own',
+      worktreePath: tmpDir(),
+      command: 'sleep 2',
+    });
+    await vi.waitFor(() => expect(owned()).toHaveLength(1));
+    expect((await run).status).toBe('passed');
+    expect(owned()).toEqual([]);
+  });
+
   it('reports a run whose process cannot even be spawned', async () => {
     const spawnImpl = (() => {
       throw new Error('spawn ENOTDIR');
     }) as unknown as typeof spawn;
 
     const run = await createVerificationRunner({ shell: '/bin/sh', spawnImpl }).start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: 'true',
@@ -332,6 +401,7 @@ describe('verification runner', () => {
     const worktreePath = tmpDir();
 
     const run = await createVerificationRunner({ shell: '/bin/sh', spawnImpl }).start({
+      taskId: 't1',
       key: 't1',
       worktreePath,
       command: 'npm test',
@@ -390,6 +460,7 @@ describe('verification runner', () => {
     }) as unknown as typeof spawn;
 
     const run = await createVerificationRunner({ shell, platform: 'win32', spawnImpl }).start({
+      taskId: 't1',
       key: 't1',
       worktreePath: tmpDir(),
       command: 'npm test',
@@ -401,6 +472,7 @@ describe('verification runner', () => {
 
   it('names a missing worktree instead of blaming the shell', async () => {
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: path.join(tmpDir(), 'gone'),
       command: 'true',
@@ -413,11 +485,21 @@ describe('verification runner', () => {
   it('pins the run to HEAD and records a dirty tree inside a git checkout', async () => {
     const { repo, head } = initRepo();
 
-    const clean = await runner().start({ key: 't1', worktreePath: repo, command: 'true' });
+    const clean = await runner().start({
+      key: 't1',
+      taskId: 't1',
+      worktreePath: repo,
+      command: 'true',
+    });
     expect(clean).toMatchObject({ status: 'passed', headSha: head, dirty: false });
 
     fs.writeFileSync(path.join(repo, 'new.txt'), 'x');
-    const dirty = await runner().start({ key: 't1', worktreePath: repo, command: 'true' });
+    const dirty = await runner().start({
+      key: 't1',
+      taskId: 't1',
+      worktreePath: repo,
+      command: 'true',
+    });
     expect(dirty).toMatchObject({ status: 'passed', headSha: head, dirty: true });
   });
 
@@ -425,6 +507,7 @@ describe('verification runner', () => {
     const { repo, head } = initRepo();
 
     const run = await runner().start({
+      taskId: 't1',
       key: 't1',
       worktreePath: repo,
       command:
@@ -440,7 +523,12 @@ describe('verification runner', () => {
     const { repo, head } = initRepo();
     fs.writeFileSync(path.join(repo, '.git', 'index'), 'not an index');
 
-    const run = await runner().start({ key: 't1', worktreePath: repo, command: 'true' });
+    const run = await runner().start({
+      key: 't1',
+      taskId: 't1',
+      worktreePath: repo,
+      command: 'true',
+    });
 
     expect(run).toMatchObject({ status: 'passed', headSha: head, dirty: true });
   });

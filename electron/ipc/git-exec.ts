@@ -1,7 +1,23 @@
-import { execFile, execFileSync as _execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
-import { Worker } from 'node:worker_threads';
+// Traced child-process runners shared by the backend modules that run git.
+// Run git only through these (git-exec.test.ts checks): in a worktree a Docker
+// agent could write, they add the options that keep git from running anything
+// the agent planted, give git the git dirs the worktree had before the agent
+// ran, and refuse when the worktree no longer leads to them (see
+// sandboxed-worktrees.ts). gh, which runs git there itself, gets the same git
+// dirs and settings through its environment.
+
+import {
+  execFile,
+  execFileSync as _execFileSync,
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from 'child_process';
+import { fileURLToPath } from 'url';
+import { promisify } from 'util';
+import { Worker } from 'worker_threads';
 import { debug as logDebug } from '../log.js';
+import { sandboxedGitRun, sandboxedToolEnv } from './sandboxed-worktrees.js';
 
 // Starting a process is a blocking call on the thread that makes it, and on
 // Windows it costs 0.5-1 s here (endpoint-security scanning). Run on the main
@@ -294,16 +310,54 @@ function gitArgs(cmd: string, args: string[]): string[] {
 
 const _exec = appExecFile as unknown as typeof inProcessExec;
 
+function execCwd(options: unknown): string | undefined {
+  if (typeof options !== 'object' || options === null || !('cwd' in options)) return undefined;
+  const { cwd } = options;
+  if (typeof cwd === 'string') return cwd;
+  return cwd instanceof URL ? fileURLToPath(cwd) : undefined;
+}
+
+/** The environment `options` set, or the app's when they set none. */
+function envOf(options: unknown): NodeJS.ProcessEnv {
+  const given: { env?: unknown } = typeof options === 'object' && options !== null ? options : {};
+  return typeof given.env === 'object' && given.env !== null
+    ? (given.env as NodeJS.ProcessEnv)
+    : process.env;
+}
+
+/** `options` with `env` added to its environment, or to the app's when it sets none. */
+function withEnv(options: unknown, env: Record<string, string>): object {
+  const given = typeof options === 'object' && options !== null ? options : {};
+  return { ...given, env: { ...envOf(options), ...env } };
+}
+
 /**
- * Trace + run a git command (or any execFile invocation).
- * Emits a debug entry under category git with the args before execution so
- * verbose logs can reconstruct the command stream. In the desktop app on
- * Windows the launch happens on a git worker thread.
+ * The arguments and options to run `cmd` with. A git command is traced (a
+ * `debug` entry under category `git`, so verbose logs can reconstruct the
+ * command stream) and hardened when it runs in a sandboxed worktree, as is the
+ * git gh runs there; that may throw. On Windows git also gets long-path support.
  */
+function prepare<O>(cmd: string, args: string[], options: O): [string[], O | object] {
+  if (cmd === 'gh') {
+    const env = sandboxedToolEnv(execCwd(options) ?? process.cwd(), envOf(options));
+    return [args, env ? withEnv(options, env) : options];
+  }
+  if (cmd !== 'git') return [args, options];
+  logDebug('git', args.join(' '));
+  const run = sandboxedGitRun(args, execCwd(options));
+  return [gitArgs('git', run.args), run.env ? withEnv(options, run.env) : options];
+}
+
+/** Run a command (git or any other `execFile` invocation); see `prepare`. */
 export const exec: typeof _exec = ((cmd: string, args: string[], options?: unknown) => {
-  const effectiveArgs = gitArgs(cmd, args);
-  if (cmd === 'git') logDebug('git', effectiveArgs.join(' '));
-  return (_exec as unknown as (...a: unknown[]) => unknown)(cmd, effectiveArgs, options);
+  let prepared: [string[], unknown];
+  try {
+    prepared = prepare(cmd, args, options);
+  } catch (err) {
+    // A rejection, not a throw: callers attach .catch() to the returned promise.
+    return Promise.reject(err);
+  }
+  return (_exec as unknown as (...a: unknown[]) => unknown)(cmd, ...prepared);
 }) as typeof _exec;
 
 export const execFileSync: typeof _execFileSync = ((
@@ -311,10 +365,17 @@ export const execFileSync: typeof _execFileSync = ((
   args: string[],
   options?: unknown,
 ) => {
-  const effectiveArgs = gitArgs(cmd, args);
-  if (cmd === 'git') logDebug('git', effectiveArgs.join(' '));
-  return (_execFileSync as unknown as (...a: unknown[]) => unknown)(cmd, effectiveArgs, options);
+  return (_execFileSync as unknown as (...a: unknown[]) => unknown)(
+    cmd,
+    ...prepare(cmd, args, options),
+  );
 }) as typeof _execFileSync;
+
+/** Spawn git with streamed output, such as a push reporting its progress. */
+export function spawnGit(args: string[], options: SpawnOptions): ChildProcess {
+  const [finalArgs, finalOptions] = prepare('git', args, options);
+  return spawn('git', finalArgs, finalOptions);
+}
 
 export const MAX_BUFFER = 10 * 1024 * 1024; // 10MB
 

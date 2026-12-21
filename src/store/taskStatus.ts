@@ -1,7 +1,7 @@
 import { createEffect, createRoot, createSignal, untrack } from 'solid-js';
 import { isClaudeCommand } from '../lib/claude-cloud';
 import { createStore, reconcile } from 'solid-js/store';
-import { isAgentChat } from './agent-chat';
+import { isAgentChat, isChatWorking } from './agent-chat';
 import { isAgentSuspended } from './agent-suspend';
 import { invoke } from '../lib/ipc';
 import { isWindowVisible } from '../lib/windowVisibility';
@@ -30,6 +30,7 @@ import {
 } from './agentHookStatus';
 import { getPrChecks, prBoardStatus, type PrBoardStatusKind } from './pr-checks-state';
 import { isLandedTaskState } from './landing';
+import { projectChatDecision } from './project-chat-decision';
 import { taskLeadWatchId } from './task-prs';
 import {
   AGENT_UPDATE_MENU_PATTERN,
@@ -722,8 +723,7 @@ function agentQuestionSince(
     return agent.chatState?.requests.at(-1)?.since;
   const hook = getAgentHookStatus(agentId);
   if (hook?.state === 'waiting') return hook.since;
-  if ((hook && isHookWorking(agentId, hook, activeAgents())) || !asking.has(agentId))
-    return undefined;
+  if ((hook && isHookWorking(agentId, hook)) || !asking.has(agentId)) return undefined;
   // A newer hook supersedes old terminal evidence, including when the terminal
   // unmounted or its throttled analysis ran after the hook arrived.
   if (hook && (asking.get(agentId) ?? 0) < hook.updatedAt) return undefined;
@@ -734,8 +734,10 @@ function agentQuestionSince(
 }
 
 // --- Agent activity tracking ---
-// Reactive set of agent IDs considered "active" (updated on coarser schedule).
-const [activeAgents, setActiveAgents] = createSignal<Set<string>>(new Set());
+// Agent IDs considered "active" (updated on coarser schedule). Keyed per agent so
+// one agent starting or going idle re-runs only its own task's status reads; a
+// shared Set re-ran every task's status per agent, which hung starts with many tasks.
+const [activeAgents, setActiveAgents] = createStore<Record<string, true | undefined>>({});
 // Sampled from the live PTYs, independently of output and pane visibility.
 const [busyShells, setBusyShells] = createStore<Record<string, boolean | undefined>>({});
 
@@ -771,21 +773,11 @@ const ACTIVE_ANALYSIS_INTERVAL_MS = 200;
 const BACKGROUND_ANALYSIS_INTERVAL_MS = 1_200;
 
 function addToActive(agentId: string): void {
-  setActiveAgents((s) => {
-    if (s.has(agentId)) return s;
-    const next = new Set(s);
-    next.add(agentId);
-    return next;
-  });
+  setActiveAgents(agentId, true);
 }
 
 function removeFromActive(agentId: string): void {
-  setActiveAgents((s) => {
-    if (!s.has(agentId)) return s;
-    const next = new Set(s);
-    next.delete(agentId);
-    return next;
-  });
+  setActiveAgents(agentId, undefined);
 }
 
 function resetIdleTimer(agentId: string, timeoutMs = IDLE_TIMEOUT_MS): void {
@@ -1130,7 +1122,7 @@ export function markAgentOutput(agentId: string, data: Uint8Array, taskId?: stri
   }
 
   // Non-prompt output — agent is producing real work.
-  if (activeAgents().has(agentId)) {
+  if (activeAgents[agentId]) {
     const lastReset = state.lastIdleResetAt ?? 0;
     // A pending prompt confirmation must not survive real work.
     if (now - lastReset < THROTTLE_MS && !state.idleConfirmPending) return;
@@ -1151,9 +1143,11 @@ export function getAgentOutputTail(agentId: string): string {
  *  wins over output heuristics, as in the task status. */
 export function isAgentIdle(agentId: string): boolean {
   const agent = store.agents[agentId];
+  // Background work holds the agent busy, as the hook gate does for a terminal. The
+  // chat composer reads the chat status itself, so the user can still send meanwhile.
   if (agent && isAgentChat(store.tasks[agent.taskId], agentId))
-    return agent.chatState?.status === 'ready';
-  return !busyShells[agentId] && !isAgentWorking(agentId, activeAgents());
+    return agent.chatState?.status === 'ready' && !agent.chatState.backgroundTasks;
+  return !busyShells[agentId] && !isAgentWorking(agentId);
 }
 
 /** Lightweight busy marker for input the app just submitted — adds to active
@@ -1280,13 +1274,9 @@ function isClaudeAgent(agentId: string): boolean {
 
 /** Claude can lose its Stop hook. A quiet prompt or dialog observed after its
  *  latest foreground work report can then establish that it is waiting. */
-function isHookWorking(
-  agentId: string,
-  hook: AgentHookStatus,
-  active: ReadonlySet<string>,
-): boolean {
+function isHookWorking(agentId: string, hook: AgentHookStatus): boolean {
   if (hook.state !== 'working') return false;
-  if (hook.background || active.has(agentId) || !isClaudeAgent(agentId)) return true;
+  if (hook.background || activeAgents[agentId] || !isClaudeAgent(agentId)) return true;
   if (lastOutputAt[agentId] === undefined) return true;
   const inputAt = Math.max(lastPromptAt[agentId] ?? 0, questionAgents().get(agentId) ?? 0);
   return inputAt <= hook.updatedAt;
@@ -1295,23 +1285,23 @@ function isHookWorking(
 /** For readers of a hook's `working` state: whether that claim still stands (see `isHookWorking`). */
 export function isAgentHookWorking(agentId: string): boolean {
   const hook = getAgentHookStatus(agentId);
-  return !!hook && isHookWorking(agentId, hook, activeAgents());
+  return !!hook && isHookWorking(agentId, hook);
 }
 
 /** Same precedence for activity: output still streaming after `Stop` is the
  *  agent redrawing its prompt, not work, and must not hold the task busy. */
-function isAgentWorking(agentId: string, active: ReadonlySet<string>): boolean {
+function isAgentWorking(agentId: string): boolean {
   const agent = store.agents[agentId];
   if (agent && isAgentChat(store.tasks[agent.taskId], agentId))
-    return agent.chatState?.status === 'working' || agent.chatState?.status === 'starting';
+    return isChatWorking(agent.chatState);
   const hook = getAgentHookStatus(agentId);
-  return hook ? isHookWorking(agentId, hook, active) : active.has(agentId);
+  return hook ? isHookWorking(agentId, hook) : !!activeAgents[agentId];
 }
 
 /** Between turns with nothing asked of the user, by the same hook-first
  *  precedence as the task status rather than the raw output heuristics. */
 export function isAgentSettled(agentId: string): boolean {
-  return !isAgentWorking(agentId, activeAgents()) && !isAgentBlockedOnInput(agentId);
+  return !isAgentWorking(agentId) && !isAgentBlockedOnInput(agentId);
 }
 
 function hasRunningAgentActivity(taskId: string, predicate: (id: string) => boolean): boolean {
@@ -1350,9 +1340,7 @@ export function isTaskTerminalAsking(taskId: string): boolean {
 
 /** Working agents can coexist with a question or review in another pane. */
 export function isTaskWorking(taskId: string): boolean {
-  const active = activeAgents();
-  // eslint-disable-next-line solid/reactivity -- runs synchronously here, so the caller tracks its reads
-  return hasRunningAgentActivity(taskId, (id) => isAgentWorking(id, active));
+  return hasRunningAgentActivity(taskId, isAgentWorking);
 }
 
 export function getTaskAttentionState(taskId: string): TaskAttentionState {
@@ -1364,7 +1352,8 @@ export function getTaskAttentionState(taskId: string): TaskAttentionState {
   if (task.needsReview) return 'review';
 
   const hasQuestion = hasRunningTaskActivity(taskId, isAgentBlockedOnInput);
-  if (hasQuestion) return 'needs_input';
+  // Project chat flagged a decision it asked in its reply text.
+  if (hasQuestion || projectChatDecision(taskId)) return 'needs_input';
 
   if (isTaskWorking(taskId)) return 'active';
 
@@ -1377,8 +1366,9 @@ export function getTaskAttentionState(taskId: string): TaskAttentionState {
 }
 
 function hasBusyShell(taskId: string): boolean {
-  const active = activeAgents(); // reactive read
-  return store.tasks[taskId]?.shellAgentIds.some((id) => active.has(id) || busyShells[id]) ?? false;
+  return (
+    store.tasks[taskId]?.shellAgentIds.some((id) => activeAgents[id] || busyShells[id]) ?? false
+  );
 }
 
 /** A plain terminal is busy. Ready and review outrank it in the
@@ -1396,20 +1386,28 @@ export function getTaskActivityTooltip(taskId: string): string {
   const task = store.tasks[taskId];
   if (!task) return 'Activity evidence unavailable';
   const ids = task.agentIds;
-  const active = activeAgents();
   const agentId =
     ids.find(isAgentBlockedOnInput) ??
-    ids.find((id) => isAgentWorking(id, active)) ??
+    ids.find((id) => isAgentWorking(id)) ??
     ids.find((id) => getAgentHookStatus(id)) ??
     ids[0];
   if (!agentId) return 'Activity evidence unavailable';
+  // A chat sends no hook reports and has no terminal output; its own state is the evidence.
+  if (isAgentChat(task, agentId)) {
+    const activity = isAgentBlockedOnInput(agentId)
+      ? 'Waiting for input'
+      : isAgentWorking(agentId)
+        ? 'Working'
+        : 'Idle';
+    return `${getAgentActivitySubject(agentId)} · ${activity} · Activity from the chat`;
+  }
   const hook = getAgentHookStatus(agentId);
   // A terminal question after a finished hook turn belongs to terminal evidence,
   // and so does a working claim the terminal shows has gone quiet.
   const terminalDecides =
     hook?.state === 'done'
       ? isAgentBlockedOnInput(agentId)
-      : hook?.state === 'working' && !isHookWorking(agentId, hook, active);
+      : hook?.state === 'working' && !isHookWorking(agentId, hook);
   if (hook && !terminalDecides) {
     return formatAgentHookTooltip({ ...hook, agentId });
   }
@@ -1417,7 +1415,7 @@ export function getTaskActivityTooltip(taskId: string): string {
   if (outputAt !== undefined) {
     const activity = isAgentBlockedOnInput(agentId)
       ? 'Waiting for input'
-      : isAgentWorking(agentId, active)
+      : isAgentWorking(agentId)
         ? 'Recent terminal activity'
         : 'No ongoing activity detected';
     return `${getAgentActivitySubject(agentId)} · ${activity} · Activity inferred from terminal output · observed ${new Date(outputAt).toLocaleString()}`;
@@ -1439,11 +1437,9 @@ export function getTaskDotStatus(taskId: string): TaskDotStatus {
   const task = store.tasks[taskId];
   if (!task) return 'waiting';
 
-  const active = activeAgents(); // reactive read
   // Shell panes are deliberately excluded: `busy` reads as "the agent is doing
   // something", which a terminal running a dev server is not.
-  // eslint-disable-next-line solid/reactivity -- runs synchronously here, so the caller tracks its reads
-  if (hasRunningAgentActivity(taskId, (id) => isAgentWorking(id, active))) return 'busy';
+  if (hasRunningAgentActivity(taskId, isAgentWorking)) return 'busy';
 
   if (task.needsReview) return 'review';
 
@@ -1744,6 +1740,24 @@ let activeTaskTimer: ReturnType<typeof setInterval> | null = null;
 let stopTurnEndRefresh: (() => void) | null = null;
 let lastPollingTaskCount = 0;
 
+// Agents restored on start go idle within moments of each other, each in its
+// own update, so turn-end refreshes queue for a few slots, as the sweep batches.
+const TURN_END_SLOTS = 4;
+const turnEndQueue: string[] = [];
+let turnEndInFlight = 0;
+
+function drainTurnEndQueue(): void {
+  while (turnEndInFlight < TURN_END_SLOTS) {
+    const taskId = turnEndQueue.shift();
+    if (taskId === undefined) return;
+    turnEndInFlight++;
+    void refreshTaskGitStatus(taskId).finally(() => {
+      turnEndInFlight--;
+      drainTurnEndQueue();
+    });
+  }
+}
+
 /** Agents commit at the end of a turn, so refresh then: otherwise a finished
  *  task shows `idle` until the next background sweep, up to two minutes away. */
 function watchTurnEnds(): () => void {
@@ -1752,11 +1766,18 @@ function watchTurnEnds(): () => void {
     createEffect(() => {
       const next = new Set(store.taskOrder.filter((taskId) => isTaskWorking(taskId)));
       untrack(() => {
-        for (const taskId of working) if (!next.has(taskId)) void refreshTaskGitStatus(taskId);
+        for (const taskId of working) {
+          // A queued refresh reads the task when it runs, so one serves.
+          if (!next.has(taskId) && !turnEndQueue.includes(taskId)) turnEndQueue.push(taskId);
+        }
+        drainTurnEndQueue();
       });
       working = next;
     });
-    return dispose;
+    return () => {
+      turnEndQueue.length = 0;
+      dispose();
+    };
   });
 }
 

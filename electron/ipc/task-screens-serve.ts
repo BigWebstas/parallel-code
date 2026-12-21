@@ -1,4 +1,5 @@
-import { spawn } from 'child_process';
+import { spawnTask } from '../task-cpu/controller.js';
+import { trackOwnedProcess } from './process-owners.js';
 import { closeSync, openSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { request } from 'http';
@@ -54,6 +55,8 @@ async function logTail(file: string): Promise<string> {
 }
 
 export interface ServeOptions {
+  /** The task the server counts toward in the Resources panel. */
+  taskId: string;
   /** The checkout the command runs in. */
   cwd: string;
   /** A shell command that serves the app in the foreground on `$PORT`. */
@@ -73,17 +76,20 @@ function spawnServer(opts: ServeOptions): () => string | undefined {
   try {
     // Its own process group, away from the app's; the run tag finds it to stop it.
     const windows = process.platform === 'win32';
-    const child = spawn(
-      windows ? resolveUserShell({ env: opts.env }) : '/bin/sh',
-      windows ? ['/d', '/s', '/c', opts.command] : ['-c', opts.command],
-      {
-        cwd: opts.cwd,
-        env: { ...opts.env, PORT: String(opts.port) },
-        detached: OWN_PROCESS_GROUP,
-        stdio: ['ignore', log, log],
-        windowsHide: true,
-        windowsVerbatimArguments: windows,
-      },
+    const child = trackOwnedProcess(
+      spawnTask(
+        windows ? resolveUserShell({ env: opts.env }) : '/bin/sh',
+        windows ? ['/d', '/s', '/c', opts.command] : ['-c', opts.command],
+        {
+          cwd: opts.cwd,
+          env: { ...opts.env, PORT: String(opts.port) },
+          detached: OWN_PROCESS_GROUP,
+          stdio: ['ignore', log, log],
+          windowsHide: true,
+          windowsVerbatimArguments: windows,
+        },
+      ),
+      { kind: 'task', taskId: opts.taskId },
     );
     child.on('error', (error) => (ended = error.message));
     // Exit 0 may be a launcher that put the server in the background: keep waiting.

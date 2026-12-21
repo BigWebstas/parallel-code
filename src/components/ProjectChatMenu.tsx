@@ -1,6 +1,10 @@
+import { batch, createSignal } from 'solid-js';
 import { kanbanAgentTaskId } from '../documents/task-id';
+import { closeBoardChat } from '../store/board-chat';
+import { openLibrary } from '../store/library-page';
+import { closeProjectThread } from '../store/project-thread';
 import { confirm } from '../lib/dialog';
-import type { ProjectChatSetting } from '../lib/project-chat';
+import { projectChatSettingOn, type ProjectChatSetting } from '../lib/project-chat';
 import { triggerFocus } from '../store/focused-panel';
 import { prefillKanbanPlanPrompt } from '../store/kanban';
 import { NOTIFICATION_ERROR_MS, showNotification } from '../store/notification';
@@ -18,6 +22,9 @@ import {
 import type { Project } from '../store/types';
 import { MoreMenu, type MoreMenuItem } from './chat/MoreMenu';
 import { KebabIcon } from './icons';
+import { Dialog } from './Dialog';
+import { DialogFooter } from './DialogFooter';
+import { ProjectChatModels } from './ProjectChatModels';
 
 function planGoal(project: Project): void {
   prefillKanbanPlanPrompt(project);
@@ -60,34 +67,47 @@ export function ProjectChatHandoverStatus(props: { projectId: string }) {
 
 /** Project chat's own menu, beside its title: its per-project choices and actions. */
 export function ProjectChatMenu(props: { project: Project }) {
+  const [modelsOpen, setModelsOpen] = createSignal(false);
+  const on = (key: ProjectChatSetting) =>
+    projectChatSettingOn(projectChatSettings(props.project.id), key);
   const setting = (key: ProjectChatSetting, label: string, title: string): MoreMenuItem => ({
     label,
     title,
-    checked: projectChatSettings(props.project.id)[key] === true,
+    checked: on(key),
     toggle: true,
-    run: () =>
-      setProjectChatSetting(
-        props.project.id,
-        key,
-        projectChatSettings(props.project.id)[key] !== true,
-      ),
+    run: () => setProjectChatSetting(props.project.id, key, !on(key)),
   });
   const items = (): MoreMenuItem[] => [
+    {
+      label: 'Project brief',
+      run: () =>
+        batch(() => {
+          closeBoardChat();
+          openLibrary(props.project.id, 'overview');
+          closeProjectThread();
+        }),
+    },
     {
       label: 'Plan a goal…',
       title:
         'Puts a planning prompt in the prompt box to fill in with your goal; a draft there is kept',
       run: () => planGoal(props.project),
     },
+    { label: 'Models and reasoning…', run: () => setModelsOpen(true) },
     setting(
       'autoSendReports',
       'Send task reports automatically',
-      'Reports on the tasks Project chat follows go to it on their own, when it is idle; otherwise they wait above its prompt box for you to send',
+      'Reports on the tasks Project chat follows go to it on their own, when it is idle; routine ones, such as a finished turn, wait up to 10 minutes for one that needs a decision. Otherwise they wait above its prompt box for you to send',
     ),
     setting(
       'keepRunning',
       'Keep Project chat running',
       'Starts it with the app and restarts it after it exits, so reports and scheduled prompts reach it while neither Plan nor the project page shows it',
+    ),
+    setting(
+      'answerTaskQuestions',
+      'Answer routine questions from tasks',
+      'When a task it follows ends its turn with a question that the task’s assignment, its card or project memory settles, Project chat answers it and says so in its chat. Questions about scope, cost or data, requests for permission, and prompts a task waits at still come to you',
     ),
     {
       label: 'Confirm tasks before they start',
@@ -115,12 +135,34 @@ export function ProjectChatMenu(props: { project: Project }) {
         },
   ];
   return (
-    <MoreMenu
-      class="github-agent-menu"
-      label="Project chat menu"
-      icon={<KebabIcon size={14} />}
-      iconOnly
-      items={items()}
-    />
+    <>
+      <MoreMenu
+        class="github-agent-menu"
+        label="Project chat menu"
+        icon={<KebabIcon size={14} />}
+        iconOnly
+        items={items()}
+      />
+      <Dialog
+        open={modelsOpen()}
+        onClose={() => setModelsOpen(false)}
+        width="380px"
+        ariaLabel="Project chat models"
+      >
+        <div class="project-chat-models">
+          <strong>Project chat models</strong>
+          <span>
+            Changes apply to the next session. The strategist helps with harder decisions such as
+            task overlap and merge order.
+          </span>
+          <ProjectChatModels projectId={props.project.id} />
+        </div>
+        <DialogFooter>
+          <button type="button" class="btn-primary" onClick={() => setModelsOpen(false)}>
+            Done
+          </button>
+        </DialogFooter>
+      </Dialog>
+    </>
   );
 }

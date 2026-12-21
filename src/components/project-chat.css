@@ -9,6 +9,41 @@
   flex-direction: column;
 }
 
+/* Sized by its pane, so the tray below can cap itself at a share of it. */
+.project-chat-body {
+  container-type: size;
+}
+
+.project-chat-models {
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+}
+.project-chat-models > span {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+.project-chat-models > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.project-chat-tray .task-suggestion-actions > button {
+  overflow-wrap: anywhere;
+}
+.project-chat-tray summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
 /* The project page with its Project chat on the left, or the page above its chat in a narrow window. */
 .project-page-split {
   display: flex;
@@ -71,9 +106,14 @@
 }
 
 /* Project chat's tray above its prompt box, in the suggestion cards' style. */
-.project-chat-tray {
-  /* The pane's prompt column has no height of its own to take half of. */
-  max-height: 30vh;
+.task-suggestions.project-chat-tray {
+  /* The pane's prompt column has no height of its own to take half of: a
+     percentage there sizes the column for every card, then shows half of
+     them, leaving the rest as a gap under the prompt box. Doubled class so
+     this wins over .task-suggestions, whose stylesheet may load later.
+     The chat body's height caps it too: stacked under the project page in a
+     narrow window, 30vh alone left the conversation no room at all. */
+  max-height: min(30vh, 33cqh);
 }
 
 .project-chat-tray-list {
@@ -91,9 +131,28 @@
   min-height: 26px;
 }
 
-.project-chat-tray-item > span {
+.project-chat-tray-item > :is(span, details) {
   flex: 1;
   min-width: 0;
+}
+
+.project-chat-tray-item > details[open] + button {
+  align-self: flex-start;
+}
+
+.project-chat-report-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.project-chat-report-link:hover,
+.project-chat-report-link:focus-visible {
+  color: var(--fg);
 }
 
 .project-chat-tray-item > button {
@@ -218,4 +277,56 @@
   .project-chat-tray .project-chat-offer > button {
     transition: none;
   }
+}
+
+/* A task open beside Project chat takes the page's place, so the page reads
+   chat | task. The page stays mounted, only hidden, and the chat widens into
+   its room; the task's own panel keeps its width and resize handle
+   (task-board.css). Child combinators: the chat holds resizable panels too. */
+.project-page-split.thread-open > .github-page > .rp-cell:not(:has(.github-agent)),
+.project-page-split.thread-open > .github-page > .resize-handle {
+  display: none;
+}
+.project-page-split.thread-open > .github-page > .rp-cell:has(.github-agent) {
+  /* Overrides the cell's saved size, which leaves room for the page. */
+  flex: 1 1 0 !important;
+}
+
+.project-catch-up {
+  max-height: 32cqh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.project-catch-up summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.project-catch-up h4 {
+  font-size: 12px;
+  margin: 8px 0 2px;
+}
+
+.project-catch-up p {
+  margin: 2px 0;
+}
+
+.project-catch-up p,
+.catch-up-row small {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.catch-up-row + .catch-up-row {
+  margin-top: 6px;
+}
+
+.project-catch-up .project-chat-report-link {
+  cursor: pointer;
+  font: inherit;
 }

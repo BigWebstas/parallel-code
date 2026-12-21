@@ -1,10 +1,8 @@
 // Git queries the coordinator runs against child worktrees. Stateless: each
 // helper takes the worktree path and shells out to git.
 
-import { appExecFile } from '../../ipc/git-exec.js';
+import { exec } from '../../ipc/git-exec.js';
 import { detectPreambleFiles, buildNormalizedPreambleFileDiff } from '../preamble.js';
-
-export const execAsync = appExecFile;
 
 /** Files the app injects into a child worktree; uncommitted edits to them are not the child's work. */
 export const PREAMBLE_ARTIFACT_PATHS = new Set([
@@ -28,16 +26,15 @@ function parsePorcelainPaths(statusOut: string): string[] {
     });
 }
 
-export function execStdout(result: Awaited<ReturnType<typeof execAsync>>): string {
-  // Some callers' fakes return the bare string; real runs return { stdout }.
-  const out: unknown = result;
-  return typeof out === 'string' ? out : result.stdout;
+export function execStdout(result: Awaited<ReturnType<typeof exec>>): string {
+  const stdout = typeof result === 'string' ? result : result.stdout;
+  return typeof stdout === 'string' ? stdout : stdout.toString('utf8');
 }
 
 /** Whether `worktreePath`'s HEAD already contains every commit of `branch`. */
 export async function containsBranch(worktreePath: string, branch: string): Promise<boolean> {
   try {
-    await execAsync('git', ['merge-base', '--is-ancestor', branch, 'HEAD'], { cwd: worktreePath });
+    await exec('git', ['merge-base', '--is-ancestor', branch, 'HEAD'], { cwd: worktreePath });
     return true;
   } catch (err) {
     // Exit 1 is git's "no"; anything else is a real failure.
@@ -47,7 +44,7 @@ export async function containsBranch(worktreePath: string, branch: string): Prom
 }
 
 export async function currentBranch(worktreePath: string): Promise<string | null> {
-  const result = await execAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+  const result = await exec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     cwd: worktreePath,
   });
   const branch = execStdout(result).trim();
@@ -55,7 +52,7 @@ export async function currentBranch(worktreePath: string): Promise<string | null
 }
 
 export async function statusPaths(worktreePath: string): Promise<string[]> {
-  const result = await execAsync('git', ['--no-optional-locks', 'status', '--porcelain'], {
+  const result = await exec('git', ['--no-optional-locks', 'status', '--porcelain'], {
     cwd: worktreePath,
   });
   return parsePorcelainPaths(execStdout(result));

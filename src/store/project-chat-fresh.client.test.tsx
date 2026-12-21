@@ -194,11 +194,23 @@ describe('startFreshProjectChat', () => {
     startFreshProjectChat('proj');
     const brief = store.tasks[CHAT]?.initialPrompt ?? '';
     // The staged report is newer than the one that waited, and replaces it.
-    expect(brief).toContain('“Task owned” is waiting for an answer.');
+    expect(brief).toContain('“Task owned” is waiting for an answer from the user;');
     expect(brief).not.toContain('finished a turn');
     expect(brief).toContain('“Task gone”: its agent exited.');
     expect(store.projects[0]?.projectChatReports).toBeUndefined();
     expect(store.projects[0]?.projectChatOutbox?.map((item) => item.id)).toEqual(['s1']);
+  });
+
+  it('words the carried reports by the project’s setting for answering routine questions', () => {
+    setStore('projects', 0, {
+      projectChat: { answerTaskQuestions: true },
+      projectChatReports: {
+        reports: [report('owned', 'waiting')],
+        createdAt: '2026-12-08T10:01:00.000Z',
+      },
+    });
+    startFreshProjectChat('proj');
+    expect(store.tasks[CHAT]?.initialPrompt).toContain('Never answer it yourself');
   });
 
   it('changes nothing when refused', () => {

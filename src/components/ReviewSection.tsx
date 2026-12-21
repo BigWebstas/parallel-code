@@ -145,6 +145,7 @@ function Folded(props: { ids: string[]; children: (id: string) => JSX.Element })
       </ul>
       <Show when={props.ids.length > FOLD_AT}>
         <button
+          class="text-btn"
           type="button"
           style={{ ...linkButton, 'align-self': 'flex-start' }}
           aria-expanded={all()}
@@ -332,6 +333,7 @@ export function ReviewSection(props: {
                     onToggle={() => toggle(r().id)}
                   />
                   <button
+                    class="btn-secondary"
                     type="button"
                     style={quietButton}
                     title="Needs no work; say why below"
@@ -347,6 +349,7 @@ export function ReviewSection(props: {
               }
             >
               <button
+                class="btn-secondary"
                 type="button"
                 style={quietButton}
                 aria-describedby={textId}
@@ -443,6 +446,7 @@ export function ReviewSection(props: {
             </Show>
             <Show when={riskIds(true).length > 0}>
               <button
+                class="text-btn"
                 type="button"
                 style={{ ...linkButton, 'align-self': 'flex-start' }}
                 aria-expanded={showDismissed()}
@@ -504,6 +508,7 @@ export function ReviewSection(props: {
             <p style={{ margin: '0', 'font-size': sf(12), color: theme.fgMuted }}>
               <span style={{ color: theme.fgSubtle }}>Read first</span>{' '}
               <button
+                class="text-btn"
                 type="button"
                 style={{ ...linkButton, 'font-family': "'JetBrains Mono', monospace" }}
                 title="Open the diff at this line"
@@ -521,10 +526,11 @@ export function ReviewSection(props: {
           <div
             style={{ display: 'flex', 'flex-wrap': 'wrap', gap: '12px', 'align-items': 'center' }}
           >
-            <button type="button" style={linkButton} onClick={rate}>
+            <button class="text-btn" type="button" style={linkButton} onClick={rate}>
               {rateLabel()}
             </button>
             <button
+              class="text-btn"
               type="button"
               style={linkButton}
               title={`Checks and reviewer (${reviewerName(props.task.id)})`}
@@ -534,6 +540,7 @@ export function ReviewSection(props: {
             </button>
             <Show when={canRework()}>
               <button
+                class="btn-secondary"
                 type="button"
                 style={{
                   ...dialogButtonStyle(false, pickedItems().length === 0),

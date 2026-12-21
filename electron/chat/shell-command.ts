@@ -1,5 +1,6 @@
-import { spawn } from 'node:child_process';
 import { OWN_PROCESS_GROUP, signalProcessGroup } from '../process-group.js';
+import { spawnTask } from '../task-cpu/controller.js';
+import { trackOwnedProcess, type ProcessOwner } from '../ipc/process-owners.js';
 import { resolveUserShell, shellSpawnArgs } from '../user-shell.js';
 
 /** Output kept per stream. The CLI cuts its own `!` output near this size, which
@@ -34,6 +35,8 @@ export function runShellCommand(opts: {
   cwd: string;
   env: Record<string, string>;
   onOutput: () => void;
+  /** Whom the command counts toward in the Resources panel. */
+  owner: ProcessOwner | undefined;
 }): ShellRun {
   const buffers = { stdout: '', stderr: '', combined: '' };
   let truncated = false;
@@ -47,13 +50,16 @@ export function runShellCommand(opts: {
     process.platform === 'win32'
       ? resolveUserShell({ env: opts.env })
       : opts.env.SHELL || '/bin/sh';
-  const child = spawn(shell, shellSpawnArgs(shell, opts.command), {
-    cwd: opts.cwd,
-    env: opts.env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    detached: OWN_PROCESS_GROUP,
-    windowsHide: true,
-  });
+  const child = trackOwnedProcess(
+    spawnTask(shell, shellSpawnArgs(shell, opts.command), {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: OWN_PROCESS_GROUP,
+      windowsHide: true,
+    }),
+    opts.owner,
+  );
   for (const stream of ['stdout', 'stderr'] as const) {
     child[stream].setEncoding('utf8');
     child[stream].on('data', (chunk: string) => {

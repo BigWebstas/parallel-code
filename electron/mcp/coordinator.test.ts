@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// First: its module mocks must be in place before the imports below load what
+// they replace (project-worktree.js loads the git runner, which uses child_process).
+import './coordinator-test-harness.js';
 import os from 'os';
 import { join, dirname } from 'path';
 import {
@@ -87,13 +90,13 @@ describe('Coordinator registerCoordinator — idempotency', () => {
     coordinator.setDefaultProject('proj-1', '/tmp/project');
   });
 
-  it('registerCoordinator is idempotent — second call is a no-op', () => {
+  it('registerCoordinator is idempotent — second call is a no-op', async () => {
     coordinator.registerCoordinator('coord-1', 'proj-1', { worktreePath: '/tmp/project' });
     coordinator.registerCoordinator('coord-1', 'proj-1', { worktreePath: '/tmp/project' });
     // createTask should work — only one CoordinatorState entry
-    expect(() =>
+    await expect(
       coordinator.createTask({ name: 'test', prompt: 'do', coordinatorTaskId: 'coord-1' }),
-    ).not.toThrow();
+    ).resolves.toBeDefined();
   });
 
   it('createTask succeeds when registerCoordinator is called before (not after) createTask', async () => {
@@ -1145,6 +1148,25 @@ describe('Coordinator registerCoordinator — idempotency', () => {
         'main',
         FRESH_UPSTREAM_SHA,
         ['node_modules'],
+      );
+    } finally {
+      setProjectWorktreeSettings('proj-1', {});
+    }
+  });
+
+  it("names the sub-task branch with the project's branch pattern", async () => {
+    setProjectWorktreeSettings('proj-1', { branchPrefix: 'feature/{name}' });
+    try {
+      coordinator.registerCoordinator('coord-1', 'proj-1');
+      await coordinator.createTask({ name: 'child', prompt: 'do', coordinatorTaskId: 'coord-1' });
+      expect(mockCreateBackendTask).toHaveBeenCalledWith(
+        'child',
+        '/tmp/project',
+        ['node_modules'],
+        'feature/{name}',
+        'main',
+        FRESH_UPSTREAM_SHA,
+        [],
       );
     } finally {
       setProjectWorktreeSettings('proj-1', {});
@@ -6710,6 +6732,24 @@ describe('Coordinator createTask — concurrency enforcement', () => {
     const release = coordinator.reserveChildRestart(child.id);
     expect(() => coordinator.reserveChildRestart(child.id)).toThrow(/concurrency limit/);
     release();
+  });
+
+  it('keeps counting a running child the coordinator suggested closing', async () => {
+    coordinator.setMaxConcurrentSubTasks('coord-1', 1);
+    const child = await coordinator.createTask({ name: 'a', coordinatorTaskId: 'coord-1' });
+    coordinator.suggestClose(child.id, 'Superseded');
+    await expect(
+      coordinator.createTask({ name: 'b', coordinatorTaskId: 'coord-1' }),
+    ).rejects.toThrow(/concurrency limit/);
+  });
+
+  it('restarts a child marked to close even when every slot is taken', async () => {
+    coordinator.setMaxConcurrentSubTasks('coord-1', 1);
+    const child = await coordinator.createTask({ name: 'a', coordinatorTaskId: 'coord-1' });
+    coordinator.suggestClose(child.id, 'Superseded');
+    getExitHandler()(child.agentId, { exitCode: 0 });
+    await coordinator.createTask({ name: 'b', coordinatorTaskId: 'coord-1' });
+    expect(() => coordinator.reserveChildRestart(child.id)).not.toThrow();
   });
 });
 

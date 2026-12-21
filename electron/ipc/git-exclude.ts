@@ -1,12 +1,11 @@
-import { resolveGitCommonDirSync } from './git-refs.js';
-import * as childProcess from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import { atomicWriteFileSync } from '../mcp/atomic.js';
+import { execFileSync } from './git-exec.js';
+import { resolveGitCommonDirSync } from './git-refs.js';
 
 export type AppendGitInfoExcludeResult = 'appended' | 'present' | 'missing' | 'failed';
-type ExecFileSync = typeof childProcess.execFileSync;
 
 /**
  * Normalize an exclude line for dedup comparison the way Git parses it: a CR
@@ -29,14 +28,11 @@ export function gitInfoExcludePath(commonDir: string): string {
   return path.join(commonDir, 'info', 'exclude');
 }
 
-export function resolveGitInfoExcludePath(
-  worktreePath: string,
-  execFileSyncImpl: ExecFileSync = childProcess.execFileSync,
-): string | null {
+export function resolveGitInfoExcludePath(worktreePath: string): string | null {
   const direct = resolveGitCommonDirSync(worktreePath);
-  if (direct) return path.join(direct, 'info', 'exclude');
+  if (direct) return gitInfoExcludePath(direct);
   try {
-    const out = execFileSyncImpl('git', ['rev-parse', '--git-common-dir'], {
+    const out = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd: worktreePath,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -47,6 +43,24 @@ export function resolveGitInfoExcludePath(
   } catch {
     return null;
   }
+}
+
+/**
+ * Create `info/` for `excludePath` inside its common git dir, but never the git
+ * dir itself: a `.git` made in a folder that is not a repository turns it (and
+ * every folder below it) into a "checkout" for ancestor-`.git` probes.
+ * Returns false when the common git dir does not exist.
+ */
+function ensureInfoDir(excludePath: string): boolean {
+  const infoDir = path.dirname(excludePath);
+  try {
+    if (!fs.statSync(path.dirname(infoDir)).isDirectory()) return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+  fs.mkdirSync(infoDir, { recursive: true });
+  return true;
 }
 
 export function appendGitInfoExcludeBlockAtPath(
@@ -61,7 +75,7 @@ export function appendGitInfoExcludeBlockAtPath(
   skipMarkerCheck?: boolean,
 ): AppendGitInfoExcludeResult {
   try {
-    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    if (!ensureInfoDir(excludePath)) return 'missing';
     let existing = knownExisting;
     if (existing === undefined) {
       existing = '';
@@ -118,9 +132,9 @@ export function syncGitInfoExcludeEntriesAtPath(
   managedPatterns: readonly string[],
   desiredPatterns: readonly string[],
   onError?: (err: unknown) => void,
-): 'synced' | 'unchanged' | 'failed' {
+): 'synced' | 'unchanged' | 'missing' | 'failed' {
   try {
-    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    if (!ensureInfoDir(excludePath)) return 'missing';
     let existing = '';
     try {
       existing = fs.readFileSync(excludePath, 'utf8');
@@ -173,7 +187,7 @@ export function syncGitInfoExcludeEntriesAtPath(
 /** Whether Git tracks `file`; exclusion cannot hide a tracked file from `git status`. */
 export function isTrackedByGit(workspace: string, file: string): boolean {
   try {
-    childProcess.execFileSync('git', ['ls-files', '--error-unmatch', '--', file], {
+    execFileSync('git', ['ls-files', '--error-unmatch', '--', file], {
       cwd: workspace,
       stdio: 'ignore',
       timeout: 3000,

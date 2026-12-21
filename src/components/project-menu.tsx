@@ -1,7 +1,8 @@
 import { openDocumentWorkspace } from '../documents/store';
 import { errMessage } from '../lib/log';
 import { openInEditor, revealItemInDir } from '../lib/shell';
-import { withViewTransition } from '../lib/viewTransition';
+import { withoutViewTransition } from '../lib/viewTransition';
+import { withViewTransitionOffBoard } from '../store/project-pages';
 import { openGitHubIssues } from '../store/github';
 import { openKanban } from '../store/kanban';
 import { openLibrary } from '../store/library-page';
@@ -49,25 +50,27 @@ function viewItems(project: Project): MoreMenuItem[] {
     ];
   return [
     {
-      label: 'Overview',
+      label: 'Project page',
       icon: <InfoIcon size={14} />,
-      run: () => openLibrary(project.id, 'overview'),
+      run: () => openLibrary(project.id, 'threads'),
     },
     {
       label: 'New task',
       icon: <PlusIcon size={14} />,
-      run: () => withViewTransition(() => startProjectTask(project.id)),
+      run: () => withViewTransitionOffBoard(() => startProjectTask(project.id)),
     },
     {
       label: 'Plan',
       icon: <PlanIcon size={14} />,
-      run: () => withViewTransition(() => openKanban(project.id)),
+      // Opens the board at once, as switchWorkspaceView does.
+      run: () => withoutViewTransition(() => openKanban(project.id)),
     },
     {
       label: 'Project chat',
       icon: <SparkleIcon size={14} />,
       title: "The project's agent: plans on the board, starts tasks and follows up on them",
-      run: () => withViewTransition(() => void openProjectChat(project.id)),
+      // Opens Plan at once too, as switchWorkspaceView does the board.
+      run: () => withoutViewTransition(() => void openProjectChat(project.id)),
     },
     {
       label: 'GitHub issues',

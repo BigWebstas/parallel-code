@@ -1,3 +1,5 @@
+import { PROJECT_CHAT_GUARD_MATCHER } from './project-chat-guard.js';
+
 /**
  * Builds the `--settings` JSON handed to every Claude Code launch. Hooks from
  * a `--settings` file merge with the user's own hooks rather than replacing
@@ -56,6 +58,14 @@ export interface StatusLineSetting {
 export interface ClaudeHookSettings {
   hooks: Record<string, HookGroup[]>;
   statusLine?: StatusLineSetting;
+}
+
+function commandHook(scriptPath: string): CommandHook {
+  return {
+    type: 'command',
+    command: `/bin/sh ${shellQuote(scriptPath)}`,
+    timeout: HOOK_TIMEOUT_SECONDS,
+  };
 }
 
 /** Quote for `/bin/sh` so a userData path with spaces survives. */
@@ -128,6 +138,7 @@ export function buildStatusLineSetting(
 
 export function buildClaudeHookSettings(
   hookScriptPath: string,
+  guardScriptPath: string,
   platform: NodeJS.Platform = process.platform,
   windowsShell: WindowsHookShell = 'powershell',
   statusLine?: StatusLineSetting,
@@ -143,6 +154,20 @@ export function buildClaudeHookSettings(
   for (const event of TOOL_EVENTS) hooks[event] = [{ matcher: '*', hooks: [hook] }];
   for (const event of BUSY_TOOL_EVENTS) {
     hooks[event] = [{ matcher: BUSY_TOOL_MATCHER, hooks: [hook] }];
+  }
+  // Every launch gets the guard; it refuses edits only in Project chat's session.
+  // The guard is a POSIX shell script: on Windows it only runs through Git Bash.
+  if (platform !== 'win32' || windowsShell === 'bash') {
+    const file = platform === 'win32' ? guardScriptPath.split('\\').join('/') : guardScriptPath;
+    hooks.PreToolUse.push({
+      matcher: PROJECT_CHAT_GUARD_MATCHER,
+      hooks: [
+        {
+          ...commandHook(file),
+          ...(platform === 'win32' ? { shell: windowsShell } : {}),
+        },
+      ],
+    });
   }
   hooks.Notification = [{ matcher: NOTIFICATION_MATCHER, hooks: [hook] }];
   return statusLine ? { hooks, statusLine } : { hooks };

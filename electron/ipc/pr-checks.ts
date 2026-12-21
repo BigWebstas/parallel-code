@@ -10,7 +10,8 @@ import type {
   PrMergeable,
   PrReviewDecision,
 } from './shared-types.js';
-import { appExecFile } from './git-exec.js';
+import { exec } from './git-exec.js';
+import { listRemotes } from './git-remotes.js';
 
 export type {
   PrCheckBucket,
@@ -19,8 +20,6 @@ export type {
   PrChecksUpdatePayload,
   PrReviewDecision,
 } from './shared-types.js';
-
-const exec = appExecFile;
 
 const TICK_MS = 30_000;
 const SETTLED_REFRESH_MS = 5 * 60_000;
@@ -652,11 +651,7 @@ export async function listOpenPrUrlsForBranch(
   branchName: string,
 ): Promise<string[]> {
   if (!(await isDirectory(worktreePath))) return [];
-  const { stdout: remotes } = await exec('git', ['remote', '-v'], {
-    cwd: worktreePath,
-    timeout: GH_TIMEOUT_MS,
-    maxBuffer: GH_MAX_BUFFER,
-  });
+  const remotes = await listRemotes(worktreePath);
   if (!remotes.trim()) return [];
   const listed = await exec(
     'gh',
@@ -727,21 +722,32 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
-/** A PR's state and head, without the checks `fetchPrStatus` also loads. */
-export async function fetchPrHead(
-  prUrl: string,
-): Promise<{ state: string; headRefOid: string; headRefName: string }> {
+/**
+ * A PR's state and head, without the checks `fetchPrStatus` also loads.
+ * `mergeCommitOid` is the commit a merge added to the base branch, empty unless merged.
+ */
+export async function fetchPrHead(prUrl: string): Promise<{
+  state: string;
+  headRefOid: string;
+  headRefName: string;
+  mergeCommitOid: string;
+}> {
   const { stdout } = await exec(
     'gh',
-    ['pr', 'view', prUrl, '--json', 'state,headRefOid,headRefName'],
+    ['pr', 'view', prUrl, '--json', 'state,headRefOid,headRefName,mergeCommit'],
     { timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER },
   );
   const parsed: unknown = JSON.parse(stdout);
   const r = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  const mergeCommit = r['mergeCommit'];
   return {
     state: asString(r['state']) ?? 'UNKNOWN',
     headRefOid: asString(r['headRefOid']) ?? '',
     headRefName: asString(r['headRefName']) ?? '',
+    mergeCommitOid:
+      (mergeCommit && typeof mergeCommit === 'object'
+        ? asString((mergeCommit as Record<string, unknown>)['oid'])
+        : undefined) ?? '',
   };
 }
 

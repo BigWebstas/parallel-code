@@ -13,6 +13,7 @@ import {
   setTaskExtraPrs,
   type PrChecksState,
 } from './pr-checks-state';
+import { flagProjectChatDecision, resetProjectChatDecisions } from './project-chat-decision';
 import { startRemoteStatusSync } from './remoteStatusSync';
 import { clearAgentActivity, markAgentOutput } from './taskStatus';
 
@@ -362,4 +363,89 @@ it('describes each project’s Project chat for the phone, apart from the board'
   });
   // Not on the board, so it has no lane.
   expect(contexts['kanban-agent-project'].lane).toBeUndefined();
+});
+
+it('lists a Project chat on the phone only while it is in use', () => {
+  vi.setSystemTime(new Date('2026-12-10T12:00:00.000Z'));
+  const contextIds = () =>
+    Object.keys(
+      (
+        (vi.mocked(fireAndForget).mock.lastCall?.[1] ?? {}) as {
+          contexts: Record<string, unknown>;
+        }
+      ).contexts ?? {},
+    ).sort();
+  setStore('projects', [{ id: 'project', name: 'App', path: '/tmp', color: '#fff' }]);
+  // Kept running since it was last used two days ago.
+  setStore('tasks', 'kanban-agent-project', {
+    id: 'kanban-agent-project',
+    name: 'App',
+    projectId: 'project',
+    branchName: '',
+    worktreePath: '/tmp',
+    agentIds: ['other'],
+    shellAgentIds: [],
+    notes: '',
+    lastPrompt: 'Plan the release',
+    promptHistory: [{ text: 'Plan the release', sentAt: Date.parse('2026-12-08T12:00:00.000Z') }],
+    gitIsolation: 'none',
+  });
+  stop = startRemoteStatusSync();
+  expect(contextIds()).toEqual(['task']);
+
+  // A message waits for it.
+  setStore('projects', 0, 'projectChatOutbox', [
+    { id: 'm1', kind: 'phone', text: 'Hi', createdAt: '2026-12-10T11:00:00.000Z' },
+  ]);
+  vi.advanceTimersByTime(2000);
+  expect(contextIds()).toEqual(['kanban-agent-project', 'task']);
+  setStore('projects', 0, 'projectChatOutbox', undefined);
+  vi.advanceTimersByTime(2000);
+  expect(contextIds()).toEqual(['task']);
+
+  // Messaged within the last day, and gone again a day after.
+  setStore('tasks', 'kanban-agent-project', 'promptHistory', [
+    { text: 'What is left?', sentAt: Date.parse('2026-12-10T12:00:04.000Z') },
+  ]);
+  vi.advanceTimersByTime(2000);
+  expect(contextIds()).toEqual(['kanban-agent-project', 'task']);
+  vi.setSystemTime(new Date('2026-12-11T12:00:04.000Z'));
+  vi.advanceTimersByTime(2000);
+  expect(contextIds()).toEqual(['task']);
+
+  // It asks the user something.
+  applyAgentHookEvent({
+    agentId: 'other',
+    taskId: 'kanban-agent-project',
+    state: 'waiting',
+    event: 'PermissionRequest',
+    at: Date.now(),
+  });
+  vi.advanceTimersByTime(2000);
+  expect(contextIds()).toEqual(['kanban-agent-project', 'task']);
+});
+
+it('lists a Project chat that flagged a decision as needing input, with its question', () => {
+  setStore('projects', [{ id: 'project', name: 'App', path: '/tmp', color: '#fff' }]);
+  setStore('tasks', 'kanban-agent-project', {
+    id: 'kanban-agent-project',
+    name: 'App',
+    projectId: 'project',
+    branchName: '',
+    worktreePath: '/tmp',
+    agentIds: ['other'],
+    shellAgentIds: [],
+    notes: '',
+    lastPrompt: '',
+    gitIsolation: 'none',
+  });
+  flagProjectChatDecision('kanban-agent-project', { question: 'Ship the API first?' });
+  stop = startRemoteStatusSync();
+  const { statuses, contexts } = vi.mocked(fireAndForget).mock.lastCall?.[1] as {
+    statuses: Record<string, string>;
+    contexts: Record<string, { lastLine: string }>;
+  };
+  expect(statuses['kanban-agent-project']).toBe('needs_input');
+  expect(contexts['kanban-agent-project'].lastLine).toBe('Ship the API first?');
+  resetProjectChatDecisions();
 });

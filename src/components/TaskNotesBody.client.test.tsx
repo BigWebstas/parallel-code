@@ -1,3 +1,4 @@
+import { createSignal } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import { store } from '../store/store';
 import { render } from 'solid-js/web';
@@ -8,6 +9,7 @@ import {
   type UnderstandingTourController,
 } from '../lib/create-understanding-tour';
 import { TaskNotesBody } from './TaskNotesBody';
+import { tabTo } from './understanding/hint-test-helpers';
 
 const { setAskCodeProvider, setAskCodeModel, handoffBlocker } = vi.hoisted(() => ({
   setAskCodeProvider: vi.fn(),
@@ -64,9 +66,9 @@ function buttonLabelled(container: HTMLElement, label: string): HTMLButtonElemen
   return button;
 }
 
-/** Focus opens the hint at once; hover waits for the pointer to settle. */
+/** Keyboard focus opens the hint at once; hover waits for the pointer to settle. */
 function showHint(button: HTMLElement): HTMLElement {
-  button.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+  tabTo(button);
   const hint = document.querySelector<HTMLElement>('[role="tooltip"]');
   if (!hint) throw new Error('No tour hint shown');
   return hint;
@@ -94,6 +96,8 @@ describe('TaskNotesBody plan button', () => {
             planTour={{ ...createUnderstandingTour(), ...options.planTour }}
             onPlanTour={options.onPlanTour ?? (() => undefined)}
             onAgentTour={options.onAgentTour ?? (() => undefined)}
+            collapsed={false}
+            onOpenChange={() => undefined}
           />
         ),
         container,
@@ -111,11 +115,11 @@ describe('TaskNotesBody plan button', () => {
     const buttons = Array.from(container.querySelectorAll('button'));
     expect(buttons.map((button) => button.textContent?.trim())).toEqual([
       '',
-      'Review Plan',
-      'Take Tour',
+      'Review plan',
+      'Take tour',
       '',
     ]);
-    buttonLabelled(container, 'Review Plan').click();
+    buttonLabelled(container, 'Review plan').click();
     expect(onPlanFullscreen).toHaveBeenCalledOnce();
     expect(container.querySelector('.plan-markdown')).toBeNull();
   });
@@ -127,8 +131,8 @@ describe('TaskNotesBody plan button', () => {
     const textarea = container.querySelector('textarea');
     expect(footer).not.toBeNull();
     // The send arrow still floats in the corner; the plan actions no longer do.
-    expect(footer?.contains(buttonLabelled(container, 'Review Plan'))).toBe(true);
-    expect(footer?.contains(buttonLabelled(container, 'Take Tour'))).toBe(true);
+    expect(footer?.contains(buttonLabelled(container, 'Review plan'))).toBe(true);
+    expect(footer?.contains(buttonLabelled(container, 'Take tour'))).toBe(true);
     expect(footer?.querySelector('.send-notes-btn')).toBeNull();
     expect(textarea?.compareDocumentPosition(footer as Node)).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING,
@@ -136,13 +140,13 @@ describe('TaskNotesBody plan button', () => {
   });
 
   it('reserves height for the footer so it never sits on the editor', () => {
-    const withFooter = renderPlan({ task });
-    const withoutFooter = renderPlan({ task: { ...task, planContent: undefined } });
+    const withPlan = renderPlan({ task });
+    const withoutPlan = renderPlan({ task: { ...task, planContent: undefined } });
 
     const height = (container: HTMLElement) =>
       container.querySelector<HTMLElement>('.task-notes-body')?.style.minHeight;
-    expect(height(withoutFooter)).toBe('100px');
-    expect(height(withFooter)).toBe('131px');
+    expect(height(withoutPlan)).toBe('100px');
+    expect(height(withPlan)).toBe('131px');
   });
 
   it.each([false, true])(
@@ -169,7 +173,7 @@ describe('TaskNotesBody plan button', () => {
     textarea?.focus();
 
     setNotesTask('planContent', '# New plan');
-    // Review Plan, Take Tour and the model chevron glued to it.
+    // Review plan, Take tour, and the model chevron glued to it.
     expect(container.querySelectorAll('.notes-tour-footer button')).toHaveLength(3);
     expect(container.querySelector('textarea')).toBe(textarea);
     expect(document.activeElement).toBe(textarea);
@@ -186,10 +190,10 @@ describe('TaskNotesBody plan button', () => {
     expect(container.querySelector('textarea')).not.toBeNull();
   });
 
-  it('names the detected plan file in a popover on Review Plan', () => {
+  it('names the detected plan file in a popover on Review plan', () => {
     const container = renderPlan({ task: { ...task, planPath: '.claude/plans/theme-plan.md' } });
 
-    const review = buttonLabelled(container, 'Review Plan');
+    const review = buttonLabelled(container, 'Review plan');
     // A popover, not a native tooltip: the two together would double up.
     expect(review.title).toBe('');
     const hint = showHint(review);
@@ -203,14 +207,14 @@ describe('TaskNotesBody plan button', () => {
   it('mentions the fresh-session handoff when it is available', () => {
     handoffBlocker.mockReturnValue(null);
     const container = renderPlan({ task });
-    expect(showHint(buttonLabelled(container, 'Review Plan')).textContent).toContain(
+    expect(showHint(buttonLabelled(container, 'Review plan')).textContent).toContain(
       'Click to open it, or to implement it in a fresh session.',
     );
   });
 
   it('does not mention the handoff when it is unavailable', () => {
     const container = renderPlan({ task });
-    const hint = showHint(buttonLabelled(container, 'Review Plan'));
+    const hint = showHint(buttonLabelled(container, 'Review plan'));
     expect(hint.textContent).toContain('Click to open it.');
     expect(hint.textContent).not.toContain('fresh session');
   });
@@ -218,7 +222,7 @@ describe('TaskNotesBody plan button', () => {
   it('falls back to the plan file name when no path was recorded', () => {
     const container = renderPlan({ task });
 
-    const hint = showHint(buttonLabelled(container, 'Review Plan'));
+    const hint = showHint(buttonLabelled(container, 'Review plan'));
     // Heading too, so the tour button's own hint cannot satisfy this.
     expect(hint.textContent).toContain('Plan for this task');
     expect(hint.textContent).toContain('plan.md');
@@ -229,7 +233,7 @@ describe('TaskNotesBody plan button', () => {
     const onPlanFullscreen = vi.fn();
     const container = renderPlan({ task, onPlanFullscreen, onPlanTour });
 
-    const tourButton = buttonLabelled(container, 'Take Tour');
+    const tourButton = buttonLabelled(container, 'Take tour');
     expect(tourButton.title).toBe('');
     const hint = showHint(tourButton);
     expect(hint.textContent).toContain('plan.md');
@@ -240,11 +244,11 @@ describe('TaskNotesBody plan button', () => {
     expect(onPlanFullscreen).not.toHaveBeenCalled();
   });
 
-  it('gives Take Tour the footer chrome Review Plan uses, and its chevron the divider', () => {
+  it('gives Take tour the footer chrome Review plan uses, and its chevron the divider', () => {
     const container = renderPlan({ task });
 
-    const review = buttonLabelled(container, 'Review Plan');
-    const tourButton = buttonLabelled(container, 'Take Tour');
+    const review = buttonLabelled(container, 'Review plan');
+    const tourButton = buttonLabelled(container, 'Take tour');
     const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Tour model"]');
     expect(review.className).toBe('change-tour-action');
     expect(tourButton.className).toBe('change-tour-action understanding-action');
@@ -257,7 +261,7 @@ describe('TaskNotesBody plan button', () => {
     expect(review.getAttribute('style')).toBeNull();
   });
 
-  it('picks the tour model from the chevron beside Take Tour', () => {
+  it('picks the tour model from the chevron beside Take tour', () => {
     const container = renderPlan({ task });
 
     const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Tour model"]');
@@ -281,11 +285,11 @@ describe('TaskNotesBody plan button', () => {
       planTour: { isLoading: () => true, elapsedSeconds: () => 7, cancel },
     });
 
-    const tourButton = buttonLabelled(container, 'Take Tour');
+    const tourButton = buttonLabelled(container, 'Take tour');
     expect(tourButton.getAttribute('aria-busy')).toBe('true');
     expect(tourButton.querySelector('.inline-spinner')).not.toBeNull();
     // Only the spinner and the label: the phase and elapsed time stay in the tooltip.
-    expect(tourButton.textContent?.trim()).toBe('Take Tour');
+    expect(tourButton.textContent?.trim()).toBe('Take tour');
     expect(tourButton.querySelectorAll('span')).toHaveLength(2);
     const hint = showHint(tourButton);
     expect(hint.textContent).toContain('Waiting for provider');
@@ -299,7 +303,7 @@ describe('TaskNotesBody plan button', () => {
   it('marks a finished tour as ready to open', () => {
     const container = renderPlan({ task, planTour: { isReady: () => true } });
 
-    const tourButton = buttonLabelled(container, 'Take Tour');
+    const tourButton = buttonLabelled(container, 'Take tour');
     expect(tourButton.querySelector('[aria-label="Tour ready"]')).not.toBeNull();
     expect(showHint(tourButton).textContent).toContain('Click to open it.');
   });
@@ -321,12 +325,12 @@ describe('TaskNotesBody plan button', () => {
     const [agentTask, setAgentTask] = createStore<Task>({ ...task });
     const container = renderPlan({ task: agentTask, onAgentTour });
 
-    expect(() => buttonLabelled(container, 'Agent Tour')).toThrow();
+    expect(() => buttonLabelled(container, 'Agent tour')).toThrow();
     setAgentTask('agentTour', {
       revision: 1,
       payload: { subject: 'the retry bug', gist: {}, cards: [{}] },
     });
-    const agentButton = buttonLabelled(container, 'Agent Tour');
+    const agentButton = buttonLabelled(container, 'Agent tour');
     const hint = showHint(agentButton);
     expect(hint.textContent).toContain('the retry bug');
     expect(hint.textContent).toContain('Cards the agent wrote');
@@ -336,7 +340,7 @@ describe('TaskNotesBody plan button', () => {
     expect(onAgentTour).toHaveBeenCalledOnce();
 
     setAgentTask('agentTour', undefined);
-    expect(() => buttonLabelled(container, 'Agent Tour')).toThrow();
+    expect(() => buttonLabelled(container, 'Agent tour')).toThrow();
   });
 
   it('marks empty notes even when a plan is available', () => {
@@ -348,7 +352,10 @@ describe('TaskNotesBody plan button', () => {
 describe('TaskNotesBody notes', () => {
   const plainTask: Task = { ...task, planContent: undefined, planFileName: undefined };
 
-  function renderNotes(notesTask: Task) {
+  function renderNotes(
+    notesTask: Task,
+    options: { collapsed?: () => boolean; onOpenChange?: (open: boolean) => void } = {},
+  ) {
     const container = document.createElement('div');
     document.body.append(container);
     disposers.push(
@@ -361,6 +368,8 @@ describe('TaskNotesBody notes', () => {
             understanding={createUnderstandingTour()}
             planTour={createUnderstandingTour()}
             onPlanTour={() => undefined}
+            collapsed={options.collapsed?.() ?? false}
+            onOpenChange={options.onOpenChange ?? (() => undefined)}
           />
         ),
         container,
@@ -368,6 +377,77 @@ describe('TaskNotesBody notes', () => {
     );
     return container;
   }
+
+  it('shows only the action bar, closed by Add note, while collapsed', () => {
+    const container = renderNotes(plainTask, { collapsed: () => true });
+
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(container.querySelector('.task-pane-heading')).toBeNull();
+    const labels = [...container.querySelectorAll('button')].map((b) => b.textContent?.trim());
+    expect(labels).toEqual(['Add note']);
+    expect(container.querySelector<HTMLElement>('.task-notes-body')?.style.minHeight).toBe('31px');
+  });
+
+  it('opens the editor from Add note and puts the cursor in it', async () => {
+    const [collapsed, setCollapsed] = createSignal(true);
+    const onOpenChange = vi.fn((open: boolean) => setCollapsed(!open));
+    const container = renderNotes(plainTask, { collapsed, onOpenChange });
+
+    const addNote = buttonLabelled(container, 'Add note');
+    expect(addNote.style.visibility).toBe('');
+    addNote.click();
+    await Promise.resolve();
+
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+    const textarea = container.querySelector('textarea');
+    expect(textarea).not.toBeNull();
+    expect(document.activeElement).toBe(textarea);
+    // Nothing is left for the bar to hold.
+    expect(container.querySelector('.notes-tour-footer')).toBeNull();
+  });
+
+  it('keeps the place of Add note beside a tour button while the editor is open', () => {
+    const [collapsed, setCollapsed] = createSignal(true);
+    const container = renderNotes(task, {
+      collapsed,
+      onOpenChange: (open) => setCollapsed(!open),
+    });
+    const addNote = buttonLabelled(container, 'Add note');
+    addNote.click();
+
+    // Hidden in place: the pointer that pressed it must not end up on Take
+    // tour, whose hint would open over the editor.
+    expect(buttonLabelled(container, 'Add note')).toBe(addNote);
+    expect(addNote.style.visibility).toBe('hidden');
+  });
+
+  it('returns keyboard focus to Add note when Escape closes the empty editor', async () => {
+    const [collapsed, setCollapsed] = createSignal(false);
+    const container = renderNotes(plainTask, {
+      collapsed,
+      onOpenChange: (open) => setCollapsed(!open),
+    });
+    const textarea = container.querySelector('textarea');
+    textarea?.focus();
+    textarea?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await Promise.resolve();
+
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(document.activeElement).toBe(buttonLabelled(container, 'Add note'));
+  });
+
+  it('closes an empty editor on Escape, and keeps one that holds a note', () => {
+    const onOpenChange = vi.fn();
+    const escape = () => new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+    const empty = renderNotes(plainTask, { onOpenChange });
+    empty.querySelector('textarea')?.dispatchEvent(escape());
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    onOpenChange.mockClear();
+    const written = renderNotes({ ...plainTask, notes: 'Check Sydney.' }, { onOpenChange });
+    written.querySelector('textarea')?.dispatchEvent(escape());
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
 
   it('labels the notes textarea and marks a task without notes or plan as empty', () => {
     const container = renderNotes(plainTask);

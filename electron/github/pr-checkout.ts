@@ -2,9 +2,8 @@
 import { errMessage, warn as logWarn } from '../log.js';
 import { validateBranchName } from '../mcp/validation.js';
 import { asRecord, asString, parsePrRef, runGhJson, type PrRef } from './gh.js';
-import { appExecFile } from '../ipc/git-exec.js';
+import { exec } from '../ipc/git-exec.js';
 
-const exec = appExecFile;
 const GIT_TIMEOUT_MS = 60_000;
 
 export interface PrCheckout {

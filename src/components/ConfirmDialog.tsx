@@ -14,7 +14,7 @@ interface ConfirmDialogProps {
   confirmLabel?: string;
   /** Shown before the confirm label; the loading spinner takes its place. */
   confirmIcon?: JSX.Element;
-  cancelLabel?: string;
+  cancelLabel?: JSX.Element;
   confirmLoading?: boolean;
   danger?: boolean;
   confirmDisabled?: boolean;

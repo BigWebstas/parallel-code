@@ -6,16 +6,15 @@
 import type { ChangeScan } from '../shared/checks.js';
 import { getDiffBaseSha } from './git.js';
 import { analyzeDiff, type DiffFileInput } from './change-scan-rules.js';
-import { appExecFile } from './git-exec.js';
+import { exec } from './git-exec.js';
 
-const run = appExecFile;
 const MAX_BUFFER = 16 * 1024 * 1024;
 // Git config (writable from inside a worktree) can name external diff and
 // textconv programs or force colour; none of that may run or reach the parser.
 const SAFE_DIFF = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M'];
 
 async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await run('git', args, { cwd, maxBuffer: MAX_BUFFER });
+  const { stdout } = await exec('git', args, { cwd, maxBuffer: MAX_BUFFER });
   return stdout;
 }
 

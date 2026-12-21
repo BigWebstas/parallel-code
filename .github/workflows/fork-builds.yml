@@ -63,7 +63,7 @@ jobs:
       - run: npm ci
 
       - name: Build installer and standalone exe
-        run: npm run build -- --win nsis portable --publish never
+        run: npm run build -- --win nsis portable --publish never --config.electronFuses.runAsNode
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -34,6 +34,8 @@ vi.mock('../store/core', async () => {
   const [store, setStore] = createStore({
     projects: [],
     tasks: {},
+    taskOrder: [],
+    collapsedTaskOrder: [],
     agents: {},
     showNewTaskPanel: false,
     githubIssuesProjectId: null,
@@ -199,6 +201,8 @@ beforeEach(() => {
     reconcile({
       projects: [{ id: 'p1', name: 'Repo', path: '/repo', color: '#888' }],
       tasks: {},
+      taskOrder: [],
+      collapsedTaskOrder: [],
       agents: {},
       showNewTaskPanel: false,
       boardView: false,
@@ -637,14 +641,14 @@ describe('KanbanPage', () => {
       if (!item) throw new Error('No automatic reports item');
       return item;
     };
-    const off = await tick();
-    expect(off.getAttribute('aria-checked')).toBe('false');
-    off.click();
-    await settle();
-    expect(store.projects[0]).toMatchObject({ projectChat: { autoSendReports: true } });
     const on = await tick();
     expect(on.getAttribute('aria-checked')).toBe('true');
     on.click();
+    await settle();
+    expect(store.projects[0]?.projectChat).toEqual({ autoSendReports: false });
+    const off = await tick();
+    expect(off.getAttribute('aria-checked')).toBe('false');
+    off.click();
     await settle();
     expect((store.projects[0] as { projectChat?: unknown }).projectChat).toBeUndefined();
   });
@@ -657,10 +661,10 @@ describe('KanbanPage', () => {
       (el) => el.querySelector('.chat-menu-label')?.textContent === 'Keep Project chat running',
     );
     if (!item) throw new Error('No keep running item');
-    expect(item.getAttribute('aria-checked')).toBe('false');
+    expect(item.getAttribute('aria-checked')).toBe('true');
     item.click();
     await settle();
-    expect(store.projects[0]).toMatchObject({ projectChat: { keepRunning: true } });
+    expect(store.projects[0]?.projectChat).toEqual({ keepRunning: false });
   });
 
   async function clickConfirmTasks(checked: 'true' | 'false') {

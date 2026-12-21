@@ -18,10 +18,13 @@ const { gitCalls, statusOut, mockStart, mockBaseSha, mockShoot, mockServe, mockP
 vi.mock('child_process', () => ({
   execFile: (
     _cmd: string,
-    args: string[],
+    rawArgs: string[],
     _opts: unknown,
     cb: (error: Error | null, out?: { stdout: string }) => void,
   ) => {
+    // On Windows git-exec puts the long-path setting in front of every git call.
+    const args =
+      rawArgs[0] === '-c' && rawArgs[1] === 'core.longpaths=true' ? rawArgs.slice(2) : rawArgs;
     gitCalls.push(args);
     const status = args.includes('status') ? (statusOut.shift() ?? '') : '';
     cb(null, { stdout: args[0] === 'rev-parse' ? 'head1\n' : status });
@@ -36,6 +39,10 @@ vi.mock('os', async (importOriginal) => {
   return { ...os, tmpdir: () => root };
 });
 vi.mock('./git.js', () => ({ getDiffBaseSha: mockBaseSha }));
+vi.mock('./sandboxed-worktrees.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./sandboxed-worktrees.js')>()),
+  sandboxedWorktreeOf: (dir: string) => (dir.startsWith('/docker') ? '/docker' : null),
+}));
 vi.mock('./task-screens-run.js', () => ({ startCapture: mockStart, killAllCaptures: vi.fn() }));
 vi.mock('./task-screens-serve.js', () => ({
   freePorts: mockPorts,
@@ -87,6 +94,15 @@ beforeEach(() => {
 });
 
 describe('captureTaskScreens', () => {
+  it('refuses a Docker task without running anything in its folder', async () => {
+    answerWith({ screens: [login] });
+    await expect(captureTaskScreens({ ...args, worktreePath: '/docker/wt' })).rejects.toThrow(
+      /not captured for a Docker task/,
+    );
+    expect(mockStart).not.toHaveBeenCalled();
+    expect(gitCalls).toEqual([]);
+  });
+
   it('serves both versions with the run’s environment, photographs them, then stops the servers', async () => {
     const capture = answerWith({ shots: [login] });
     const result = await captureTaskScreens(args);

@@ -12,12 +12,17 @@ import {
   restoreSubTaskPreambleInjection,
   type InjectedSubTaskPreamble,
 } from '../preamble.js';
-import { execAsync, execStdout, currentBranch } from './child-git.js';
+import { execStdout, currentBranch } from './child-git.js';
+import { exec } from '../../ipc/git-exec.js';
 import { buildTaskMcpConfig, buildTaskMcpLaunchArgs } from './mcp-config.js';
 import type { CoordinatorInternals } from './internals.js';
 import { INITIAL_PROMPT_READY_DELAY_MS } from './prompts.js';
 import { createTask as createBackendTask, deleteTask } from '../../ipc/tasks.js';
-import { projectMemoryInPrompts, projectWorktreeDirs } from '../../ipc/project-worktree.js';
+import {
+  projectBranchPrefix,
+  projectMemoryInPrompts,
+  projectWorktreeDirs,
+} from '../../ipc/project-worktree.js';
 import { memoryForFirstPrompt } from '../../projects/memory-service.js';
 import {
   getSkipPermissionsArgs,
@@ -184,7 +189,7 @@ async function createTaskUnchecked(
     if (!coordinatorState.worktreePath || !baseBranch)
       throw new Error('The parent snapshot is unavailable.');
     const [head, branch] = await Promise.all([
-      execAsync('git', ['rev-parse', 'HEAD'], { cwd: coordinatorState.worktreePath }),
+      exec('git', ['rev-parse', 'HEAD'], { cwd: coordinatorState.worktreePath }),
       currentBranch(coordinatorState.worktreePath),
     ]);
     if (execStdout(head).trim() !== opts.snapshotCommit || branch !== baseBranch) {
@@ -201,7 +206,7 @@ async function createTaskUnchecked(
     opts.name,
     root,
     symlinkDirs,
-    'task',
+    projectBranchPrefix(projId),
     baseBranch,
     startPoint,
     copyDirs,

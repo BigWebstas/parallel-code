@@ -5,7 +5,8 @@
  * Git holds the content; `.parallel/runs/` holds the run records. Proposals
  * change the canonical document only on acceptance; block edits are manual saves.
  */
-import { spawn, type ChildProcess } from 'child_process';
+import type { ChildProcess } from 'child_process';
+import { spawnTask } from '../task-cpu/controller.js';
 import { isUtf8 } from 'buffer';
 import fs from 'fs';
 import path from 'path';
@@ -27,10 +28,16 @@ import {
 import { pathsEqual } from '../ipc/worktree-node-modules.js';
 import { parseWorktreeList } from '../ipc/git-worktree.js';
 import { realpathOrResolve } from '../ipc/worktree-scripts.js';
+import { trackOwnedProcess } from '../ipc/process-owners.js';
 import { plainPatchArgs } from '../ipc/git-exec.js';
 import { mergeTrees } from '../ipc/git-merge-tree.js';
-import { git, gitCommit, gitOk } from './git.js';
-import { buildHeadlessLaunch, createHeadlessParser, isSafeAgentCommand } from './agents.js';
+import { git, gitCommit, gitOk, literalPathspec } from './git.js';
+import {
+  buildHeadlessLaunch,
+  createHeadlessParser,
+  dockerFolderLaunch,
+  isSafeAgentCommand,
+} from './agents.js';
 import { buildDocumentPrompt, parseDocumentRationale, type MergeCandidateInput } from './prompt.js';
 import { appendCandidateLog, ensureDocumentLogsExclude } from './logs.js';
 import { MAX_DOCUMENT_CANDIDATES, documentAgentSupport } from './shared.js';
@@ -619,7 +626,8 @@ export async function commitPendingEdits(projectRoot: string): Promise<string> {
  * staged instead of riding along in a commit this app attributes to itself.
  */
 async function commitPaths(projectRoot: string, message: string, paths: string[]): Promise<void> {
-  await gitCommit(projectRoot, ['-q', '--only', '-m', message, '--', ...paths]);
+  const pathspecs = paths.map(literalPathspec);
+  await gitCommit(projectRoot, ['-q', '--only', '-m', message, '--', ...pathspecs]);
 }
 
 /**
@@ -636,8 +644,8 @@ async function restorePaths(
 ): Promise<void> {
   for (const p of paths) {
     const ok = (await gitOk(projectRoot, ['cat-file', '-e', `${tree}:${p}`]))
-      ? await gitOk(projectRoot, ['checkout', '-q', tree, '--', p])
-      : await gitOk(projectRoot, ['rm', '-q', '-f', '--ignore-unmatch', '--', p]);
+      ? await gitOk(projectRoot, ['checkout', '-q', tree, '--', literalPathspec(p)])
+      : await gitOk(projectRoot, ['rm', '-q', '-f', '--ignore-unmatch', '--', literalPathspec(p)]);
     if (!ok) console.warn('[documents] could not restore after a failed integration:', p);
   }
 }
@@ -650,7 +658,9 @@ async function changedSince(
 ): Promise<string[]> {
   const changed: string[] = [];
   for (const p of paths) {
-    if (!(await gitOk(projectRoot, ['diff', '--cached', '--quiet', tree, '--', p])))
+    if (
+      !(await gitOk(projectRoot, ['diff', '--cached', '--quiet', tree, '--', literalPathspec(p)]))
+    )
       changed.push(p);
   }
   return changed;
@@ -659,7 +669,7 @@ async function changedSince(
 /** Unstages `paths` and leaves their files as they are. */
 async function unstage(projectRoot: string, paths: readonly string[]): Promise<void> {
   for (const p of paths) {
-    if (!(await gitOk(projectRoot, ['reset', '-q', '--', p])))
+    if (!(await gitOk(projectRoot, ['reset', '-q', '--', literalPathspec(p)])))
       console.warn('[documents] could not unstage after a failed integration:', p);
   }
 }
@@ -841,7 +851,7 @@ async function mergeInputs(
       ...plainPatchArgs(),
       `${sourceRun.baseSha}..${candidate.commitSha}`,
       '--',
-      sourceRun.documentPath,
+      literalPathspec(sourceRun.documentPath),
     ]);
     inputs.push({
       label: candidate.label,
@@ -930,6 +940,7 @@ async function finalizeCandidate(
     // HEAD, not the index, so unstage everything first.
     await git(worktreePath, ['reset', '-q']);
     const docPath = run.documentPath;
+    const docPathspec = literalPathspec(docPath);
     const changed = parseChangedPaths(
       await git(worktreePath, ['status', '--porcelain', '-z', '--untracked-files=all']),
     );
@@ -946,7 +957,7 @@ async function finalizeCandidate(
     }
     if (outOfScope.length > 0) candidate.outOfScopeFiles = outOfScope.slice(0, 50);
 
-    const docChanged = !(await gitOk(worktreePath, ['diff', '--quiet', 'HEAD', '--', docPath]));
+    const docChanged = !(await gitOk(worktreePath, ['diff', '--quiet', 'HEAD', '--', docPathspec]));
     const rationale = parseDocumentRationale(outcome.resultText);
     candidate.rationale = rationale;
 
@@ -964,7 +975,7 @@ async function finalizeCandidate(
       ...plainPatchArgs(),
       'HEAD',
       '--',
-      docPath,
+      docPathspec,
     ]);
     const strayHunks = countOutOfScopeHunks(diffU0, run.scope);
     if (strayHunks > 0) candidate.outOfScopeHunks = strayHunks;
@@ -983,8 +994,8 @@ async function finalizeCandidate(
         ['Base', run.baseSha],
       ]),
     ].join('\n');
-    await git(worktreePath, ['add', '--', docPath]);
-    await gitCommit(worktreePath, ['-q', '--only', '-m', body, '--', docPath]);
+    await git(worktreePath, ['add', '--', docPathspec]);
+    await gitCommit(worktreePath, ['-q', '--only', '-m', body, '--', docPathspec]);
     // -z, or git quotes a name with accents and it never equals docPath.
     const committed = (await git(worktreePath, ['show', '--format=', '--name-only', '-z', 'HEAD']))
       .split('\0')
@@ -1047,6 +1058,8 @@ function spawnCandidate(
   const active = activeRuns.get(run.id);
   if (!active) return;
 
+  const fileEnv = spec.envFile?.trim() ? loadEnvFile(spec.envFile) : {};
+  const { dockerFolder, env } = dockerFolderLaunch(projectRoot, buildPtySpawnEnv({}, fileEnv));
   const launch = buildHeadlessLaunch({
     agentId: spec.agentId,
     command: spec.command,
@@ -1055,19 +1068,21 @@ function spawnCandidate(
     newSessionId: randomUUID(),
     model: spec.model,
     effort: spec.effort,
+    dockerFolder,
   });
-  const fileEnv = spec.envFile?.trim() ? loadEnvFile(spec.envFile) : {};
-  const env = buildPtySpawnEnv({}, fileEnv);
   const parser = createHeadlessParser(spec.agentId);
 
   const target = resolveWindowsLaunch(launch.command, launch.args, env);
-  const proc = spawn(target.file, target.args, {
-    cwd: candidate.worktreePath,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    // Own process group, so cancelling reaches the CLI's children too.
-    detached: OWN_PROCESS_GROUP,
-  });
+  const proc = trackOwnedProcess(
+    spawnTask(target.file, target.args, {
+      cwd: candidate.worktreePath,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Own process group, so cancelling reaches the CLI's children too.
+      detached: OWN_PROCESS_GROUP,
+    }),
+    { kind: 'document-run', runId: run.id, documentPath: run.documentPath },
+  );
   proc.stdout?.setEncoding('utf8');
   proc.stderr?.setEncoding('utf8');
 
@@ -1297,7 +1312,7 @@ export async function dispatchDocumentRun(
             ...plainPatchArgs(),
             `${spec.sessionLastSha}..${baseSha}`,
             '--',
-            documentPath,
+            literalPathspec(documentPath),
           ]).catch(() => undefined);
         }
         const prompt = buildDocumentPrompt({
@@ -1513,14 +1528,15 @@ export async function acceptDocumentCandidate(
       // memory first keeps a change the user staged by hand from blocking it:
       // `git merge` refuses to start over any staged change at all.
       const merged = await mergeTrees(projectRoot, head ?? 'HEAD', candidate.commitSha);
+      const documentPathspec = literalPathspec(run.documentPath);
       const ok =
         merged.kind === 'unknown'
           ? // git before 2.38 cannot merge in memory.
             await gitOk(projectRoot, ['merge', '--squash', '-q', candidate.commitSha])
           : merged.kind === 'clean' &&
             // An edit landing meanwhile stays, as with the merge.
-            (await gitOk(projectRoot, ['diff', '--quiet', 'HEAD', '--', run.documentPath])) &&
-            (await gitOk(projectRoot, ['checkout', '-q', merged.tree, '--', run.documentPath]));
+            (await gitOk(projectRoot, ['diff', '--quiet', 'HEAD', '--', documentPathspec])) &&
+            (await gitOk(projectRoot, ['checkout', '-q', merged.tree, '--', documentPathspec]));
       if (!ok) {
         // A merge that refused to start touched nothing, so an edit landing
         // meanwhile stays; a conflicting one left the document half-merged.
@@ -1661,7 +1677,9 @@ export async function getDocumentHistory(
   wholeProject: boolean,
   limit = 200,
 ): Promise<DocumentHistoryEntry[]> {
-  const pathArgs = wholeProject ? ['--', '.', ':(exclude).parallel'] : ['--', documentPath];
+  const pathArgs = wholeProject
+    ? ['--', '.', ':(exclude).parallel']
+    : ['--', literalPathspec(documentPath)];
   let out = '';
   try {
     out = await git(projectRoot, [
@@ -1715,6 +1733,7 @@ export async function getDocumentDiff(
   to: string,
   documentPath: string,
 ): Promise<string> {
+  const pathspec = literalPathspec(documentPath);
   try {
     return await git(projectRoot, [
       'diff',
@@ -1722,7 +1741,7 @@ export async function getDocumentDiff(
       ...plainPatchArgs(),
       `${from}..${to}`,
       '--',
-      documentPath,
+      pathspec,
     ]);
   } catch {
     // `<sha>^` does not exist for a root commit; the whole file is its change.
@@ -1733,7 +1752,7 @@ export async function getDocumentDiff(
       ...plainPatchArgs(),
       `${EMPTY_TREE}..${to}`,
       '--',
-      documentPath,
+      pathspec,
     ]).catch(() => '');
   }
 }
@@ -1779,7 +1798,8 @@ export async function revertDocumentCommit(projectRoot: string, sha: string): Pr
       // Restore run records the reverted commit may have added or changed.
       await gitOk(projectRoot, ['checkout', '-q', 'HEAD', '--', '.parallel']);
       await gitOk(projectRoot, ['reset', '-q', '--', '.parallel']);
-      if (paths.length === 0) throw new Error('Nothing to revert outside run metadata.');
+      if (paths.length === 0)
+        throw new Error('This change only touched run records, so there is nothing to undo.');
       await commitPaths(projectRoot, `Revert "${subject}"\n\nParallel-Revert: ${sha}`, paths);
     } catch (err) {
       // Only what the revert changed: when git refused to start over a local
@@ -1791,7 +1811,7 @@ export async function revertDocumentCommit(projectRoot: string, sha: string): Pr
       await gitOk(projectRoot, ['update-ref', '-d', 'REVERT_HEAD']);
       const message = (await git(projectRoot, ['rev-parse', '--git-path', 'MERGE_MSG'])).trim();
       fs.rmSync(path.resolve(projectRoot, message), { force: true });
-      throw new Error(`Revert failed: ${errMessage(err)}`);
+      throw new Error(`Could not undo this change: ${errMessage(err)}`);
     }
     return (await git(projectRoot, ['rev-parse', 'HEAD'])).trim();
   });
@@ -1817,7 +1837,7 @@ export async function discardDocumentEdits(projectRoot: string): Promise<void> {
   });
 }
 
-/** Kill every running proposal process; used on app quit. */
-export function stopAllDocumentRuns(): void {
-  for (const runId of [...activeRuns.keys()]) void killRun(runId);
+/** Kill every running proposal process; used on app quit. Resolves once they settled. */
+export function stopAllDocumentRuns(): Promise<void> {
+  return Promise.all([...activeRuns.keys()].map((runId) => killRun(runId))).then(() => undefined);
 }

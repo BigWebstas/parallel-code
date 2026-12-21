@@ -1,7 +1,8 @@
 import type { BaseUpstreamDivergence } from './shared-types.js';
-import { appExecFile } from './git-exec.js';
+import { exec } from './git-exec.js';
+import { mergeWithoutStash } from './sandboxed-git-ops.js';
+import { sandboxedWorktreeOf } from './sandboxed-worktrees.js';
 
-const exec = appExecFile;
 const MAX_BUFFER = 8 * 1024 * 1024;
 const MAX_COMMITS = 10;
 
@@ -144,5 +145,8 @@ export async function fastForwardBaseToTaskStart(
     () => true,
     () => false,
   );
-  if (behind) await git(mergeRoot, ['merge', '--ff-only', start]);
+  if (!behind) return;
+  // git's merge stashes first where a Docker agent can write (see sandboxed-git-ops.ts).
+  if (sandboxedWorktreeOf(mergeRoot)) await mergeWithoutStash(mergeRoot, start, 'ff-only');
+  else await git(mergeRoot, ['merge', '--ff-only', start]);
 }

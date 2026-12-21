@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { abbreviateHomePath, pathBasename } from './path';
+import { abbreviateHomePath, folderName, joinFolderPath, pathBasename } from './path';
 
 describe('abbreviateHomePath', () => {
   it('shortens macOS home paths', () => {
@@ -32,4 +32,16 @@ describe('pathBasename', () => {
     expect(pathBasename('C:\\Git\\parallel-code')).toBe('parallel-code');
     expect(pathBasename('C:/Git/parallel-code/')).toBe('parallel-code');
   });
+});
+
+it('joins a folder and a relative file once', () => {
+  expect(joinFolderPath('/repo/docs/', 'spec.md')).toBe('/repo/docs/spec.md');
+  expect(joinFolderPath('C:\\notes\\', 'spec.md')).toBe('C:\\notes/spec.md');
+});
+
+it('names a project after the last folder of its path', () => {
+  expect(folderName('/notes/design/')).toBe('design');
+  expect(folderName('/')).toBe('/');
+  expect(folderName('C:\\Users\\me\\design\\')).toBe('design');
+  expect(folderName('\\\\server\\share\\notes')).toBe('notes');
 });

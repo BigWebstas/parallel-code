@@ -4,6 +4,9 @@ import { getTaskAttentionState, type TaskAttentionState } from './taskStatus';
 import { setActiveTask } from './navigation';
 import { fireAndForget } from '../lib/ipc';
 import { IPC } from '../../electron/ipc/channels';
+import { coordinatorFollows, kanbanAgentTaskId } from '../../electron/shared/project-page-agents';
+import { autoSends } from './project-chat-reports';
+import { projectChatRendered } from './project-chat-send';
 import type { Agent, Task } from './types';
 
 const DEBOUNCE_MS = 3_000;
@@ -20,8 +23,19 @@ export function shouldShowDesktopNotification(
   return type === 'needs_input';
 }
 
-type DesktopNotificationTask = Pick<Task, 'coordinatedBy' | 'agentIds' | 'shellAgentIds'>;
-type DesktopNotificationAgent = Pick<Agent, 'status'>;
+type DesktopNotificationTask = Pick<
+  Task,
+  | 'coordinatedBy'
+  | 'agentIds'
+  | 'shellAgentIds'
+  | 'projectId'
+  | 'createdByTaskId'
+  | 'handedToTaskId'
+  | 'closingStatus'
+  | 'delegationPaused'
+  | 'mainAgentView'
+>;
+type DesktopNotificationAgent = Pick<Agent, 'status' | 'chatState'>;
 
 function taskHasRunningAgent(
   task: DesktopNotificationTask,
@@ -42,6 +56,30 @@ export function hasRunningCoordinatedChild(
   );
 }
 
+/**
+ * Whether Project chat relays this task's events to the user: it follows the
+ * task, sends reports on its own, and its session is mounted, running and unpaused, so a
+ * report reaches it instead of waiting in its outbox.
+ */
+function projectChatRelays(
+  task: DesktopNotificationTask,
+  tasks: Readonly<Record<string, DesktopNotificationTask | undefined>>,
+  agents: Readonly<Record<string, DesktopNotificationAgent | undefined>>,
+): boolean {
+  const chatId = kanbanAgentTaskId(task.projectId);
+  // Project chat stops hearing of a task once it is being closed.
+  if (task.closingStatus || !coordinatorFollows(chatId, task)) return false;
+  if (!autoSends(task.projectId) || !projectChatRendered(task.projectId)) return false;
+  const chat = tasks[chatId];
+  const agentId = chat?.agentIds[0];
+  // A paused Project chat keeps reports in its outbox until the user resumes it.
+  const agent = agentId ? agents[agentId] : undefined;
+  if (!chat || chat.delegationPaused || agent?.status !== 'running') return false;
+  if (chat.mainAgentView !== 'chat') return true;
+  const state = agent.chatState;
+  return !!state && (state.status === 'working' || state.status === 'ready') && !state.error;
+}
+
 export function shouldShowDesktopNotificationForTask(
   type: NotificationType,
   taskId: string,
@@ -51,6 +89,8 @@ export function shouldShowDesktopNotificationForTask(
   const task = tasks[taskId];
   if (!task) return false;
   if (!shouldShowDesktopNotification(type, task.coordinatedBy)) return false;
+  // Project chat cannot answer a task's permission prompt, so input stays a ping.
+  if (type !== 'needs_input' && projectChatRelays(task, tasks, agents)) return false;
   return type !== 'ready' || !hasRunningCoordinatedChild(taskId, tasks, agents);
 }
 
@@ -141,7 +181,7 @@ export function startDesktopNotificationWatcher(windowFocused: Accessor<boolean>
         ready.length === 1
           ? `${taskName(taskIds[0])} is ready for review`
           : `${ready.length} tasks ready for review`;
-      fireAndForget(IPC.ShowNotification, { title: 'Task Ready', body, taskIds });
+      fireAndForget(IPC.ShowNotification, { title: 'Task ready', body, taskIds });
     }
 
     if (needsInput.length > 0) {
@@ -150,7 +190,7 @@ export function startDesktopNotificationWatcher(windowFocused: Accessor<boolean>
         needsInput.length === 1
           ? `${taskName(taskIds[0])} needs your input`
           : `${needsInput.length} tasks need your input`;
-      fireAndForget(IPC.ShowNotification, { title: 'Task Needs Input', body, taskIds });
+      fireAndForget(IPC.ShowNotification, { title: 'Task needs input', body, taskIds });
     }
 
     if (errored.length > 0) {
@@ -159,7 +199,7 @@ export function startDesktopNotificationWatcher(windowFocused: Accessor<boolean>
         errored.length === 1
           ? `${taskName(taskIds[0])} encountered an error`
           : `${errored.length} tasks encountered errors`;
-      fireAndForget(IPC.ShowNotification, { title: 'Task Error', body, taskIds });
+      fireAndForget(IPC.ShowNotification, { title: 'Task error', body, taskIds });
     }
   }
 

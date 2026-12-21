@@ -8,9 +8,8 @@ import {
   getUncommittedFileDiffs,
 } from './git.js';
 import type { ChangedFile, FileDiffResult, NestedRepo } from './shared-types.js';
-import { appExecFile } from './git-exec.js';
-
-const exec = appExecFile;
+import { exec } from './git-exec.js';
+import { sandboxedWorktreeOf } from './sandboxed-worktrees.js';
 
 /** Caps the git calls a panel refresh can trigger in a folder full of clones. */
 const MAX_NESTED_REPOS = 10;
@@ -38,6 +37,8 @@ export function findNestedRepos(worktreePath: string): Promise<NestedRepo[]> {
 }
 
 async function scanNestedRepos(worktreePath: string): Promise<NestedRepo[]> {
+  // A Docker agent could have made any repository in its worktree, git dir and all.
+  if (sandboxedWorktreeOf(worktreePath)) return [];
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(worktreePath, { withFileTypes: true });

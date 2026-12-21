@@ -1,5 +1,5 @@
 import type { Notify } from '../ipc/notify.js';
-import { vi } from 'vitest';
+import { afterEach, vi } from 'vitest';
 import type { AgentHookEventPayload } from '../agent-hooks/status.js';
 
 export type BackendTaskFixture = {
@@ -109,9 +109,35 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock('child_process', () => ({
-  execFile: mocks.mockExecFile,
-}));
+vi.mock('child_process', async () => {
+  const { promisify } = await import('util');
+  // On Windows git gets a leading long-path option that the mocks do not care about.
+  const strip = (args: unknown): unknown =>
+    Array.isArray(args) && args[0] === '-c' && args[1] === 'core.longpaths=true'
+      ? args.slice(2)
+      : args;
+  const execFile = (cmd: string, args: unknown, ...rest: unknown[]): unknown =>
+    mocks.mockExecFile(cmd, strip(args), ...rest);
+  // A test may give the mock its own custom promisification; honour it, else use the default.
+  Object.defineProperty(execFile, promisify.custom, {
+    value: (cmd: string, args: unknown, ...rest: unknown[]): unknown => {
+      const custom = (mocks.mockExecFile as unknown as Record<symbol, unknown>)[promisify.custom];
+      if (typeof custom === 'function') return custom(cmd, strip(args), ...rest);
+      return new Promise((resolve, reject) => {
+        mocks.mockExecFile(
+          cmd,
+          strip(args),
+          ...rest,
+          (error: Error | null, stdout: string, stderr: string) => {
+            if (error) reject(error);
+            else resolve({ stdout, stderr });
+          },
+        );
+      });
+    },
+  });
+  return { execFile };
+});
 
 vi.mock('fs', () => ({
   writeFileSync: mocks.mockWriteFileSync,
@@ -279,6 +305,8 @@ vi.mock('../ipc/channels.js', () => ({
 }));
 
 vi.mock('../log.js', () => ({
+  // The shared git runner traces each command.
+  debug: vi.fn(),
   info: mocks.mockLogInfo,
   warn: mocks.mockLogWarn,
 }));
@@ -421,9 +449,24 @@ export function resetCoordinatorMocks(): void {
 
 export async function setupCoordinatorHarness(options: CoordinatorHarnessOptions = {}) {
   resetCoordinatorMocks();
-  const { Coordinator } = await import('./coordinator.js');
-  const coordinator = new Coordinator();
+  const { Coordinator: RealCoordinator } = await import('./coordinator.js');
+  const coordinator = new RealCoordinator();
   registerDefaultCoordinator(coordinator, options);
+  // A test's coordinator outlives it: real-time prompt delivery timers and
+  // in-flight Enter writes fire later, under load inside a later test, and hit
+  // the shared writeToAgent mock. Disabling orchestration cancels both.
+  const live = new Set<InstanceType<typeof RealCoordinator>>();
+  const Coordinator = new Proxy(RealCoordinator, {
+    construct(target, args) {
+      const instance = Reflect.construct(target, args) as InstanceType<typeof RealCoordinator>;
+      live.add(instance);
+      return instance;
+    },
+  });
+  afterEach(() => {
+    for (const instance of live) instance.setOrchestrationEnabled(false);
+    live.clear();
+  });
   return {
     Coordinator,
     coordinator,

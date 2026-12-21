@@ -20,12 +20,18 @@ vi.mock('child_process', () => {
 import { execFile } from 'child_process';
 import { pickRepoRemotes, resolvePrCheckout } from './pr-checkout.js';
 
+/** On Windows git gets a leading long-path option that the mocks do not care about. */
+function stripLongPaths(args: string[]): string[] {
+  return args[0] === '-c' && args[1] === 'core.longpaths=true' ? args.slice(2) : args;
+}
+
 type Callback = (err: Error | null, stdout: string, stderr: string) => void;
 const mockExec = execFile as unknown as ReturnType<typeof vi.fn>;
 
 function stub(pr: Record<string, unknown>, fetchedSha: string, remotes = ''): string[][] {
   const calls: string[][] = [];
-  mockExec.mockImplementation((file: string, args: string[], _opts: unknown, cb: Callback) => {
+  mockExec.mockImplementation((file: string, rawArgs: string[], _opts: unknown, cb: Callback) => {
+    const args = stripLongPaths(rawArgs);
     calls.push([file, ...args]);
     if (file === 'gh') return cb(null, JSON.stringify(pr), '');
     if (args[0] === 'rev-parse') return cb(null, `${fetchedSha}\n`, '');

@@ -7,8 +7,10 @@ import {
   type ProcRow,
 } from './process-stats.js';
 import { debug as logDebug } from '../log.js';
+import { getOwnedProcessRoots } from './process-owners.js';
 import { getPtyProcessRoots } from './pty.js';
 import { readWindowsProcessTable } from './windows-process-table.js';
+import { getChatProcessRoots } from '../chat/sessions.js';
 import type { ResourceSnapshot } from './shared-types.js';
 
 // CPU deltas over a few milliseconds are tick-quantisation noise, so callers
@@ -55,7 +57,8 @@ async function takeSnapshot(): Promise<ResourceSnapshot> {
       rows,
       cpu,
       exitedCpu,
-      ptys: getPtyProcessRoots(),
+      ptys: [...getPtyProcessRoots(), ...getChatProcessRoots()],
+      owned: getOwnedProcessRoots(),
       appProcesses,
       mainPid: process.pid,
     }),
@@ -65,7 +68,10 @@ async function takeSnapshot(): Promise<ResourceSnapshot> {
   };
 }
 
-/** CPU and memory of every agent/shell PTY tree, the app itself, and its other subprocesses. */
+/**
+ * CPU and memory of every agent (terminal or chat) and shell tree, what the app
+ * runs for tasks and document runs, the app itself, and its other subprocesses.
+ */
 export function getResourceSnapshot(): Promise<ResourceSnapshot> {
   if (last && Date.now() - last.sampledAt < MIN_SAMPLE_GAP_MS) return Promise.resolve(last);
   inFlight ??= takeSnapshot()

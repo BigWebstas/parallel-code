@@ -314,7 +314,7 @@ export function isValidSpId(value: unknown): value is string {
 /**
  * The only link Parallel Code accepts: `parallelcode://new-task?spTaskId=<id>`.
  * It carries an opaque id and nothing else — the task's content is fetched
- * from Super Productivity, and the link only pre-fills the New Task panel —
+ * from Super Productivity, and the link only pre-fills the New task panel —
  * so a web page that fires it can at most open a form for the user's own task.
  */
 export function parseParallelCodeUrl(url: string): { action: 'new-task'; spTaskId: string } | null {
@@ -338,7 +338,7 @@ export function parseParallelCodeUrl(url: string): { action: 'new-task'; spTaskI
   return isValidSpId(spTaskId) ? { action: 'new-task', spTaskId } : null;
 }
 
-/** The New Task prompt for a task sent from Super Productivity. */
+/** The New task prompt for a task sent from Super Productivity. */
 export function buildPromptFromSpTask(
   task: Pick<SpTaskDetail, 'title' | 'notes' | 'issueUrl'>,
 ): string {

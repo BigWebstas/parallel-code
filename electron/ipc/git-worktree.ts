@@ -14,6 +14,7 @@ import {
 import { debug as logDebug, warn as logWarn } from '../log.js';
 import { deferWorktreeRemoval } from './deferred-worktree-removals.js';
 import { resolveGitCommonDirSync } from './git-refs.js';
+import { WORKTREES_FOLDER, forgetSandboxedWorktree } from './sandboxed-worktrees.js';
 import {
   appendGitInfoExcludeBlockAtPath,
   gitInfoExcludePath,
@@ -402,7 +403,7 @@ async function removeLockedWorktreeDir(worktreePath: string, rmError: unknown): 
 
 /** Where `createWorktree` puts the worktree for a branch. */
 export function worktreePathFor(repoRoot: string, branchName: string): string {
-  return path.join(repoRoot, '.worktrees', branchName);
+  return path.join(repoRoot, WORKTREES_FOLDER, branchName);
 }
 
 export async function createWorktree(
@@ -937,10 +938,12 @@ export function detectRepoGitPaths(
  * installed in the main checkout since the worktree was created, including
  * workspace packages' own installs. Only acts on
  * a `node_modules` this app manages (`isManagedNodeModules`) — the main
- * checkout's real install, a worktree-local `npm ci`, and a foreign symlink
- * are all left untouched. The ownership check also backstops the main-repo
- * path guard: a real install has no entry links into itself, so it can never
- * be classified as managed.
+ * checkout's real install, a worktree's own install (`npm ci`, or even a
+ * `pnpm add` that leaves other links in place), and a foreign symlink are all
+ * left untouched. The ownership check also backstops the main-repo
+ * path guard: a real install has no entry links into itself, and one without
+ * them only counts as managed when it holds no packages, so a refresh has
+ * nothing to change in it.
  *
  * Pass `repoRoot` when the caller already resolved it (null meaning "not a
  * repo") to avoid a redundant `git rev-parse` subprocess.
@@ -1121,6 +1124,7 @@ export async function removeWorktree(
     }
     nodeModulesLastSync.delete(path.join(worktreePath, 'node_modules'));
   }
+  forgetSandboxedWorktree(worktreePath);
 
   // Prune stale worktree entries
   try {

@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { format } from 'prettier';
 import { describe, expect, it } from 'vitest';
-import type { ChatRequest } from '../shared/agent-chat-types.js';
+import type { ChatModel, ChatRequest } from '../shared/agent-chat-types.js';
 import type { RemoteAgent, RemoteTaskPr, ServerMessage } from './protocol.js';
 
 const SAMPLES_PATH = join(
@@ -47,6 +47,16 @@ const agent: Required<RemoteAgent> = {
   waiting: 2,
 };
 
+const model: Required<ChatModel> = {
+  model: 'claude-opus-5-5',
+  displayName: 'Opus 5.5',
+  defaultReasoningEffort: 'medium',
+  supportedReasoningEfforts: [
+    { reasoningEffort: 'medium', description: 'Balanced' },
+    { reasoningEffort: 'high', description: 'Thinks longer' },
+  ],
+};
+
 const approval: Required<ChatRequest> = {
   id: 7,
   since: 1_700_000_000_000,
@@ -54,6 +64,7 @@ const approval: Required<ChatRequest> = {
   text: 'Run npm test',
   action: 'Run command',
   details: 'Bash {"command":"npm test"}',
+  diffs: [{ path: 'src/app.ts', diff: '-a\n+b', added: 1, removed: 1 }],
   questions: [
     {
       id: 'q1',
@@ -66,6 +77,7 @@ const approval: Required<ChatRequest> = {
   defaultToNo: true,
   canAlwaysAllow: true,
   alwaysAllowNote: 'Writes .claude/settings.json',
+  callId: 'i2',
 };
 
 // Keyed by message type, so a new server message fails typechecking until it has a sample.
@@ -93,6 +105,8 @@ const samples: { [K in ServerMessage['type']]: Extract<ServerMessage, { type: K 
     state: {
       status: 'working',
       model: 'claude-opus-5-5',
+      reasoningEffort: 'high',
+      models: [model],
       items: [
         { id: 'i1', kind: 'user', text: 'Run the tests' },
         {
