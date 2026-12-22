@@ -7,8 +7,6 @@ import kotlin.math.roundToInt
 // Mirrors AgentChatState in electron/shared/agent-chat-types.ts and helpers in
 // electron/shared/chat-messages.ts.
 
-data class ChatDiff(val path: String, val diff: String, val added: Int, val removed: Int)
-
 data class ChatActivity(
     val type: String,
     val label: String,
