@@ -113,8 +113,7 @@ it('never heads a merge that stopped for another reason as ready', () => {
 
 it('shows a failed merge as an alert, and a merge GitHub only queued as plain status', () => {
   ask();
-  const failure =
-    'Working tree has uncommitted changes. Please commit or stash them before merging.';
+  const failure = 'Commit failed: the pre-commit hook rejected it.';
   setFinishRuntime('t1', { note: failure, failed: true });
   const alert = document.querySelector('[role="alert"]');
   expect(alert?.textContent).toContain(failure);
@@ -122,6 +121,50 @@ it('shows a failed merge as an alert, and a merge GitHub only queued as plain st
   setFinishRuntime('t1', { note: 'GitHub accepted the merge but has not merged it yet.' });
   expect(document.querySelector('[role="alert"]')).toBeNull();
   expect(document.querySelector('.finish-request-failure')).toBeNull();
+});
+
+it('offers to set aside edits in the main checkout the merge does not touch', () => {
+  ask();
+  const target = { path: '/repo', files: ['notes.txt'], overlap: [] };
+  setFinishRuntime('t1', { note: 'why', failed: true, target });
+  expect(button('Merge')).toBeUndefined();
+  button('Set aside and merge')?.click();
+  expect(mocks.mergeFinishRequest.mock.calls).toEqual([['t1', { setAside: true }]]);
+});
+
+it.each([
+  ['the merge touches them', { overlap: ['a.ts'] }],
+  ['a Docker agent can write there', { overlap: [], blocked: 'docker' as const }],
+])('offers the folder and another try, never to set edits aside, when %s', (_why, over) => {
+  const invoke = vi.fn(async () => undefined);
+  Object.assign(window, { electron: { ipcRenderer: { invoke } } });
+  setStore('editorCommand', '');
+  ask();
+  setFinishRuntime('t1', {
+    note: 'why',
+    failed: true,
+    target: { path: '/repo', files: ['a.ts'], ...over },
+  });
+  expect(button('Set aside and merge')).toBeUndefined();
+  button('Open folder')?.click();
+  expect(invoke).toHaveBeenCalledWith(IPC.ShellReveal, { filePath: '/repo' });
+  button('Try again')?.click();
+  expect(mocks.mergeFinishRequest.mock.calls).toEqual([['t1']]);
+  // The buttons stay where they are while it tries.
+  const target = { path: '/repo', files: ['a.ts'], ...over };
+  setFinishRuntime('t1', { merging: true, target });
+  expect(button('Merging…')?.disabled).toBe(true);
+  expect(button('Open folder')).toBeDefined();
+});
+
+it('drops the offer to set edits aside once the request needs something else', () => {
+  ask();
+  const target = { path: '/repo', files: ['notes.txt'], overlap: [] };
+  setFinishRuntime('t1', { note: 'why', failed: true, target });
+  // A pull request opened since: the merge goes through it, not the main checkout.
+  setStore('tasks', 't1', 'prUrl', 'https://github.com/o/r/pull/7');
+  expect(button('Set aside and merge')).toBeUndefined();
+  expect(button('Open folder')).toBeUndefined();
 });
 
 it('heads a request verify has not passed as a decision, and says what Finish offers', () => {
@@ -172,10 +215,16 @@ it('shows that verify is at work and since when, until it ends', () => {
   ask({ userApproved: true });
   expect(spinner()).not.toBeNull();
   const heading = () => document.querySelector('.task-suggestion-label')?.textContent;
-  expect(heading()).toBe('Waiting to merge · verify started 3m ago');
+  const status = () => document.querySelector('[role="status"]')?.textContent;
+  expect(heading()).toBe('Waiting to merge');
+  // The age stays out of the announced status, which would repeat itself every minute.
+  expect(status()).toBe('Verify running · merges by itself once ready, as you asked');
+  const age = () => document.querySelector('.finish-request-age')?.textContent;
+  expect(age()).toBe(' · started 3m ago');
   setStore('tasks', 't1', 'verificationRun', 'status', 'passed');
   expect(spinner()).toBeNull();
   expect(heading()).toBe('Ready to merge');
+  expect(age()).toBeUndefined();
 });
 
 it('shows a queued verify as queued until it starts, and merges no sooner than a running one', () => {
@@ -199,8 +248,8 @@ it('shows a queued verify as queued until it starts, and merges no sooner than a
   expect(button('Merge when ready')).toBeDefined();
   setStore('tasks', 't1', 'verificationRun', 'queued', undefined);
   expect(status()).toBe('Verify running');
+  expect(document.querySelector('.finish-request-age')).not.toBeNull();
   expect(spinner()).not.toBeNull();
-  expect(heading()).toContain('verify started');
   expect(button('Merge when ready')).toBeDefined();
 });
 
@@ -241,7 +290,7 @@ it('merges once after a card click and a repeated local finish request during ve
     await requestFinish('t1', {});
     expect(mocks.mergeFinishRequest).not.toHaveBeenCalled();
     setStore('tasks', 't1', 'verificationRun', 'status', 'passed');
-    expect(mocks.mergeFinishRequest.mock.calls).toEqual([['t1', true]]);
+    expect(mocks.mergeFinishRequest.mock.calls).toEqual([['t1', { unattended: true }]]);
   } finally {
     stop();
     vi.restoreAllMocks();
@@ -492,6 +541,39 @@ it('asks the agent to merge the base into a pushed PR branch, never to rebase it
   expect(prompt).toContain('merge it into this branch');
   expect(prompt).not.toContain('Rebase');
   expect(prompt).toContain('request_finish');
+});
+
+const REBASE =
+  'Merge stopped on conflicts in a.ts; nothing was merged. Rebase this branch on main, resolve the conflicts, run the checks, and commit.';
+const KEEP_TIMES =
+  'Rebase with `git rebase --merge --committer-date-is-author-date main`, which keeps the commit times.';
+const AGAIN = 'Then call request_finish again.';
+it.each([
+  ['setting off', false, null, 1, `${REBASE} ${AGAIN}`],
+  ['setting on', true, null, 1, `${REBASE} ${KEEP_TIMES} ${AGAIN}`],
+  ['setting on, git too old', true, 'Needs Git 2.29.2 or later', 1, `${REBASE} ${AGAIN}`],
+  // As when the note came from a pull request that was closed since.
+  ['setting on, base not moved', true, null, 0, `${REBASE} ${AGAIN}`],
+])('asks the agent to keep commit times: %s', async (_name, keep, unsupported, ahead, prompt) => {
+  const invoke = vi.spyOn(ipc, 'invoke').mockImplementation((async (channel: string) => {
+    if (channel === IPC.CheckKeepCommitTimes) return unsupported;
+    if (channel === IPC.CheckMergeStatus)
+      return { main_ahead_count: ahead, conflicting_files: [], base_branch: 'main' };
+    return undefined;
+  }) as typeof ipc.invoke);
+  setStore('keepCommitTimes', keep);
+  onTestFinished(() => {
+    invoke.mockRestore();
+    setStore('keepCommitTimes', false);
+  });
+  ask();
+  setFinishRuntime('t1', {
+    note: 'Merge stopped on conflicts in a.ts; nothing was merged.',
+    conflicts: true,
+  });
+  button('Ask Codex to fix')?.click();
+  await vi.waitFor(() => expect(mocks.sendPrompt).toHaveBeenCalledTimes(1));
+  expect(mocks.sendPrompt).toHaveBeenCalledWith('t1', 'a1', prompt);
 });
 
 it('drops the ask once the agent’s new commit turns the request stale', () => {
