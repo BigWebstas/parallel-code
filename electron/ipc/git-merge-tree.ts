@@ -34,6 +34,8 @@ function failureReason(err: unknown): string {
   if (typeof err !== 'object' || err === null) return String(err);
   const { code, stderr } = err as { code?: unknown; stderr?: unknown };
   const first = typeof stderr === 'string' ? stderr.trim().split('\n')[0] : '';
+  // Git before 2.38 has only the three-tree merge-tree, so it prints its usage.
+  if (first.startsWith('usage: git merge-tree <base-tree>')) return 'this needs Git 2.38 or later';
   if (first) return first;
   if (code === 'ENOENT') return 'git was not found';
   if (typeof code === 'number') return `git exited with code ${code}`;
@@ -58,8 +60,7 @@ export async function resolveCommit(cwd: string, ref: string): Promise<string | 
 /**
  * Merges two commits in memory. Both are resolved to commit ids first, so a
  * missing ref reads as "unknown" with its name rather than as git's usage
- * error. Exit code 1 with a parsable tree means conflicts; any other failure,
- * including git older than 2.38 without `--write-tree`, means "unknown".
+ * error. See `mergeCommits`.
  */
 export async function mergeTrees(
   cwd: string,
@@ -72,7 +73,22 @@ export async function mergeTrees(
   ]);
   if (!oursId) return { kind: 'unknown', reason: `${ours} is not a commit` };
   if (!theirsId) return { kind: 'unknown', reason: `${theirs} is not a commit` };
+  return mergeCommits(cwd, oursId, theirsId);
+}
 
+/**
+ * Merges two commits, given by id, in memory. Exit code 1 with a parsable
+ * tree means conflicts; any other failure, including git older than 2.38
+ * without `--write-tree`, means "unknown".
+ */
+export async function mergeCommits(
+  cwd: string,
+  oursId: string,
+  theirsId: string,
+): Promise<MergeTreeResult> {
+  for (const id of [oursId, theirsId]) {
+    if (!OID.test(id)) return { kind: 'unknown', reason: `${id} is not a commit id` };
+  }
   const args = ['merge-tree', '--write-tree', '--name-only', '-z', oursId, theirsId];
   try {
     const { stdout } = await exec('git', args, { cwd, env: GIT_ENV, maxBuffer: MAX_OUTPUT });

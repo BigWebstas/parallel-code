@@ -15,8 +15,10 @@ import { completionReportSchema, toolOutputSchemas } from './tool-output-schemas
 import { CLOSE_SUGGESTION_REASON_MAX } from '../shared/close-suggestion.js';
 import {
   DOCUMENT_AGENT_TASK_PREFIX,
+  isKanbanAgentTaskId,
   isProjectPageAgentTaskId,
 } from '../shared/project-page-agents.js';
+import { DECISION_FLAG_LIMITS } from '../shared/project-chat-decision.js';
 import { TASK_SUGGESTION_LIMITS } from '../shared/task-suggestion.js';
 import { VISUALIZATION_LIMITS } from '../shared/visualization.js';
 import { MEMORY_KINDS, MEMORY_LIMITS } from '../shared/memory.js';
@@ -60,6 +62,9 @@ export const TASK_SUGGESTION_INSTRUCTIONS =
 /** Without this, agents wait to be asked to merge, then try git in the main checkout, which their sandbox may refuse. */
 export const FINISH_REQUEST_INSTRUCTIONS =
   'When this task is done (committed, checks passing, pushed if it has a pull request), call request_finish so the user sees a Finish card; call it again after any later commit. Do not run git in the main checkout to merge: Parallel Code merges for you once the user clicks Merge.';
+
+export const DECISION_FLAG_INSTRUCTIONS =
+  'Whenever you end a turn waiting on the user’s choice, ask in your reply and call flag_decision with the question in one short line. Include suggested answers when the choices are clear.';
 
 /**
  * Without this, "list them in Parallel Code" matches the canvas guidance and the
@@ -537,6 +542,30 @@ export const FINISH_REQUEST_TOOLS: ToolDef[] = [
   },
 ];
 
+/** Project chat's own; it flags itself, as a prompt that waits would. */
+export const DECISION_FLAG_TOOLS: ToolDef[] = [
+  {
+    name: 'flag_decision',
+    description:
+      'Mark yourself as waiting for the user’s decision: Parallel Code shows a Needs you card for this Project chat on the Board and lists it as needing input on the phone. ' +
+      'Call it whenever you end a turn on a question or a choice only the user can make, then end your turn; ask the question in your reply as well. ' +
+      `question is that decision in one short line, at most ${DECISION_FLAG_LIMITS.questionLength} characters. ` +
+      'Optional answers are short alternatives the user may put in their draft. Never offer approvals or commands. The flag clears on the next turn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', maxLength: DECISION_FLAG_LIMITS.questionLength },
+        answers: {
+          type: 'array',
+          maxItems: DECISION_FLAG_LIMITS.answers,
+          items: { type: 'string', maxLength: DECISION_FLAG_LIMITS.answerLength },
+        },
+      },
+      required: ['question'],
+    },
+  },
+];
+
 /**
  * Children land through land_self or their parent, and page, document and coordinator
  * agents have no branch of their own. Without capabilities only a plain task's canvas
@@ -557,7 +586,7 @@ export const MEMORY_TOOLS: ToolDef[] = [
   {
     name: 'memory_read',
     description:
-      "Read the project's memory: decisions, constraints and facts the user accepted from earlier tasks. New tasks get them in their first prompt, in full or, once the memory is large, as one line per note with its id; pass those ids in ids to get the full text of the notes you need. Without ids, every note is returned; read them before proposing, so you do not repeat one. Entries whose cited files left the base branch are withheld; a note marks entries whose cited code changed since.",
+      "Read the project's memory: the accepted project brief (goals, standing constraints and open decisions), decisions and facts. New tasks get them in their first prompt, in full or, once the memory is large, as one line per note with its id; pass those ids in ids to get the full text of the notes you need. Without ids, every note is returned; read them before proposing, so you do not repeat one. Entries whose cited files left the base branch are withheld; a note marks entries whose cited code changed since.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -572,7 +601,7 @@ export const MEMORY_TOOLS: ToolDef[] = [
   {
     name: 'memory_propose',
     description:
-      'Propose one durable fact for the project memory, for tasks that come later: a decision and why it was made, a constraint that is not obvious from the code, or a fact that took effort to find. Not progress notes, to-dos or anything already in the code, its comments or the guidance files. ' +
+      'Propose one project brief entry (goal, constraint for a standing instruction, open-decision for an unresolved choice), a decision and its rationale, or a hard-won fact. Read memory first. Use supersedes for a changed goal or rule, or when a decision resolves an open-decision. Skip progress, to-dos and existing guidance. ' +
       'The user reviews each proposal in the app; nothing reaches other tasks until they accept it. ' +
       `text is one paragraph of at most ${MEMORY_LIMITS.text} characters that stands alone; summary is one line of at most ${MEMORY_LIMITS.summary} characters (optional). citations are at most ${MEMORY_LIMITS.citations} repository-relative paths it is about, so the app can tell when that code changes. supersedes names ids of entries from memory_read it replaces. ` +
       `At most ${MEMORY_LIMITS.pendingPerTask} proposals per task wait at a time.`,
@@ -936,14 +965,17 @@ const ARCHIVE_TOOL: ToolDef = {
   },
 };
 
+/** Independent tasks may start in another of the user's projects, after the user allows it. */
+const CROSS_PROJECT_HINT =
+  "To start an independent task in another of the user's Parallel Code projects, pass project: its name. The user confirms in a dialog the call waits for, or on a proposal card while confirming tasks first; if the user denies, do not retry. An unknown name fails with the list of project names. Omit project for your own project; card applies only to your own project.";
+
 const SUPERVISION_TOOLS: ToolDef[] = COORDINATOR_TOOLS.filter(
   (tool) => !['merge_task', 'close_task'].includes(tool.name),
 ).map((tool) => {
   if (tool.name === 'create_task')
     return {
       ...tool,
-      description:
-        'Create a visible Parallel Code task with its own Git worktree and agent terminal. Use this for requests to create a Parallel Code task or PC task, not native sub-agent tools. Choose relation: "child" only when the task is part of your assignment and you will wait for, review or build on its result; "independent" for a separate deliverable the user asked for and reviews on its own, which you will not wait for (for example when the user asks for separate tasks). For work you noticed yourself, such as an unrelated bug, use suggest_task instead so the user previews it before anything starts. An independent task is a top-level task on the main branch: it is not listed in list_tasks, sends you no signal_done, and outlives you; the result reports only its taskId. The rest applies to children. Children branch from the main branch and their results merge into main, not into your branch; merge main into your branch when you need a landed result. Children inherit neither conversation nor your edits. Include required context in prompt. Use requestId for identical retries. Set baseOnParent:true only when the child must build on your own commits; it then branches from your committed snapshot and lands on your branch. With baseOnParent, supply expectedBranch and expectedHeadSha after inspecting your Git state; if dirty, explicitly choose useLastCommit:true to omit dirty edits. This never authorizes committing. The result reports integrationPolicy: review requires user approval; automatic permits the child to verify and self-land via land_self. The policy comes from this task’s user-selected automation options; do not override it in the child prompt.',
+      description: `Create a visible Parallel Code task with its own Git worktree and agent terminal. Use this for requests to create a Parallel Code task or PC task, not native sub-agent tools. Choose relation: "child" only when the task is part of your assignment and you will wait for, review or build on its result; "independent" for a separate deliverable the user asked for and reviews on its own, which you will not wait for (for example when the user asks for separate tasks). For work you noticed yourself, such as an unrelated bug, use suggest_task instead so the user previews it before anything starts. An independent task is a top-level task on the main branch: it is not listed in list_tasks, sends you no signal_done, and outlives you; the result reports only its taskId. ${CROSS_PROJECT_HINT} The rest applies to children. Children branch from the main branch and their results merge into main, not into your branch; merge main into your branch when you need a landed result. Children inherit neither conversation nor your edits. Include required context in prompt. Use requestId for identical retries. Set baseOnParent:true only when the child must build on your own commits; it then branches from your committed snapshot and lands on your branch. With baseOnParent, supply expectedBranch and expectedHeadSha after inspecting your Git state; if dirty, explicitly choose useLastCommit:true to omit dirty edits. This never authorizes committing. The result reports integrationPolicy: review requires user approval; automatic permits the child to verify and self-land via land_self. The policy comes from this task’s user-selected automation options; do not override it in the child prompt.`,
       inputSchema: {
         type: 'object' as const,
         properties: {
@@ -951,6 +983,7 @@ const SUPERVISION_TOOLS: ToolDef[] = COORDINATOR_TOOLS.filter(
           prompt: { type: 'string' },
           relation: { type: 'string', enum: ['child', 'independent'] },
           requestId: { type: 'string' },
+          project: { type: 'string' },
           expectedBranch: { type: 'string' },
           expectedHeadSha: { type: 'string' },
           useLastCommit: { type: 'boolean', default: false },
@@ -1005,11 +1038,12 @@ const ORDINARY_TOOLS: ToolDef[] = [
   IMPORT_WORKTREE_TOOL,
 ];
 
+const PAGE_TASK_DESCRIPTION = `Create a visible top-level Parallel Code task in its own worktree from the main branch. Include the context it needs in prompt because it inherits no conversation. Use requestId for identical retries. ${CROSS_PROJECT_HINT}`;
+
 /** A page agent works in the checkout, so it may only start tasks the user reviews on their own. */
 const PAGE_CREATE_TASK_TOOL: ToolDef = {
   name: 'create_task',
-  description:
-    'Create a visible top-level Parallel Code task with its own Git worktree and agent terminal, branched from the main branch. Use this for requests to create a Parallel Code task or PC task, not native sub-agent tools. The task is independent: the user reviews it on its own, and you neither supervise nor merge it. It inherits no conversation, so include the required context (such as the issue link and what to do) in prompt. Use requestId for identical retries. The result reports only its taskId.',
+  description: `${PAGE_TASK_DESCRIPTION} The user reviews it independently. You neither supervise nor merge it. The result reports only its taskId.`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -1017,6 +1051,7 @@ const PAGE_CREATE_TASK_TOOL: ToolDef = {
       prompt: { type: 'string' },
       relation: { type: 'string', enum: ['independent'] },
       requestId: { type: 'string' },
+      project: { type: 'string' },
     },
     required: ['name', 'prompt', 'relation', 'requestId'],
   },
@@ -1024,10 +1059,9 @@ const PAGE_CREATE_TASK_TOOL: ToolDef = {
 /** Only Project chat's tasks can wait for the user's confirmation, or start from a plan card. */
 const PROJECT_CHAT_CREATE_TASK_TOOL: ToolDef = {
   ...PAGE_CREATE_TASK_TOOL,
-  description: PAGE_CREATE_TASK_TOOL.description.replace(
-    'The result reports only its taskId.',
-    'Pass card, the exact title of a card on KANBAN.md, to start the task from that card: it is linked to the card, and the board moves the card to In progress. The result reports its taskId, or, while the user confirms tasks before they start, status awaiting_approval and a proposalId: then nothing starts until the user starts it, so do not create it again or do its work yourself. Keep names to 80 characters.',
-  ),
+  description:
+    PAGE_TASK_DESCRIPTION +
+    ' Check list_created_tasks first. Follow up on existing work with send_agent_prompt. The user reviews and merges. Pass card, the exact title of a card on KANBAN.md, to start the task from that card: it is linked to the card, and the board moves the card to In progress. The result reports its taskId, or, while the user confirms tasks before they start, status awaiting_approval and a proposalId: then nothing starts until the user starts it, so do not create it again or do its work yourself. Keep names to 80 characters.',
   inputSchema: {
     ...PAGE_CREATE_TASK_TOOL.inputSchema,
     properties: { ...PAGE_CREATE_TASK_TOOL.inputSchema.properties, card: { type: 'string' } },
@@ -1038,7 +1072,7 @@ const PROJECT_CHAT_CREATE_TASK_TOOL: ToolDef = {
 const LIST_CREATED_TASKS_TOOL: ToolDef = {
   name: 'list_created_tasks',
   description:
-    "List the open tasks you follow, from the app's current state: those you created with create_task (createdBy project-chat) and those the user handed to you (createdBy user). For each: name, Board lane, state (working, needs_user or idle), pull request link, whether a Finish request waits for the user, whether the user paused messages to it, and the agentId and sessionInstanceId that get_agent_output and send_agent_prompt need. Proposals the user has not started yet come last, with proposalId, name and state awaiting_approval. Call it when you need status; it is cheap but not a wait.",
+    "List the open tasks you follow, from the app's current state: those you created with create_task (createdBy project-chat) and those the user handed to you (createdBy user). For each: name, Board lane, state (working, needs_user or idle), pull request link, whether a Finish request waits for the user, whether the user paused messages to it, and the agentId and sessionInstanceId that get_agent_output and send_agent_prompt need. Proposals the user has not started yet come last, with proposalId, name, state awaiting_approval and, for another project, project. Call it when you need status; it is cheap but not a wait.",
   inputSchema: { type: 'object', properties: {} },
 };
 
@@ -1062,10 +1096,11 @@ export function sessionInstructions(capabilities: SessionCapabilities): string {
           : 'This launch cannot create Parallel Code tasks. Enable orchestration in Settings > Agents, then restart and resume the session. You may supervise existing children. ') +
         'Follow each child’s returned integrationPolicy. Review-policy children commit and call signal_done for user approval. Automatic-policy children commit, verify, and call land_self to merge and clean up through Parallel Code. Never directly merge or delete child worktrees. Use list_tasks and bounded wait_for_signal_done for progress; self-landed children leave the active list, so reconcile status and app completion summaries rather than expecting signal_done from them. Empty child lists end waiting. After timeout check status once and wait again while work remains; without a blocking wait leave at least 10 seconds between unchanged status checks. Idle and consumed completion events are not integration. Do not resend original assignments. If a wait lists stalled children, tell the user at once.'
       : capabilities.profile === 'page'
-        ? "Use create_task with relation 'independent' to create Parallel Code tasks, for example one per issue. Each starts from the main branch in its own worktree and inherits neither your conversation nor the checkout, so include the context it needs in its prompt. " +
-          (capabilities.peers
-            ? 'You coordinate this project: list_created_tasks shows the tasks you created or the user handed you, and the session IDs to reach them; get_agent_output reads one and send_agent_prompt asks it something. You reach no other tasks, and you cannot merge or close tasks; the user reviews and finishes them. Keep no state of your own: read status, memory and KANBAN.md when you need them.'
-            : 'You cannot supervise, message or merge the tasks you create; the user reviews them.')
+        ? capabilities.peers
+          ? 'You are Project chat. Answer quick questions here. Never change code in this session. Edit only KANBAN.md. Your tasks read code and diffs and handle reviews and /cf. Only the user merges or closes. ' +
+            "Before routing work, check list_created_tasks for overlap with tasks you follow and pending proposals. Read get_agent_output if unsure. Reuse a matching task via send_agent_prompt. Never duplicate a proposal. Group related requests, split independent ones. For new work use create_task with relation 'independent' and full context. " +
+            'Read memory_read for the current brief. Propose changed goals, standing rules and open decisions via memory_propose. Use consult, if listed, for large goals, overlap, repeated failure, architecture, merge order or when told to think hard. In 1–3 sentences name tasks proposed, started or updated and any decision needed. Skip tool logs.'
+          : "Use create_task with relation 'independent' to create Parallel Code tasks, for example one per issue. Each starts from the main branch in its own worktree and inherits neither your conversation nor the checkout, so include the context it needs in its prompt. You cannot supervise, message or merge the tasks you create; the user reviews them."
         : capabilities.profile === 'child-review'
           ? 'Commit and verify your assigned work, then call signal_done. Your result requires user review before merging; do not call land_self. This is a child task and cannot create further Parallel Code tasks; direct creation requests to a top-level task.'
           : 'Commit and verify your assigned work before land_self. Use signal_done when manual review is needed. This is a child task and cannot create further Parallel Code tasks; direct creation requests to a top-level task.';
@@ -1082,6 +1117,7 @@ export function sessionInstructions(capabilities: SessionCapabilities): string {
  * (observed in 2.1.x; later versions deliver more), so role guidance must not trail the
  * generic app and canvas text (the canvas text is also sent with chat prompts that mention
  * a canvas). The confidence line already falls past 2048 for a top-level task with peers.
+ * Current versions cut at 4096, which the long canvas text crosses, so it goes last.
  */
 export function serverInstructions(options: {
   taskId: string;
@@ -1094,13 +1130,16 @@ export function serverInstructions(options: {
     ...(isGitHubAgentTaskId(taskId) ? [GITHUB_AGENT_INSTRUCTIONS] : []),
     ...(sessionCapabilities ? [sessionInstructions(sessionCapabilities)] : []),
     APP_TASK_INSTRUCTIONS,
-    ...(hasCanvasTools(taskId, coordinatorId, canvasOnly)
-      ? [CONFIDENCE_INSTRUCTIONS, CANVAS_INSTRUCTIONS]
-      : []),
+    // After the role and app text, which fill the old 2048-character cut; the tool's own
+    // description says the same, so a client that cuts there still learns it.
+    ...(isKanbanAgentTaskId(taskId) ? [DECISION_FLAG_INSTRUCTIONS] : []),
+    ...(hasCanvasTools(taskId, coordinatorId, canvasOnly) ? [CONFIDENCE_INSTRUCTIONS] : []),
     ...(hasTaskSuggestionTools(taskId) ? [TASK_SUGGESTION_INSTRUCTIONS] : []),
     ...(hasFinishRequestTool(taskId, canvasOnly, sessionCapabilities)
       ? [FINISH_REQUEST_INSTRUCTIONS]
       : []),
+    // Last: chat prompts naming a canvas carry this text again, so losing its tail costs least.
+    ...(hasCanvasTools(taskId, coordinatorId, canvasOnly) ? [CANVAS_INSTRUCTIONS] : []),
   ].join('\n\n');
 }
 
@@ -1142,6 +1181,7 @@ export function selectTools(
     // works with orchestration off.
     ...(hasFinishRequestTool(taskId, canvasOnly, capabilities) ? FINISH_REQUEST_TOOLS : []),
     ...(hasMemoryTools(taskId) ? [...MEMORY_TOOLS, ...LIBRARY_TOOLS] : []),
+    ...(isKanbanAgentTaskId(taskId) ? DECISION_FLAG_TOOLS : []),
   ];
   if (capabilities) {
     const taskTools =

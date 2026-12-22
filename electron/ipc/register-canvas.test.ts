@@ -115,6 +115,8 @@ it('gives chat a separate canvas token and config and removes both on close', as
       'task',
       expect.not.stringMatching(/^terminal-agent$/),
       expect.any(Function),
+      // A task without delegation keeps the canvas-only tools in Chat, as in its terminal.
+      undefined,
     );
     expect(resource?.args[0]).toBe('--mcp-config');
     const configPath = resource?.args[1] ?? '';
@@ -505,6 +507,7 @@ it('ends phone access but keeps the canvas transport on loopback while agents us
   expect(await handlers.get(IPC.GetRemoteStatus)?.(undefined, {})).toEqual({
     enabled: false,
     connectedClients: 0,
+    pairedPhones: [],
   });
   server.hasCanvasAgents = () => false;
 });
@@ -531,6 +534,7 @@ function mockServer(overrides: { platform?: string } = {}) {
     enableRememberedDevices: vi.fn(),
     forgetRememberedDevices: vi.fn(),
     connectedClients: () => 0,
+    listPairedDevices: () => [],
     rebind: vi.fn(async (host: string) => {
       server.bindHost = host;
     }),

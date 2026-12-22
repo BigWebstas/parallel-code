@@ -5,6 +5,7 @@ import { TOUR_CARD_LIMITS, TOUR_TONES } from '../shared/understanding-limits.js'
 import { acceptUpdate, emptyHistory } from '../shared/reasoning-state.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import type { JsonSchemaType } from '@modelcontextprotocol/sdk/validation/types.js';
+import type { SessionCapabilities } from '../shared/delegation-types.js';
 import {
   selectTools,
   SUBTASK_TOOLS,
@@ -23,6 +24,7 @@ import {
   VISUALIZATION_TOOLS,
   FINISH_REQUEST_TOOLS,
   FINISH_REQUEST_INSTRUCTIONS,
+  DECISION_FLAG_INSTRUCTIONS,
   MEMORY_TOOLS,
   LIBRARY_TOOLS,
   TASK_SUGGESTION_INSTRUCTIONS,
@@ -282,6 +284,41 @@ describe('request_finish', () => {
   });
 });
 
+describe('flag_decision', () => {
+  const names = (...args: Parameters<typeof selectTools>) =>
+    selectTools(...args).map((tool) => tool.name);
+  const page = { profile: 'page' as const, canCreate: true, peers: true };
+
+  it('is offered to Project chat only, with orchestration on or off', () => {
+    expect(names('kanban-agent-p1', '', false, page)).toContain('flag_decision');
+    expect(names('kanban-agent-p1', '', true)).toContain('flag_decision');
+    expect(names('gh-agent-p1', '', false, page)).not.toContain('flag_decision');
+    expect(names('doc-agent-p1', '', true)).not.toContain('flag_decision');
+    expect(names('task', '', true)).not.toContain('flag_decision');
+    expect(
+      names('task', '', false, { profile: 'ordinary', canCreate: true, peers: true }),
+    ).not.toContain('flag_decision');
+    expect(names('', 'coordinator-xyz')).not.toContain('flag_decision');
+  });
+
+  it('tells Project chat to flag every turn it ends on the user’s choice', () => {
+    const chat = serverInstructions({
+      taskId: 'kanban-agent-p1',
+      coordinatorId: '',
+      canvasOnly: false,
+      sessionCapabilities: page,
+    });
+    expect(chat).toContain(DECISION_FLAG_INSTRUCTIONS);
+    // Current Claude Code cuts server instructions at 4096 characters.
+    expect(
+      chat.indexOf(DECISION_FLAG_INSTRUCTIONS) + DECISION_FLAG_INSTRUCTIONS.length,
+    ).toBeLessThanOrEqual(4096);
+    expect(
+      serverInstructions({ taskId: 'gh-agent-p1', coordinatorId: '', canvasOnly: true }),
+    ).not.toContain(DECISION_FLAG_INSTRUCTIONS);
+  });
+});
+
 it('steers noticed work to suggest_task instead of an independent task', () => {
   const createTask = selectTools('task', '', false, {
     profile: 'ordinary',
@@ -349,6 +386,15 @@ it('gives the project coordinator its created-task list and peer tools, nothing 
   for (const forbidden of ['merge_task', 'close_task', 'land_self', 'send_prompt', 'list_tasks'])
     expect(names).not.toContain(forbidden);
   expect(sessionInstructions(capabilities)).toContain('list_created_tasks');
+  expect(sessionInstructions(capabilities)).toContain(
+    'Reuse a matching task via send_agent_prompt',
+  );
+  expect(sessionInstructions(capabilities)).toContain('memory_propose');
+  const create = selectTools('kanban-agent-p1', '', false, capabilities).find(
+    (tool) => tool.name === 'create_task',
+  );
+  expect(create?.description).toContain('Check list_created_tasks first');
+  expect(create?.description).not.toContain('neither supervise');
   expect(sessionInstructions({ ...capabilities, peers: false })).toContain(
     'You cannot supervise, message or merge',
   );
@@ -619,6 +665,22 @@ describe('session capability tool sets', () => {
   });
 });
 
+it('keeps every create_task description within the client limit for tool descriptions', () => {
+  // Claude Code cuts MCP tool descriptions at 2048 characters, like server instructions.
+  const sessions: Array<[string, SessionCapabilities]> = [
+    ['task-abc', { profile: 'ordinary', canCreate: true, peers: true }],
+    ['project-page', { profile: 'page', canCreate: true, peers: true }],
+    ['kanban-agent-p1', { profile: 'page', canCreate: true, peers: true }],
+  ];
+  for (const [taskId, capabilities] of sessions) {
+    const createTask = selectTools(taskId, '', false, capabilities).find(
+      (tool) => tool.name === 'create_task',
+    );
+    expect(createTask?.description).toContain('pass project: its name');
+    expect(createTask?.description.length).toBeLessThanOrEqual(2048);
+  }
+});
+
 describe('serverInstructions', () => {
   // Claude Code truncates MCP server instructions at 2048 characters (observed in 2.1.x).
   const CLIENT_LIMIT = 2048;
@@ -667,6 +729,21 @@ describe('serverInstructions', () => {
     const essential = `${sessionInstructions(sessionCapabilities)}\n\n${APP_TASK_INSTRUCTIONS}`;
     expect(text.startsWith(essential)).toBe(true);
     expect(essential.length).toBeLessThanOrEqual(CLIENT_LIMIT);
+    // The fast front desk's brief: route, delegate depth, escalate on named triggers.
+    expect(essential).toContain('tasks read code and diffs');
+    expect(essential).toContain('Use consult, if listed,');
+    expect(essential).toContain('when told to think hard');
+  });
+
+  it('tells only the project coordinator to hand code changes to tasks', () => {
+    const rule = 'Never change code in this session';
+    expect(sessionInstructions({ profile: 'page', canCreate: true, peers: true })).toContain(rule);
+    expect(sessionInstructions({ profile: 'page', canCreate: true, peers: false })).not.toContain(
+      rule,
+    );
+    expect(
+      sessionInstructions({ profile: 'ordinary', canCreate: true, peers: true }),
+    ).not.toContain(rule);
   });
 
   it('leads with app guidance for sessions without capabilities', () => {
@@ -710,6 +787,30 @@ describe('serverInstructions', () => {
       });
       const essential = `${sessionInstructions(sessionCapabilities)}\n\n${APP_TASK_INSTRUCTIONS}`;
       expect(text.startsWith(`${essential}\n\n${CONFIDENCE_INSTRUCTIONS}`)).toBe(true);
+    }
+  });
+
+  it('keeps suggestion and finish guidance ahead of the canvas text, within the current cut', () => {
+    // Current Claude Code cuts instructions at 4096 characters (observed in a top-level
+    // task with peers). Past the cut, agents never learn request_finish and no Finish card
+    // appears; the canvas text may trail, as chat prompts naming a canvas carry it again.
+    const CURRENT_CLIENT_LIMIT = 4096;
+    for (const canCreate of [false, true]) {
+      for (const peers of [false, true]) {
+        const text = serverInstructions({
+          taskId: 'task',
+          coordinatorId: '',
+          canvasOnly: false,
+          sessionCapabilities: { profile: 'ordinary', canCreate, peers },
+        });
+        const canvasAt = text.indexOf(CANVAS_INSTRUCTIONS);
+        for (const line of [TASK_SUGGESTION_INSTRUCTIONS, FINISH_REQUEST_INSTRUCTIONS]) {
+          const at = text.indexOf(line);
+          expect(at).toBeGreaterThan(-1);
+          expect(at).toBeLessThan(canvasAt);
+          expect(at + line.length).toBeLessThanOrEqual(CURRENT_CLIENT_LIMIT);
+        }
+      }
     }
   });
 

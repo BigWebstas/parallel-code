@@ -1,9 +1,11 @@
-import { execFile, spawn } from 'child_process';
+import { spawn } from 'child_process';
+import { spawnTask } from '../task-cpu/controller.js';
+import { trackOwnedProcess } from './process-owners.js';
 import { existsSync } from 'fs';
-import { promisify } from 'util';
 import { resolveUserShell } from '../user-shell.js';
 import { buildScriptInvocation } from './worktree-scripts.js';
 import { utf8Text } from './utf8-text.js';
+import { exec } from './git-exec.js';
 import { stripAnsi } from '../shared/prompt-detect.js';
 import { HELD_RUN_MESSAGE, pendingVerificationRun } from '../shared/verification-run.js';
 import type { VerificationRun, VerificationRunStatus } from './shared-types.js';
@@ -23,6 +25,8 @@ export interface VerifyRequest {
   /** Cancel handle and "one run per task" key: starting a run with a key that
    *  is already running cancels the older run first. */
   key: string;
+  /** The task the run counts toward in the Resources panel. */
+  taskId: string;
   worktreePath: string;
   command: string;
   /** Automatic suite checks require this HEAD and a clean tree at execution time. */
@@ -41,7 +45,6 @@ export interface VerifyRequest {
 
 export interface VerifyRunnerDeps {
   spawnImpl?: typeof spawn;
-  execFileImpl?: typeof execFile;
   shell?: string;
   maxConcurrent?: number;
   platform?: NodeJS.Platform;
@@ -97,11 +100,7 @@ export function validateVerifyCommand(command: unknown): asserts command is stri
   }
 }
 
-async function snapshotGitState(
-  worktreePath: string,
-  execFileImpl: typeof execFile,
-): Promise<GitSnapshot> {
-  const exec = promisify(execFileImpl);
+async function snapshotGitState(worktreePath: string): Promise<GitSnapshot> {
   const git = (args: string[]): Promise<string | null> =>
     exec('git', args, { cwd: worktreePath, maxBuffer: 8 * 1024 * 1024 }).then(
       (result) => String(result.stdout).trim(),
@@ -207,13 +206,18 @@ function spawnCommand(request: VerifyRequest, deps: SpawnDeps): Child {
     request.lowPriority && process.platform !== 'win32'
       ? ['nice', '-n', String(VERIFY_LOW_PRIORITY), ...shellArgs]
       : shellArgs;
-  return deps.spawnImpl(file, args, {
-    cwd: request.worktreePath,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    // Own process group so `npm test` and every child it forks die together.
-    detached: process.platform !== 'win32',
-  });
+  return spawnTask(
+    file,
+    args,
+    {
+      cwd: request.worktreePath,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Own process group so `npm test` and every child it forks die together.
+      detached: process.platform !== 'win32',
+    },
+    deps.spawnImpl,
+  );
 }
 
 /** Streams output and settles once the child exits, is cancelled, or times out. */
@@ -289,7 +293,10 @@ function runCommand(
   }
   let child: Child;
   try {
-    child = spawnCommand(request, deps);
+    child = trackOwnedProcess(spawnCommand(request, deps), {
+      kind: 'task',
+      taskId: request.taskId,
+    });
   } catch (err) {
     // Node throws synchronously for e.g. ENOTDIR or E2BIG; the rest arrive as
     // 'error' events and are handled in watchCommand.
@@ -301,10 +308,10 @@ function runCommand(
 async function execute(
   request: VerifyRequest,
   signal: AbortSignal,
-  deps: SpawnDeps & { execFileImpl: typeof execFile },
+  deps: SpawnDeps,
 ): Promise<VerificationRun> {
   const startedAt = new Date().toISOString();
-  const snapshot = await snapshotGitState(request.worktreePath, deps.execFileImpl);
+  const snapshot = await snapshotGitState(request.worktreePath);
   if (
     request.expectedHeadSha !== undefined &&
     (snapshot.headSha !== request.expectedHeadSha || snapshot.dirty)
@@ -323,7 +330,7 @@ async function execute(
     };
   }
   const outcome = await runCommand(request, signal, deps);
-  const after = await snapshotGitState(request.worktreePath, deps.execFileImpl);
+  const after = await snapshotGitState(request.worktreePath);
   return {
     command: request.command,
     ...snapshot,
@@ -337,7 +344,6 @@ async function execute(
 
 export function createVerificationRunner(deps: VerifyRunnerDeps = {}): VerificationRunner {
   const spawnImpl = deps.spawnImpl ?? spawn;
-  const execFileImpl = deps.execFileImpl ?? execFile;
   const maxConcurrent = deps.maxConcurrent ?? VERIFY_MAX_CONCURRENT;
   const active = new Map<string, AbortController>();
   const waiting: Array<() => void> = [];
@@ -398,7 +404,6 @@ export function createVerificationRunner(deps: VerifyRunnerDeps = {}): Verificat
     try {
       return await execute(request, controller.signal, {
         spawnImpl,
-        execFileImpl,
         shell,
         platform: deps.platform ?? process.platform,
       });

@@ -1,6 +1,7 @@
 import type { PrBabysit } from '../lib/pr-babysit';
 import type { ProjectIconId } from '../lib/project-icon';
 import type { ProjectChatSettings } from '../lib/project-chat';
+import type { ProjectChatModels } from '../lib/project-chat-models';
 import type { ProjectChatOutboxItem, StagedTaskReports } from '../lib/project-chat-outbox';
 import type { ProjectSchedule } from '../lib/schedules';
 import type { TeleportTarget } from '../lib/claude-session-url';
@@ -134,6 +135,11 @@ export interface Project {
   /** Plain prefix ("task") or full pattern with {name}, {date}, {id}; default "task". */
   branchPrefix?: string;
   deleteBranchOnClose?: boolean; // default true if unset
+  /**
+   * Merging a task also closes it; default true if unset. Where deleteBranchOnClose is off,
+   * a PR merge closes the task and keeps the branch, but a local merge leaves the task open.
+   */
+  closeTaskOnMerge?: boolean;
   defaultGitIsolation?: GitIsolationMode;
   defaultBaseBranch?: string;
   /** New tasks branch from the local base as is. Unset: the app fetches the
@@ -181,6 +187,10 @@ export interface Project {
   /** Saved choice of git-ignored root entries to bring into new worktrees.
    *  Unset keeps the per-task picker with its built-in defaults. */
   worktreeIncludes?: WorktreeInclude[];
+  /** Absolute paths of other folders, such as sibling repos, that new tasks'
+   *  agents may also edit. They are not copied per task: every task that
+   *  uses them edits the real folder. Unset when the project has none. */
+  extraFolders?: string[];
   isGitRepo?: boolean; // undefined treated as true for backward compat
   tasksCollapsed?: boolean; // sidebar task group, defaults to expanded
   /** Document workspaces (experimental): a project whose surface is one
@@ -191,6 +201,14 @@ export interface Project {
   /** Quick edit: the original file this document project's private copy syncs
    *  to. The project path is then the copy's folder under the app's data. */
   quickEditSource?: string;
+  /** A quick edit opened just to read or tweak a file: not listed under Documents
+   *  and, once closed, deleted unless it holds work of its own. */
+  quickEditTransient?: boolean;
+  /**
+   * When the document was last opened (epoch ms); orders the Documents list.
+   * Named for quick edits, which had it first; persisted, so the name stays.
+   */
+  quickEditOpenedAt?: number;
   /** Last file read in the document workspace, relative to the project. */
   documentOpenPath?: string;
   /** Files opened most recently in the document workspace, newest first. */
@@ -199,6 +217,7 @@ export interface Project {
   documentZoom?: number;
   /** Keep the agent, notes and files panel out of the reading area until needed. */
   documentPanelCollapsed?: boolean;
+  documentPanelTab?: 'comments' | 'terminal' | 'history';
   /** Agent that owns the project's warm main session. */
   documentMainAgentId?: string;
   /** Resumable main sessions per agent id, with the base sha each last saw. */
@@ -208,14 +227,29 @@ export interface Project {
   documentModels?: Record<string, DocumentModelChoice[]>;
   /** Agent running in the workspace's interactive terminal. */
   documentTerminalAgentId?: string;
+  /** The task whose terminal this document borrows and whose agent receives
+   *  what it sends. The task a document is opened from replaces it. */
+  documentTaskId?: string;
   /** False: new tasks' first prompts leave out the project memory. Unset means on. */
   memoryInPrompts?: boolean;
   /** Project chat (the Plan page's coordinator); unset when every choice is the default. */
   projectChat?: ProjectChatSettings;
+  /** Project chat's front desk and strategist models; unset uses the defaults. */
+  projectChatModels?: ProjectChatModels;
   /** What waits until Project chat can take it, oldest first. */
   projectChatOutbox?: ProjectChatOutboxItem[];
   /** A task report batch waiting for the user above Project chat's prompt box. */
   projectChatReports?: StagedTaskReports;
+  /** Last visible Project chat visit. Only change markers, never replies or check output. */
+  projectChatVisit?: {
+    id: string;
+    result: string;
+    event?: string;
+    head?: string;
+    ci?: Record<string, string>;
+  }[];
+  /** The task open to the right of Project chat on Plan and the project page. */
+  projectChatThreadTaskId?: string;
   /** Recurring prompts that start a task. App state, for the same reason as `verifyCommand`. */
   schedules?: ProjectSchedule[];
   /** Super Productivity project that tasks of this project are tracked in. */
@@ -234,7 +268,7 @@ export interface KanbanNewTaskSource {
   ref?: { column: number; card: number };
 }
 
-/** A Super Productivity task the New Task form was opened from. */
+/** A Super Productivity task the New task form was opened from. */
 export interface SpNewTaskSource {
   taskId: string;
   title: string;
@@ -269,6 +303,8 @@ export interface DocumentSessionRef {
 }
 
 export interface Agent {
+  /** Unsubmitted raw input in a secondary pane. The primary uses the task's draft flag. */
+  terminalInputPending?: boolean;
   capabilities?: SessionCapabilities;
   sessionInstanceId?: string;
   requireResumeSuccess?: boolean;
@@ -377,9 +413,16 @@ export interface Task {
   branchAdoptedFrom?: string;
   externalWorktree?: boolean;
   skipPermissions?: boolean;
+  /** The project's extra folders this task's agents may also edit, copied
+   *  when the task was created. Never set for a Docker task. */
+  extraFolders?: string[];
   dockerMode?: boolean;
   dockerSource?: DockerSource;
   dockerImage?: string;
+  /** Made as a Docker coordinator's sub-task: its container also mounts the
+   *  folder its worktree is in and its git dir, as the coordinator's does, so
+   *  its agent can commit. Kept once it is detached from the coordinator. */
+  dockerSubTask?: boolean;
   githubUrl?: string;
   prUrl?: string;
   /** claude.ai session the latest cloud handoff started, read from its terminal.
@@ -390,6 +433,8 @@ export interface Task {
   snoozedUntil?: number;
   /** Backgrounded until the PR checks stop pending, retained across app restarts. */
   snoozedUntilCi?: boolean;
+  /** Backgrounded until this other task is merged or closed, retained across app restarts. */
+  snoozedUntilTaskId?: string;
   /** Auto-sends the PR's CI failures and merge conflicts to the agent while set. */
   prBabysit?: PrBabysit;
   /** PR URLs auto-babysit already turned Babysit on for (or tried to), so each gets one try. */
@@ -572,9 +617,12 @@ export interface PersistedTask {
   baseBranch?: string;
   externalWorktree?: boolean;
   skipPermissions?: boolean;
+  /** Validated on load. */
+  extraFolders?: string[];
   dockerMode?: boolean;
   dockerSource?: DockerSource;
   dockerImage?: string;
+  dockerSubTask?: boolean;
   githubUrl?: string;
   prUrl?: string;
   /** Validated on load. */
@@ -586,6 +634,8 @@ export interface PersistedTask {
   snoozedUntil?: number;
   /** Backgrounded until the PR checks stop pending, retained across app restarts. */
   snoozedUntilCi?: boolean;
+  /** Backgrounded until this other task is merged or closed, retained across app restarts. */
+  snoozedUntilTaskId?: string;
   /** Auto-sends the PR's CI failures and merge conflicts to the agent while set. */
   prBabysit?: PrBabysit;
   /** PR URLs auto-babysit already turned Babysit on for (or tried to), so each gets one try. */
@@ -734,6 +784,7 @@ export interface PersistedState {
   modelTaskNames?: boolean;
   autoBabysit?: boolean;
   taskNameModel?: TaskNameModelId;
+  taskSideCollapsed?: boolean;
   briefModel?: BriefModelId;
   showCards?: boolean;
   cards?: unknown;
@@ -743,6 +794,7 @@ export interface PersistedState {
   reviewGuidance?: string;
   showSidebarTips?: boolean;
   showSidebarProgress?: boolean;
+  showUsageAsUsed?: boolean;
   sidebarNeedsInputFirst?: boolean;
   projectsCollapsed?: boolean;
   desktopNotificationsEnabled?: boolean;
@@ -786,6 +838,7 @@ export interface PersistedState {
   coordinatorControlHintDismissed?: boolean;
   preferUiMode?: boolean;
   disableClaudeUiMode?: boolean;
+  showChatToolCalls?: boolean;
   defaultSkipPermissions?: boolean;
   defaultPropagateSkipPermissions?: boolean;
   /** Show which canvas nodes the user owns (agents cannot edit them without override). */
@@ -826,6 +879,18 @@ export interface RemoteAccess {
   wifiUrl: string | null;
   tailscaleUrl: string | null;
   connectedClients: number;
+  pairedPhones: PairedPhone[];
+}
+
+/** A phone paired with the PIN, as the main process lists it; carries no credential. */
+export interface PairedPhone {
+  id: string;
+  /** Null for phones paired before names were recorded. */
+  name: string | null;
+  pairedAt: number | null;
+  /** False when the phone chose not to stay authenticated across restarts. */
+  remembered: boolean;
+  connected: boolean;
 }
 
 export type SettingsTab = 'general' | 'appearance' | 'agents' | 'ai' | 'cards' | 'experimental';
@@ -901,6 +966,8 @@ export interface AppStore {
   /** Opt-in: turn Babysit on by itself once for each new PR of a task. */
   autoBabysit: boolean;
   taskNameModel: TaskNameModelId;
+  /** The side column of a two-column task (changed files, notes, shells) is hidden. */
+  taskSideCollapsed: boolean;
   /** The default AI model: AI cards set to "default", and PR drafts. */
   briefModel: BriefModelId;
   /** Master switch for cards: off, none run or show. */
@@ -913,6 +980,7 @@ export interface AppStore {
   reviewGuidance: string;
   showSidebarTips: boolean;
   showSidebarProgress: boolean;
+  showUsageAsUsed: boolean;
   /** Pin tasks that are waiting on an answer to the top of the sidebar task
    *  list, newest question first. */
   sidebarNeedsInputFirst: boolean;
@@ -951,6 +1019,8 @@ export interface AppStore {
     kanban?: KanbanNewTaskSource;
     /** Set when the form was opened from a board idea; the idea goes once the task exists. */
     ideaId?: string;
+    /** Set when the form was opened from a document's task picker; the document uses the task once it exists. */
+    documentProjectId?: string;
     /** Set when the form was opened from an agent's task suggestion; it counts as started once the task exists. */
     taskSuggestion?: { taskId: string; suggestionId: string };
     /** Settings of a draft offered again after its creation failed. */
@@ -958,10 +1028,13 @@ export interface AppStore {
     gitIsolation?: GitIsolationMode;
     dockerMode?: boolean;
     skipPermissions?: boolean;
+    browserAccess?: boolean;
+    /** False when the project's extra folders were unticked. */
+    useExtraFolders?: boolean;
   } | null;
   missingProjectIds: Record<string, true>;
   remoteAccess: RemoteAccess;
-  /** Persisted: start the remote (Connect Phone) server automatically on launch. */
+  /** Persisted: start the remote (Connect phone) server automatically on launch. */
   autoStartRemoteAccess: boolean;
   githubIssuesProjectId: string | null;
   /** Project whose page (overview, Library, memory, schedules) covers the task area. */
@@ -970,7 +1043,6 @@ export interface AppStore {
   githubIssuesLabel: string | null;
   /** Project whose Kanban board occupies the task area. */
   kanbanProjectId: string | null;
-  showArena: boolean;
   /** The Visualizations view covers the window. */
   showVisualizations: boolean;
   /** The Visualizations view shows the active task beside its page; never persisted. */
@@ -1021,7 +1093,7 @@ export interface AppStore {
   /** Opt-in: top-level agents may read (never prompt) tasks in other projects, confirmed per session. */
   allowCrossProjectReads: boolean;
   documentWorkspacesEnabled: boolean;
-  /** Experimental: on-page tours can be narrated aloud and asked by voice. */
+  /** Tours can be narrated aloud and, on the page, asked by voice. On unless turned off. */
   voiceToursEnabled: boolean;
   /** Narration speed, one of VOICE_SPEEDS; 1 is the voice's natural pace. */
   voiceSpeed: number;
@@ -1036,6 +1108,8 @@ export interface AppStore {
   preferUiMode: boolean;
   /** Keep Claude Code out of the chat view; its tasks run in the terminal only. */
   disableClaudeUiMode: boolean;
+  /** Chats list every tool call, not just what the calls produced. */
+  showChatToolCalls: boolean;
   defaultSkipPermissions: boolean;
   defaultPropagateSkipPermissions: boolean;
   canvasOwnershipBadges: boolean;

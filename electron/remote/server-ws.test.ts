@@ -96,7 +96,14 @@ function connectAndAuth(token: string, headers?: Record<string, string>): Promis
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
     ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token })));
-    ws.once('message', () => resolve(ws));
+    // Auth replies with `agents` then `addresses` in separate frames. Resolve
+    // on the last one, or a test's next-message wait can catch `addresses`.
+    const onMessage = (raw: WebSocket.RawData) => {
+      if ((JSON.parse(String(raw)) as { type?: unknown }).type !== 'addresses') return;
+      ws.off('message', onMessage);
+      resolve(ws);
+    };
+    ws.on('message', onMessage);
     ws.on('close', (code) => reject(new Error(`closed before auth ack: ${code}`)));
     ws.on('error', reject);
   });
@@ -548,6 +555,19 @@ describe('paired token over WebSocket', () => {
     // A socket authenticates once, on its auth message. Revoking the token alone would leave
     // this one streaming every agent's output and still allowed to send input.
     await closed;
+  });
+
+  it('disconnects only the revoked phone and reports which phones are connected', async () => {
+    const revoked = await connectAndAuth(await pair());
+    const kept = await connectAndAuth(await pair());
+    await pair();
+    expect(srv.listPairedDevices().map((d) => d.connected)).toEqual([true, true, false]);
+    const closed = waitForClose(revoked);
+    srv.revokePairedDevice(srv.listPairedDevices()[0].id);
+    await closed;
+    expect(kept.readyState).toBe(WebSocket.OPEN);
+    expect(srv.listPairedDevices().map((d) => d.connected)).toEqual([true, false]);
+    kept.close();
   });
 
   it('a paired token from a stopped server is refused (4001)', async () => {

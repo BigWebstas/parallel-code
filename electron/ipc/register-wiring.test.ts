@@ -59,6 +59,8 @@ const NOT_HANDLED_HERE: readonly string[] = [
   IPC.BrowserBounds,
   IPC.BrowserCommand,
   IPC.LogFromRenderer,
+  IPC.GetKeepAwake,
+  IPC.SetKeepAwake,
   // Main → renderer only.
   IPC.AgentHookEvent,
   IPC.AgentBackgroundWork,
@@ -86,6 +88,7 @@ const NOT_HANDLED_HERE: readonly string[] = [
   IPC.MCP_TaskSuggestionRequest,
   IPC.MCP_VisualizationOfferRequest,
   IPC.MCP_FinishRequest,
+  IPC.MCP_FlagDecisionRequest,
   IPC.MCP_ConsultContextRequest,
   IPC.MCP_MemoryContextRequest,
   IPC.MCP_CreatedTasksRequest,
@@ -112,6 +115,7 @@ const NOT_HANDLED_HERE: readonly string[] = [
   IPC.Remote_CreateTaskRequest,
   IPC.Remote_GetAgentsRequest,
   IPC.Remote_GetDiffRequest,
+  IPC.Remote_GetTaskFolderRequest,
   IPC.Remote_GetNotesRequest,
   IPC.Remote_GetProjectsRequest,
   IPC.Remote_GetUsageRequest,
@@ -124,6 +128,7 @@ const NOT_HANDLED_HERE: readonly string[] = [
   IPC.Remote_MergeTaskRequest,
   IPC.Remote_SetNotesRequest,
   IPC.SuperProductivityOpenTaskRequested,
+  IPC.TaskCpuLimitFailed,
   IPC.TaskScreensProgress,
   IPC.UpdateStatusChanged,
   IPC.WindowBlur,
@@ -265,6 +270,21 @@ describe('DialogOpen', () => {
     await open?.(undefined, {});
 
     expect(defaultPaths()).toEqual([undefined, '/home/u/code', '/home/u/code']);
+  });
+
+  it('offers only Markdown and HTML when picking a document', async () => {
+    register();
+    const open = handlers.get(IPC.DialogOpen);
+    showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] });
+    showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] });
+    await open?.(undefined, { documents: true });
+    await open?.(undefined, {});
+
+    const filters = showOpenDialog.mock.calls.map(([, opts]) => opts.filters);
+    expect(filters).toEqual([
+      [{ name: 'Documents', extensions: ['md', 'markdown', 'html', 'htm'] }],
+      undefined,
+    ]);
   });
 });
 

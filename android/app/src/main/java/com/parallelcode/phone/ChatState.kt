@@ -31,6 +31,9 @@ data class ChatQuestion(
     val options: List<ChatOption>,
 )
 
+/** One file's proposed change: unified-diff lines, and the counts for the whole change. */
+data class ChatDiff(val path: String, val diff: String, val added: Int, val removed: Int)
+
 /** [id] keeps the desktop's type (string or number): the respond action must send it back as is. */
 data class ChatRequest(
     val id: Any,
@@ -42,15 +45,15 @@ data class ChatRequest(
     val defaultToNo: Boolean,
     val canAlwaysAllow: Boolean,
     val alwaysAllowNote: String?,
+    val diffs: List<ChatDiff>,
 )
 
-data class ChatReasoningEffort(val reasoningEffort: String, val description: String)
-
+/** A model the running chat can switch to, with the reasoning levels it accepts (none for some). */
 data class ChatModel(
     val model: String,
     val displayName: String,
-    val defaultReasoningEffort: String? = null,
-    val supportedReasoningEfforts: List<ChatReasoningEffort> = emptyList(),
+    val defaultReasoningEffort: String?,
+    val reasoningEfforts: List<String>,
 )
 
 data class ChatPlanStep(val step: String, val status: String)
@@ -61,14 +64,15 @@ data class ChatContextUsage(val usedTokens: Int, val maxTokens: Int) {
     val percent: Int get() = (share * 100f).roundToInt()
 }
 
+/** [models] is empty when the chat or an older desktop reports no choices. */
 data class ChatState(
     val status: String,
     val model: String?,
+    val reasoningEffort: String? = null,
+    val models: List<ChatModel> = emptyList(),
     val items: List<ChatItem>,
     val requests: List<ChatRequest>,
     val error: String?,
-    val reasoningEffort: String? = null,
-    val models: List<ChatModel> = emptyList(),
     val modelsError: String? = null,
     val startedAt: Long? = null,
     val interrupted: Boolean = false,
@@ -76,15 +80,19 @@ data class ChatState(
     val plan: List<ChatPlanStep> = emptyList(),
     val permissionMode: String? = null,
     val permissionNote: String? = null,
-)
+) {
+    /** The entry for the model the next message would use, if the desktop lists it. */
+    val selectedModel: ChatModel? get() = models.find { it.model == model }
+
+    /** The level the next message would use: the explicit choice, else the model's own default. */
+    val effectiveReasoningEffort: String? get() = reasoningEffort ?: selectedModel?.defaultReasoningEffort
+}
 
 /** The catalog entry for the model the next message would use, if known. */
-fun selectedChatModel(state: ChatState): ChatModel? =
-    state.models.firstOrNull { it.model == state.model }
+fun selectedChatModel(state: ChatState): ChatModel? = state.selectedModel
 
 /** Effort the next message would use: the explicit choice, else the model's default. */
-fun effectiveReasoningEffort(state: ChatState): String? =
-    state.reasoningEffort ?: selectedChatModel(state)?.defaultReasoningEffort
+fun effectiveReasoningEffort(state: ChatState): String? = state.effectiveReasoningEffort
 
 /** Display form of a reasoning effort, which the agents report lowercase. */
 fun reasoningEffortLabel(effort: String): String =
@@ -127,6 +135,7 @@ private fun parseContextUsage(json: JSONObject?): ChatContextUsage? {
 fun parseChatState(json: JSONObject) = ChatState(
     status = json.optString("status", "starting"),
     model = json.stringOrNull("model"),
+    reasoningEffort = json.stringOrNull("reasoningEffort"),
     items = json.optJSONArray("items").mapObjects { item ->
         ChatItem(
             id = item.optString("id"),
@@ -171,18 +180,20 @@ fun parseChatState(json: JSONObject) = ChatState(
             defaultToNo = request.optBoolean("defaultToNo"),
             canAlwaysAllow = request.optBoolean("canAlwaysAllow"),
             alwaysAllowNote = request.stringOrNull("alwaysAllowNote"),
+            diffs = request.optJSONArray("diffs").mapObjects {
+                ChatDiff(it.optString("path"), it.optString("diff"), it.optInt("added"), it.optInt("removed"))
+            },
         )
     },
     error = json.stringOrNull("error"),
-    reasoningEffort = json.stringOrNull("reasoningEffort"),
     models = json.optJSONArray("models").mapObjects { m ->
         ChatModel(
             model = m.optString("model"),
             displayName = m.optString("displayName").ifEmpty { m.optString("model") },
             defaultReasoningEffort = m.stringOrNull("defaultReasoningEffort"),
-            supportedReasoningEfforts = m.optJSONArray("supportedReasoningEfforts").mapObjects { e ->
-                ChatReasoningEffort(e.optString("reasoningEffort"), e.optString("description"))
-            }.filter { it.reasoningEffort.isNotEmpty() },
+            reasoningEfforts = m.optJSONArray("supportedReasoningEfforts")
+                .mapObjects { e -> e.optString("reasoningEffort") }
+                .filter { it.isNotEmpty() },
         )
     }.filter { it.model.isNotEmpty() },
     modelsError = json.stringOrNull("modelsError"),
@@ -195,3 +206,15 @@ fun parseChatState(json: JSONObject) = ChatState(
     permissionMode = json.stringOrNull("permissionMode"),
     permissionNote = json.stringOrNull("permissionNote"),
 )
+
+/** The message for one of the desktop's chat actions; the sender adds its requestId. */
+internal fun chatActionMessage(agentId: String, action: String, params: JSONObject): JSONObject = JSONObject()
+    .put("type", "chat-action")
+    .put("agentId", agentId)
+    .put("action", action)
+    .put("params", params)
+
+/** Changes what the chat's next message uses. Without [reasoningEffort] the desktop picks the model's default. */
+internal suspend fun PhoneClient.selectChatModel(agentId: String, model: String, reasoningEffort: String?) =
+    // JSONObject.put drops the key for a null value, which is how the desktop expects "no choice".
+    sendChatAction(agentId, "selectModel", JSONObject().put("model", model).put("reasoningEffort", reasoningEffort))

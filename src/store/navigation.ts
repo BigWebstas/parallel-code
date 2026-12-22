@@ -57,8 +57,12 @@ export function openItemName(id: string): string {
   );
 }
 
-/** `keepBoard` keeps the all-tasks board showing; see `closeProjectPages`. */
-export function setActiveTask(id: string, opts: { keepBoard?: boolean } = {}): void {
+/** `keepBoard` keeps the all-tasks board showing; see `closeProjectPages`.
+ *  `besidePage` keeps Plan or the project page too: the task shows to its right. */
+export function setActiveTask(
+  id: string,
+  opts: { keepBoard?: boolean; besidePage?: boolean } = {},
+): void {
   // Its panel lives on the GitHub page or the board, which an active task would close.
   if (isProjectPageAgentTaskId(id)) return;
   const task = store.tasks[id];
@@ -67,14 +71,16 @@ export function setActiveTask(id: string, opts: { keepBoard?: boolean } = {}): v
     store.activeDocumentProjectId && id === documentAgentTaskId(store.activeDocumentProjectId);
   if (!task && !terminal && !isDocument) return;
   // Activating a snoozed task returns it; the stack says which path did it.
-  if ((task?.snoozedUntilCi || task?.snoozedUntil !== undefined) && store.activeTaskId !== id) {
+  const snoozed =
+    task?.snoozedUntilCi || task?.snoozedUntilTaskId || task?.snoozedUntil !== undefined;
+  if (snoozed && store.activeTaskId !== id) {
     logInfo('background-tasks', 'activating snoozed task', {
       taskId: id,
       stack: new Error().stack,
     });
   }
   if (!isDocument && !matchesTaskProjectFilter(id)) setStore('taskProjectFilter', null);
-  closeProjectPages(opts);
+  if (!opts.besidePage) closeProjectPages(opts);
   setStore('newTaskPanelFocused', false);
   setStore('placeholderFocused', false);
   let activeAgentId: string | null = null;
@@ -209,7 +215,11 @@ export const DRAFT_OPEN_MESSAGE = 'Finish or dismiss your open task draft before
  * its own draft and project, as with the other prefilled starts, and the
  * result is false.
  */
-export function openNewTaskDraft(draft: { prompt: string; projectId: string | null }): boolean {
+export function openNewTaskDraft(draft: {
+  prompt: string;
+  projectId: string | null;
+  documentProjectId?: string;
+}): boolean {
   const fresh = !store.showNewTaskPanel;
   // Without a project no form opens, and a prefill left behind would fill the next one.
   if (fresh && store.projects.length > 0) {

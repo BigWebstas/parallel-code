@@ -167,7 +167,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
 import java.io.IOException
 
-private const val NOT_A_LINK = "That isn't a Parallel Code link. Open Connect Phone on your computer and try again."
+private const val NOT_A_LINK = "That isn't a Parallel Code link. Open Connect phone on your computer and try again."
 private const val SCANNER_UNAVAILABLE = "The scanner isn't available. Paste the link instead."
 
 @Composable
@@ -205,7 +205,7 @@ fun ConnectScreen(
             }
         }
         Text(
-            "On your computer, open Connect Phone and scan the QR code.",
+            "On your computer, open Connect phone and scan the QR code.",
             color = AppTheme.extra.textMuted,
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -297,7 +297,7 @@ fun PairScreen(pair: suspend (pin: String, remember: Boolean) -> Unit, onDone: (
 
     SetupPage(title = "Enable replies") {
         Text(
-            instructions ?: "Enter the six-digit code from Connect Phone on your computer to send messages to agents.",
+            instructions ?: "Enter the six-digit code from Connect phone on your computer to send messages to agents.",
             color = AppTheme.extra.textMuted,
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -1271,7 +1271,7 @@ fun AgentScreen(
 }
 
 /**
- * Confirms closing a task, as the desktop's Close Task dialog does. The first confirm asks the
+ * Confirms closing a task, as the desktop's Close task dialog does. The first confirm asks the
  * desktop to close only if no work would be lost; if it answers with warnings, they are shown and
  * a second confirm forces the close.
  */

@@ -4,10 +4,12 @@ import { TaskAITerminal } from './TaskAITerminal';
 import { PromptInput } from './PromptInput';
 import { setStore, store } from '../store/core';
 import { effectiveAgentId } from '../store/agent-select';
+import { taskUsesAgentChat } from '../store/agent-chat';
 import { setActiveAgent } from '../store/navigation';
 import { setTaskFocusedPanel } from '../store/focused-panel';
 import { clearInitialPrompt, clearPrefillPrompt } from '../store/tasks';
 import { rearmDocumentAgents } from '../documents/agent-task';
+import { isKanbanAgentTaskId } from '../documents/task-id';
 import type { Task } from '../store/types';
 import './hidden-agent-pane.css';
 
@@ -84,28 +86,33 @@ function AgentTask(props: {
       </div>
       <div class="docws-agent-prompt" onClick={() => setTaskFocusedPanel(props.task.id, 'prompt')}>
         {props.beforePrompt}
-        <Show when={resumed() && props.task.initialPrompt}>
-          <div class="docws-muted">
-            Review the terminal session before sending this instruction.
-          </div>
-        </Show>
-        <PromptInput
-          taskId={props.task.id}
-          taskName={props.task.name}
-          agentId={props.task.agentIds[0] ?? ''}
-          initialPrompt={resumed() ? undefined : props.task.initialPrompt}
-          prefillPrompt={
-            props.task.prefillPrompt ??
-            (resumed() && !props.task.promptDraft?.trim() ? props.task.initialPrompt : undefined)
-          }
-          onSend={(text) => {
-            // A prompt typed while an instruction waits leaves the wait in place.
-            if (props.task.initialPrompt?.trim() === text.trim()) {
-              clearInitialPrompt(props.task.id);
+        {/* In chat view Project chat's own composer takes prompts, as in a task panel.
+            Other agents keep this box: a document workspace queues instructions for a
+            busy agent, and only this box sends them once the agent is free. */}
+        <Show when={!(isKanbanAgentTaskId(props.task.id) && taskUsesAgentChat(props.task))}>
+          <Show when={resumed() && props.task.initialPrompt}>
+            <div class="docws-muted">
+              Review the terminal session before sending this instruction.
+            </div>
+          </Show>
+          <PromptInput
+            taskId={props.task.id}
+            taskName={props.task.name}
+            agentId={props.task.agentIds[0] ?? ''}
+            initialPrompt={resumed() ? undefined : props.task.initialPrompt}
+            prefillPrompt={
+              props.task.prefillPrompt ??
+              (resumed() && !props.task.promptDraft?.trim() ? props.task.initialPrompt : undefined)
             }
-          }}
-          onPrefillConsumed={() => clearPrefillPrompt(props.task.id)}
-        />
+            onSend={(text) => {
+              // A prompt typed while an instruction waits leaves the wait in place.
+              if (props.task.initialPrompt?.trim() === text.trim()) {
+                clearInitialPrompt(props.task.id);
+              }
+            }}
+            onPrefillConsumed={() => clearPrefillPrompt(props.task.id)}
+          />
+        </Show>
       </div>
     </>
   );

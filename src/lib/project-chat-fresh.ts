@@ -7,6 +7,7 @@ import {
   PROJECT_CHAT_OUTBOX_LIMITS,
   taskReportsText,
   type TaskReport,
+  type TaskReportsOptions,
 } from './project-chat-outbox';
 
 const STATES: Record<CreatedTaskDetail['state'], string> = {
@@ -22,6 +23,8 @@ export type BriefTask = CreatedTaskDetail & { handedOver?: boolean };
 export interface BriefProposal {
   title: string;
   card?: string;
+  /** Another project's name, for a task proposed to start there. */
+  project?: string;
 }
 
 /** How long a handover note may be in the brief; the hook report caps the reply at 2000. */
@@ -82,8 +85,13 @@ function taskLine(task: BriefTask): string {
 function proposalLine(proposal: BriefProposal): string {
   const title = quotableText(proposal.title, PROJECT_CHAT_OUTBOX_LIMITS.name) || 'Untitled task';
   const card = proposal.card && quotableText(proposal.card, PROJECT_CHAT_OUTBOX_LIMITS.name);
-  return `- “${title}”${card ? ` for the card “${card}”` : ''}.`;
+  const project =
+    proposal.project && quotableText(proposal.project, PROJECT_CHAT_OUTBOX_LIMITS.name);
+  return `- “${title}”${card ? ` for the card “${card}”` : ''}${project ? ` in project “${project}”` : ''}.`;
 }
+
+/** How the brief starts, so the transcript can tell it from the user's own message. */
+export const FRESH_BRIEF_HEAD = 'The user started this Project chat session fresh';
 
 /**
  * The brief: what the session is, where the board is, the tasks it follows,
@@ -94,11 +102,13 @@ export function freshProjectChatBrief(input: {
   tasks: readonly BriefTask[];
   proposals: readonly BriefProposal[];
   reports: readonly TaskReport[];
+  /** How the reports let Project chat act, from the project's settings. */
+  reportsOptions?: TaskReportsOptions;
   /** The previous session's note, already cleaned; absent when it wrote none. */
   handoverNote?: string;
 }): string {
   const lines = [
-    'The user started this Project chat session fresh, from the app. The earlier conversation stays in the session history; this brief is what the app knows now.',
+    `${FRESH_BRIEF_HEAD}, from the app. The earlier conversation stays in the session history; this brief is what the app knows now.`,
     '',
     'The project’s board is KANBAN.md in the project checkout. Read it before you plan or change cards.',
     '',
@@ -117,7 +127,7 @@ export function freshProjectChatBrief(input: {
       'Tasks you proposed that still wait for the user to start or dismiss. Do not propose them again; list_created_tasks shows them until the user answers.',
       ...input.proposals.map(proposalLine),
     );
-  if (input.reports.length) lines.push('', taskReportsText(input.reports));
+  if (input.reports.length) lines.push('', taskReportsText(input.reports, input.reportsOptions));
   if (input.handoverNote) lines.push(...handoverSection(input.handoverNote));
   lines.push(
     '',

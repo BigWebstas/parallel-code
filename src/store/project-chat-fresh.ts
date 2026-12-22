@@ -14,7 +14,7 @@ import { setStore, store } from './core';
 import { createdTaskDetails } from './created-tasks';
 import { saveState } from './persistence';
 import { dismissStagedReports, stagedTaskReports } from './project-chat-reports';
-import { projectChatDelivering, takeOutboxReports } from './project-chat-send';
+import { projectChatDelivering, takeOutboxReports, taskReportsOptions } from './project-chat-send';
 import { taskProposals } from './task-proposals';
 
 /**
@@ -65,11 +65,12 @@ export function startFreshProjectChat(projectId: string, handoverNote?: string):
         handedOver: store.tasks[detail.taskId]?.createdByTaskId !== taskId,
       })),
       // So the new session does not propose them again in other words.
-      proposals: taskProposals(taskId).map(({ title, card }) => ({
-        title,
-        ...(card !== undefined && { card }),
-      })),
+      proposals: taskProposals(taskId).map(({ title, card, projectId }) => {
+        const project = store.projects.find((p) => p.id === projectId)?.name;
+        return { title, ...(card !== undefined && { card }), ...(project && { project }) };
+      }),
       reports,
+      reportsOptions: taskReportsOptions(projectId),
       handoverNote: handoverNote && cleanHandoverNote(handoverNote),
     });
     // One update: the prompt box's auto-send must first see the brief on the

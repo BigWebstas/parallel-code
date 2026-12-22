@@ -28,6 +28,12 @@ vi.mock('./ask-code-minimax.js', () => ({
   cancelAskAboutCodeMinimax: vi.fn(),
   isMinimaxRequestActive: () => false,
 }));
+/** Folders under /docker/ stand for ones a Docker agent writes. */
+vi.mock('./sandboxed-worktrees.js', () => ({
+  sandboxedWorktreeOf: (dir: string) => (dir.startsWith('/docker/') ? '/docker/wt' : null),
+  neutralFolder: () => '/app-data/helper-cwd',
+  neutralFolderEnv: () => ({ GIT_CEILING_DIRECTORIES: '/app-data' }),
+}));
 import {
   askAboutCode,
   askCodeEnv,
@@ -35,8 +41,9 @@ import {
   cancelConsult,
   runConsult,
 } from './ask-code.js';
-import { isStructuredPurpose } from './ask-code-purpose.js';
+import { isStructuredPurpose, type AskCodePurpose } from './ask-code-purpose.js';
 import { loadEnvFile } from './env-file.js';
+import { getOwnedProcessRoots } from './process-owners.js';
 import { setProjectAgentEnv } from './project-env.js';
 
 /** Every purpose, with the system prompt, deadline and prompt budget it must get. */
@@ -172,7 +179,14 @@ describe('Claude code Q&A model', () => {
   function spawnArgs(
     model?: string,
     effort?: string,
-    purpose?: 'review' | 'task-name' | 'card-layout' | 'understand' | 'understand-code',
+    purpose?:
+      | 'review'
+      | 'task-name'
+      | 'card-layout'
+      | 'understand'
+      | 'understand-code'
+      | 'tour'
+      | 'tour-code',
   ): string[] {
     mockProc();
     const win = {
@@ -216,18 +230,30 @@ describe('Claude code Q&A model', () => {
     expect(check).toContain('--restricted');
   });
 
+  it('lets a change tour read the code around its diff only when asked to', () => {
+    const tour = spawnArgs('opus', undefined, 'tour');
+    expect(tour[tour.indexOf('--tools') + 1]).toBe('');
+    expect(tour).not.toContain('--restricted');
+    vi.mocked(spawn).mockClear();
+    const reading = spawnArgs('opus', undefined, 'tour-code');
+    expect(reading[reading.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
+    expect(reading).toContain('--strict-mcp-config');
+    expect(reading).toContain('--restricted');
+  });
+
   it('refuses a code check from a provider that cannot read the repository', () => {
     const win = { isDestroyed: () => false } as unknown as BrowserWindow;
-    expect(() =>
-      askAboutCode(win, {
-        requestId: 'minimax-check',
-        channelId: 'test',
-        prompt: 'Check this document',
-        cwd: '/tmp',
-        provider: 'minimax',
-        purpose: 'understand-code',
-      }),
-    ).toThrow(/needs Claude Code or Codex/);
+    for (const purpose of ['understand-code', 'tour-code'] as const)
+      expect(() =>
+        askAboutCode(win, {
+          requestId: `minimax-${purpose}`,
+          channelId: 'test',
+          prompt: 'Check this document',
+          cwd: '/tmp',
+          provider: 'minimax',
+          purpose,
+        }),
+      ).toThrow(/needs Claude Code or Codex/);
   });
 
   it('names a task without the Claude Code prompt and its repository context', () => {
@@ -315,6 +341,92 @@ describe('Claude code Q&A model', () => {
   it('falls back to sonnet when no model is chosen', () => {
     const args = spawnArgs();
     expect(args[args.indexOf('--model') + 1]).toBe('sonnet');
+  });
+});
+
+describe('helper runs in a folder a Docker agent writes', () => {
+  const started: string[] = [];
+  afterEach(() => {
+    for (const requestId of started.splice(0)) cancelAskAboutCode(requestId);
+  });
+
+  function run(provider: 'claude' | 'codex', cwd: string, purpose?: AskCodePurpose) {
+    mockProc();
+    const win = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() },
+    } as unknown as BrowserWindow;
+    const requestId = `docker-${provider}-${purpose ?? 'answer'}-${cwd}`;
+    started.push(requestId);
+    askAboutCode(win, {
+      requestId,
+      channelId: 'test',
+      prompt: 'Describe this change',
+      cwd,
+      provider,
+      purpose,
+    });
+    const [, args, options] = vi.mocked(spawn).mock.calls[0] as [
+      string,
+      string[],
+      { cwd: string; env: Record<string, string> },
+    ];
+    return { args, options };
+  }
+
+  it("runs a Claude helper that answers from its prompt in the app's folder, with the user's settings only", () => {
+    for (const purpose of ['pr-description', 'task-name', 'card', undefined] as const) {
+      for (const requestId of started.splice(0)) cancelAskAboutCode(requestId);
+      vi.mocked(spawn).mockClear();
+      const { args, options } = run('claude', '/docker/wt', purpose);
+      expect(options.cwd).toBe('/app-data/helper-cwd');
+      expect(options.env.GIT_CEILING_DIRECTORIES).toBe('/app-data');
+      expect(args.join(' ')).toContain('--setting-sources user --strict-mcp-config');
+      expect(args).not.toContain('--restricted');
+    }
+  });
+
+  it('keeps a Claude review in the worktree, where --restricted loads no settings at all', () => {
+    const { args, options } = run('claude', '/docker/wt', 'review');
+    expect(options.cwd).toBe('/docker/wt');
+    expect(args).toContain('--restricted');
+    expect(args).not.toContain('--setting-sources');
+  });
+
+  it('changes nothing in other folders', () => {
+    const { args, options } = run('claude', '/repo/wt', 'pr-description');
+    expect(options.cwd).toBe('/repo/wt');
+    expect(options.env).not.toHaveProperty('GIT_CEILING_DIRECTORIES');
+    expect(args).not.toContain('--setting-sources');
+    vi.mocked(spawn).mockClear();
+    expect(run('codex', '/repo/wt', 'review').options.cwd).toBe('/repo/wt');
+  });
+
+  it("runs a Codex helper that answers from its prompt in the app's folder", () => {
+    const { options } = run('codex', '/docker/wt', 'pr-description');
+    expect(options.cwd).toBe('/app-data/helper-cwd');
+    expect(options.env.GIT_CEILING_DIRECTORIES).toBe('/app-data');
+  });
+
+  it('refuses a Codex run that reads the worktree, as its sandbox lets it read any file', () => {
+    for (const purpose of ['review', 'understand-code', 'tour-code'] as const) {
+      mockProc();
+      const win = {
+        isDestroyed: () => false,
+        webContents: { send: vi.fn() },
+      } as unknown as BrowserWindow;
+      expect(() =>
+        askAboutCode(win, {
+          requestId: `docker-codex-${purpose}`,
+          channelId: 'test',
+          prompt: 'Review this change',
+          cwd: '/docker/wt/src',
+          provider: 'codex',
+          purpose,
+        }),
+      ).toThrow(/does not read a Docker task's files/);
+    }
+    expect(spawn).not.toHaveBeenCalled();
   });
 });
 
@@ -511,11 +623,18 @@ describe('Codex code Q&A', () => {
 describe('consult runs', () => {
   afterEach(() => cancelConsult('consult-1'));
 
-  function consult(provider: 'claude' | 'codex') {
+  function consult(provider: 'claude' | 'codex', chosen: { model?: string; effort?: string } = {}) {
     const proc = mockProc();
     const send = vi.fn();
     runConsult(
-      { requestId: 'consult-1', prompt: 'Is this plan sound?', cwd: '/tmp', provider },
+      {
+        requestId: 'consult-1',
+        taskId: 't1',
+        prompt: 'Is this plan sound?',
+        cwd: '/tmp',
+        provider,
+        ...chosen,
+      },
       send,
     );
     const args = vi.mocked(spawn).mock.calls[0][1] as string[];
@@ -543,6 +662,21 @@ describe('consult runs', () => {
     expect(args).not.toContain('Is this plan sound?');
     expect(vi.mocked(proc.stdin.end).mock.calls[0][0]).toBe('Is this plan sound?');
     expect(args[args.indexOf('--append-system-prompt') + 1]).toContain('change nothing');
+  });
+
+  it("runs Project chat's strategist on the model and level it names", () => {
+    const claude = consult('claude', { model: 'opus', effort: 'high' }).args;
+    expect(claude.slice(claude.indexOf('--model'), claude.indexOf('--model') + 4)).toEqual([
+      '--model',
+      'opus',
+      '--effort',
+      'high',
+    ]);
+    cancelConsult('consult-1');
+    vi.mocked(spawn).mockClear();
+    const codex = consult('codex', { model: 'gpt-6.2-astra', effort: 'xhigh' }).args;
+    expect(codex[codex.indexOf('-m') + 1]).toBe('gpt-6.2-astra');
+    expect(codex).toContain('model_reasoning_effort="xhigh"');
   });
 
   it("answers with Codex's final message only, not its progress notes", () => {
@@ -582,10 +716,38 @@ describe('isStructuredPurpose', () => {
     expect(isStructuredPurpose('brief')).toBe(false);
     expect(isStructuredPurpose('review')).toBe(true);
     expect(isStructuredPurpose('understand-code')).toBe(true);
+    expect(isStructuredPurpose('tour-code')).toBe(true);
     expect(isStructuredPurpose('card')).toBe(true);
     expect(isStructuredPurpose('card-layout')).toBe(true);
     expect(isStructuredPurpose('resources')).toBe(true);
     expect(isStructuredPurpose('plan')).toBe(false);
     expect(isStructuredPurpose(undefined)).toBe(false);
   });
+});
+
+describe('Resources panel attribution', () => {
+  it.each(['claude', 'codex'] as const)(
+    'counts a %s helper toward its task until it exits',
+    (provider) => {
+      const proc = Object.assign(mockProc(), { pid: 4242 });
+      const win = {
+        isDestroyed: () => false,
+        webContents: { send: vi.fn() },
+      } as unknown as BrowserWindow;
+      askAboutCode(win, {
+        requestId: `owned-${provider}`,
+        channelId: 'test',
+        prompt: 'Explain this code',
+        cwd: '/tmp',
+        provider,
+        taskId: 'task-1',
+      });
+      expect(getOwnedProcessRoots()).toEqual([
+        { pid: 4242, owner: { kind: 'task', taskId: 'task-1' } },
+      ]);
+      proc.emit('exit', 0, null);
+      proc.emit('close', 0);
+      expect(getOwnedProcessRoots()).toEqual([]);
+    },
+  );
 });

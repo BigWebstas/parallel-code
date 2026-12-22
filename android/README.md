@@ -1,11 +1,11 @@
 # Parallel Code for Android
 
-Native companion app for the desktop's **Connect Phone** (Remote Access) feature. It talks to the same HTTP/WebSocket API as the phone web UI in `src/remote/`.
+Native companion app for the desktop's **Connect phone** (Remote Access) feature. It talks to the same HTTP/WebSocket API as the phone web UI in `src/remote/`.
 
 ## What it does
 
-- **Connect:** scan the QR code in Connect Phone, or paste the link under it. This gives a view-only token.
-- **Pair:** enter the six-digit code from Connect Phone to get a paired token, which may type into terminals. "Keep this phone authorized" asks the desktop to remember the phone across restarts.
+- **Connect:** scan the QR code in Connect phone, or paste the link under it. This gives a view-only token.
+- **Pair:** enter the six-digit code from Connect phone to get a paired token, which may type into terminals. "Keep this phone authorized" asks the desktop to remember the phone across restarts.
 - **Several computers:** link more than one desktop (for example the installed app and a dev build, or two machines) and switch between them in Settings → Computers; each keeps its own pairing.
 - **Agents:** the desktop's task board as one column: the same lanes in the same order (Needs you, Stopped, Working, In pull request, Ready to merge, Done, Snoozed & minimized), with each project's **Project chat** pinned above the tasks and each card showing its status (including **Suspended** for tasks waiting to be resumed on launch, and **Not running** / waiting message count for Project chat), last line, project icon and, once a PR is open, a PR row with what its checks say and whether the desktop is babysitting it. Search by task, project, or agent name, and narrow it with the All / Needs you / Stopped chips. The list sits under the desktop's Claude, Codex, and Antigravity 5-hour and weekly usage meters (hidden on desktops without `/api/mobile/usage`).
 - **Minimized tasks:** tasks minimized on the desktop stay under Needs you while they need you; the others fill the Snoozed & minimized lane when Settings → Show minimized tasks is on.
@@ -20,13 +20,14 @@ Native companion app for the desktop's **Connect Phone** (Remote Access) feature
 - **Quick replies and voice:** saved replies above the built-in chat's reply box and behind the star button at the start of the terminal’s quick keys (edit them in Settings), and a mic button in the reply field that dictates with Android's speech recognizer.
 - **Widget:** a home-screen widget with the agents that need you and the usage meters, updated while the app is connected. Settings → Widget sets its background transparency (opaque, 75%, 50% or 25%; the border fades with the card, so your wallpaper shows through) and its card color (Obsidian, Slate or Light, each with text colors that stay readable).
 - **Notes:** read a task's notes panel; edit and save it once paired.
-- **New task:** pick a project, agent and model, then describe the work; needs pairing.
+- **New task:** pick a project, agent, model and reasoning level, then describe the work; needs pairing.
 - **Notifications:** optional, in Settings. A foreground service keeps the connection open in the background and notifies when an agent needs input, hits an error, or finishes (each can be turned off); tapping one opens that agent.
 - **PR checks:** a task with an open pull request shows what its checks say: **CI failed** (red, listed under Needs you), **CI running**, or **Ready to merge**. Once paired, **Fix CI** on a task with failed checks loads the failed checks and their log tails from the desktop into an editable prompt; read it, since the logs come from GitHub, then send it to the agent.
 - **Continue in cloud:** from the ⋮ menu on an agent’s screen, for Claude Code tasks outside Docker; needs pairing. Edit the prompt, optionally push the branch first, and the desktop starts a claude.ai cloud session from the task's branch. Follow it in the Claude app or on claude.ai/code; the local agent keeps running.
 - **Close task:** from the ⋮ menu on an agent’s screen, next to Merge and Fix CI; needs pairing. Like the desktop, it warns before losing uncommitted or unmerged work.
 
-- **Built-in chat:** read the conversation (including shell commands, file diffs, live plan progress, elapsed time, and context window usage), switch between Chat, Changes, and Notes tabs, pick the model and reasoning effort, send messages, stop the agent, merge or close the task, and answer approvals and questions once paired. Attaching images stays on the computer.
+- **Built-in chat:** read the conversation (including shell commands, file diffs, live plan progress, elapsed time, and context window usage), switch between Chat, Changes, and Notes tabs, pick the model and reasoning effort (below the message box, while the agent is not working; hidden when the desktop reports no choices), send messages, stop the agent, merge or close the task, and answer approvals and questions once paired. Attaching images stays on the computer.
+- **Files in the chat:** tap a link, an embedded image, or a path in inline code with a folder and an extension (`src/app.ts:12`) in an agent's message to open that image, text, code or Markdown file from the task's folder. Paths in plain text and bare names such as `README.md` are not links. Text files need pairing; files outside the folder, files that usually hold secrets (such as `.env`) and links to `localhost` do not open. Text is cut off after 4 MB.
 
 ## Looks
 
@@ -109,7 +110,7 @@ The release title starts with `Android`, which Obtainium filters on, and the APK
 QR scanning uses the Google Play services code scanner, so the app needs no camera permission. On phones without Play services, paste the link instead.
 
 After changing scanner dependencies or R8 rules, smoke-test a **minified release APK** on a device
-with Google Play services: tap **Scan QR code**, cancel and reopen it, then scan a Connect Phone QR
+with Google Play services: tap **Scan QR code**, cancel and reopen it, then scan a Connect phone QR
 code. Confirm that the scanner opens and the connection flow continues without a crash. Debug
 builds and JVM unit tests do not exercise R8's removal of the ML Kit registrar constructors.
 If the scanner is unavailable, the app must stay open and offer the paste-link fallback.
@@ -118,23 +119,24 @@ If the scanner is unavailable, the app must stay open and offer the paste-link f
 
 See `electron/remote/server.ts` and `electron/remote/protocol.ts`.
 
-| Step         | Request                                                                                                                       |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| Pair         | `POST /api/pair/verify` with `Authorization: Bearer <token>` and `{ pin, remember }`; returns `{ token }`                     |
-| Connect      | WebSocket `/ws`; first message `{ type: "auth", token }`. The paired token is used when present                               |
-| Watch        | `subscribe` / `unsubscribe`; the server sends `scrollback`, then `output` (base64 PTY bytes)                                  |
-| View size    | `view-size` with `{ cols, rows }` (paired) while a terminal is open; without them, or on disconnect, the desktop size returns |
-| Scroll       | `scroll` with `{ lines, col, row }` (paired) over a full-screen agent; the desktop sends it mouse-wheel turns                 |
-| Projects     | `GET /api/mobile/projects` (paired)                                                                                           |
-| Agents       | `GET /api/mobile/agents` (paired) → `[{ id, name, isDefault, models }]`; `403` on older desktops                              |
-| New task     | `POST /api/mobile/tasks` with `{ projectId, name, prompt, agentId?, model? }` (paired); returns `{ taskId }`                  |
-| Usage        | `GET /api/mobile/usage`; the desktop status bar's snapshot, readable view-only                                                |
-| Notes        | `GET` / `PUT /api/mobile/notes/<taskId>` with `{ notes }`; reading works view-only, saving needs pairing                      |
-| Close task   | `POST /api/mobile/tasks/<taskId>/close` with `{ force }` (paired); `409` with `{ warnings }` when work would be lost          |
-| Changes      | `GET /api/mobile/tasks/<taskId>/diff` → `{ diff, truncated, unsupported }`; readable view-only                                |
-| Reply        | `input` with `submit: true` and a `requestId`; confirmed by `input-result`                                                    |
-| Close `4001` | Paired token rejected: drop it and reconnect view-only. QR token rejected: scan again                                         |
-| Close `4003` | Typing rights lost: drop the paired token                                                                                     |
-| HTTP 401     | On a paired-token request: drop the paired token and reconnect view-only                                                      |
+| Step         | Request                                                                                                                                      |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pair         | `POST /api/pair/verify` with `Authorization: Bearer <token>` and `{ pin, remember }`; returns `{ token }`                                    |
+| Connect      | WebSocket `/ws`; first message `{ type: "auth", token }`. The paired token is used when present                                              |
+| Watch        | `subscribe` / `unsubscribe`; the server sends `scrollback`, then `output` (base64 PTY bytes)                                                 |
+| View size    | `view-size` with `{ cols, rows }` (paired) while a terminal is open; without them, or on disconnect, the desktop size returns                |
+| Scroll       | `scroll` with `{ lines, col, row }` (paired) over a full-screen agent; the desktop sends it mouse-wheel turns                                |
+| Projects     | `GET /api/mobile/projects` (paired)                                                                                                          |
+| Agents       | `GET /api/mobile/agents` (paired) → `[{ id, name, isDefault, models, efforts, configuredModel, configuredEffort }]`; `403` on older desktops |
+| New task     | `POST /api/mobile/tasks` with `{ projectId, name, prompt, agentId?, model?, effort? }` (paired); returns `{ taskId }`                        |
+| Usage        | `GET /api/mobile/usage`; the desktop status bar's snapshot, readable view-only                                                               |
+| Notes        | `GET` / `PUT /api/mobile/notes/<taskId>` with `{ notes }`; reading works view-only, saving needs pairing                                     |
+| Close task   | `POST /api/mobile/tasks/<taskId>/close` with `{ force }` (paired); `409` with `{ warnings }` when work would be lost                         |
+| Changes      | `GET /api/mobile/tasks/<taskId>/diff` → `{ diff, truncated, unsupported }`; readable view-only                                               |
+| Reply        | `input` with `submit: true` and a `requestId`; confirmed by `input-result`                                                                   |
+| Chat model   | `chat-action` `selectModel` with `{ model, reasoningEffort? }` (paired); choices come from `models` in `chat-state`                          |
+| Close `4001` | Paired token rejected: drop it and reconnect view-only. QR token rejected: scan again                                                        |
+| Close `4003` | Typing rights lost: drop the paired token                                                                                                    |
+| HTTP 401     | On a paired-token request: drop the paired token and reconnect view-only                                                                     |
 
 Remote Access serves plain HTTP on the LAN or Tailscale address, so the app allows cleartext traffic. Credentials live in app-private storage and are excluded from backups and device transfer.

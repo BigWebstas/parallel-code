@@ -17,7 +17,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -60,7 +63,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -85,9 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.core.tween
@@ -101,15 +102,15 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.FastOutSlowInEasing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.mikepenz.markdown.m3.Markdown
-import com.mikepenz.markdown.m3.markdownTypography
-import com.mikepenz.markdown.model.rememberMarkdownState
 import org.json.JSONObject
 
 /** Tool output past this is cut on the phone; the desktop shows all of it. */
 private const val MAX_TOOL_OUTPUT = 4000
 
 private enum class ChatTab(val label: String) { CHAT("Chat"), CHANGES("Changes"), NOTES("Notes") }
+
+/** Enough of a proposed change to judge it at a glance, as on the desktop; the rest is one tap away. */
+private const val DIFF_PREVIEW_LINES = 40
 
 /** A task whose agent runs in the desktop's built-in chat, as in the phone web UI's ChatDetail. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,6 +136,8 @@ fun ChatScreen(
     var merging by remember { mutableStateOf(false) }
     // The task id, held from the click: a reconnect blanking `agent` must not drop the user's edits.
     var fixingCiTask by rememberSaveable { mutableStateOf<String?>(null) }
+    // The files opened from this chat, each from a link in the one before it; the last one shows.
+    var openFiles by rememberSaveable { mutableStateOf(listOf<FileLink>()) }
     val agentName = agent?.agentName ?: "The agent"
     val canSend = state.canControl && state.status == ConnectionStatus.CONNECTED
     val suspended = agent?.suspended == true
@@ -148,6 +151,17 @@ fun ChatScreen(
                 merging = false
                 onBack()
             },
+        )
+    }
+
+    val openFile = openFiles.lastOrNull()
+    if (agent != null && openFile != null) {
+        FileViewer(
+            taskId = agent.taskId,
+            link = openFile,
+            client = client,
+            onOpenFile = { openFiles = openFiles + it },
+            onBack = { openFiles = openFiles.dropLast(1) },
         )
     }
 
@@ -309,6 +323,7 @@ fun ChatScreen(
                                             .put("answers", JSONObject(answers))
                                         client.sendChatAction(agentId, "respond", params)
                                     },
+                                    openFile = { openFiles = openFiles + it },
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -413,6 +428,7 @@ internal fun ChatTranscript(
     agentName: String,
     canRespond: Boolean,
     respond: suspend (ChatRequest, String, Map<String, String>) -> Unit,
+    openFile: (FileLink) -> Unit,
     modifier: Modifier,
 ) {
     val list = remember(agentId) {
@@ -453,7 +469,8 @@ internal fun ChatTranscript(
                     "user" -> UserMessage(item.text)
                     "shell" -> ShellMessage(item)
                     "tool" -> ToolItem(item)
-                    else -> AssistantMessage(item.text)
+                    "thinking" -> ThinkingItem(item)
+                    else -> AgentMarkdown(item.text, openFile, Modifier.fillMaxWidth())
                 }
             }
         }
@@ -522,51 +539,6 @@ private fun TypingIndicator(modifier: Modifier) {
                         alpha = 0.4f + 0.6f * lift
                     }
                     .background(AppTheme.extra.textMuted, CircleShape),
-            )
-        }
-    }
-}
-
-@Composable
-private fun AssistantMessage(text: String) {
-    val uriHandler = LocalUriHandler.current
-    val messageLinks = remember(uriHandler) {
-        object : UriHandler {
-            override fun openUri(uri: String) {
-                // Desktop file references and arbitrary app schemes cannot open on the phone.
-                if (!uri.startsWith("https://", ignoreCase = true) &&
-                    !uri.startsWith("http://", ignoreCase = true) &&
-                    !uri.startsWith("mailto:", ignoreCase = true)) return
-                try {
-                    uriHandler.openUri(uri)
-                } catch (_: IllegalArgumentException) {
-                    // Malformed links or a missing URL handler must not close the conversation.
-                } catch (_: ActivityNotFoundException) {
-                    // No installed app can handle this link.
-                }
-            }
-        }
-    }
-    CompositionLocalProvider(LocalUriHandler provides messageLinks) {
-        SelectionContainer {
-            Markdown(
-                // Keep the previous rendering visible while a streamed update parses.
-                markdownState = rememberMarkdownState(text, retainState = true),
-                modifier = Modifier.fillMaxWidth(),
-                typography = markdownTypography(
-                    h1 = MaterialTheme.typography.headlineSmall,
-                    h2 = MaterialTheme.typography.titleLarge,
-                    h3 = MaterialTheme.typography.titleMedium,
-                    h4 = MaterialTheme.typography.titleSmall,
-                    h5 = MaterialTheme.typography.titleSmall,
-                    h6 = MaterialTheme.typography.titleSmall,
-                    text = MaterialTheme.typography.bodyMedium,
-                    paragraph = MaterialTheme.typography.bodyMedium,
-                    ordered = MaterialTheme.typography.bodyMedium,
-                    bullet = MaterialTheme.typography.bodyMedium,
-                    list = MaterialTheme.typography.bodyMedium,
-                ),
-                error = { Text(text, style = MaterialTheme.typography.bodyMedium) },
             )
         }
     }
@@ -884,6 +856,72 @@ private fun ChatProgressBar(chat: ChatState) {
     }
 }
 
+/** What the agent shared of its reasoning, folded to its first line until tapped, as on the desktop. */
+@Composable
+private fun ThinkingItem(item: ChatItem) {
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
+    Text(
+        if (open) item.text else "Thinking · ${item.text.trim().lineSequence().first().replace("**", "")}",
+        Modifier
+            .fillMaxWidth()
+            .clickable { open = !open }
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.bodySmall,
+        color = AppTheme.extra.textMuted,
+        maxLines = if (open) Int.MAX_VALUE else 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** The desktop's DiffView for a proposed edit: the file, its line counts, and its lines tinted by kind. */
+@Composable
+private fun RequestDiff(diff: ChatDiff) {
+    var expanded by remember(diff) { mutableStateOf(false) }
+    val lines = remember(diff.diff) { diff.diff.lines() }
+    val small = MaterialTheme.typography.bodySmall
+    Column(Modifier.fillMaxWidth().border(BorderStroke(1.dp, AppTheme.extra.borderSubtle), MaterialTheme.shapes.small)) {
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(diff.path, Modifier.weight(1f, fill = false), fontFamily = AppFonts.mono, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("+${diff.added}", color = AppTheme.extra.success, style = small)
+            Text("−${diff.removed}", color = MaterialTheme.colorScheme.error, style = small)
+        }
+        // Long lines scroll sideways, and every line's tint still spans the whole card.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            Column(Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth).width(IntrinsicSize.Max)) {
+                (if (expanded) lines else lines.take(DIFF_PREVIEW_LINES)).forEach { DiffLine(it) }
+            }
+        }
+        if (lines.size > DIFF_PREVIEW_LINES) {
+            Text(
+                if (expanded) "Show less" else "Show all ${lines.size} lines",
+                Modifier.clickable { expanded = !expanded }.padding(8.dp),
+                color = MaterialTheme.colorScheme.primary,
+                style = small,
+            )
+        }
+    }
+}
+
+/** One unified-diff line; the +/- prefix stays so the kind does not rest on colour alone. */
+@Composable
+private fun DiffLine(line: String) {
+    val hunk = line.startsWith("@@")
+    val tint = when {
+        line.startsWith("+") -> AppTheme.extra.diffAddBg
+        line.startsWith("-") -> AppTheme.extra.diffRemoveBg
+        else -> Color.Transparent
+    }
+    Text(
+        if (hunk) "⋯" else line,
+        Modifier.fillMaxWidth().background(tint).padding(horizontal = 8.dp),
+        fontFamily = AppFonts.mono,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        color = if (hunk) AppTheme.extra.textMuted else MaterialTheme.colorScheme.onSurface,
+        softWrap = false,
+    )
+}
+
 /** The desktop's RequestCard: an approval to allow or decline, or questions to answer. */
 @Composable
 private fun RequestCard(
@@ -939,6 +977,7 @@ private fun RequestCard(
         )
         if (!isQuestion) {
             Text(request.text, style = MaterialTheme.typography.bodyMedium)
+            request.diffs.forEach { RequestDiff(it) }
             request.details?.let { details ->
                 Text(
                     if (showDetails) "Hide details" else "Details",
@@ -1343,7 +1382,7 @@ private fun ChatSettingsBar(
     onReloadModels: () -> Unit,
 ) {
     val selected = selectedChatModel(chat)
-    val efforts = selected?.supportedReasoningEfforts.orEmpty()
+    val efforts = selected?.reasoningEfforts.orEmpty()
     val effort = effectiveReasoningEffort(chat)
     val permission = chat.permissionMode?.takeIf { it != "default" }
     if (chat.models.isEmpty() && chat.modelsError == null && chat.contextUsage == null && permission == null) return
@@ -1399,21 +1438,14 @@ private fun ChatSettingsBar(
                     )
                     DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
                         efforts.forEach { option ->
-                            val active = option.reasoningEffort == effort
+                            val active = option == effort
                             DropdownMenuItem(
                                 text = {
                                     Column {
                                         Text(
-                                            reasoningEffortLabel(option.reasoningEffort),
+                                            reasoningEffortLabel(option),
                                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                         )
-                                        if (option.description.isNotBlank()) {
-                                            Text(
-                                                option.description,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = AppTheme.extra.textMuted,
-                                            )
-                                        }
                                     }
                                 },
                                 trailingIcon = if (active) {
@@ -1421,7 +1453,7 @@ private fun ChatSettingsBar(
                                 } else null,
                                 onClick = {
                                     effortMenu = false
-                                    if (!active) onSelectModel(selected.model, option.reasoningEffort)
+                                    if (!active) onSelectModel(selected.model, option)
                                 },
                             )
                         }
