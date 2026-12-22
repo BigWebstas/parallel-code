@@ -179,6 +179,7 @@ describe('buildAnnotationPrompt', () => {
 
 describe('annotations file and asking', () => {
   let root: string;
+  let binDir: string;
   let fakeAgent: string;
   const events: DocumentAnnotationEvent[] = [];
   const win = {
@@ -188,7 +189,7 @@ describe('annotations file and asking', () => {
 
   beforeAll(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-docws-ann-'));
-    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-docws-ann-bin-'));
+    binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-docws-ann-bin-'));
     // Prove read-only tools were requested and answer.
     fakeAgent = writeFakeAgent(
       binDir,
@@ -203,6 +204,7 @@ emit({ type: 'result', subtype: 'success', session_id: 's', result: 'The passage
 
   afterAll(() => {
     fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
   });
 
   it('round-trips annotations and keeps a pending answer across edits', async () => {

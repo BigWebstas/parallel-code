@@ -239,7 +239,10 @@ function askAboutCodeClaude(
       // context there (status, recent commits) leads Haiku to answer a vague
       // prompt such as "what should we do next?" instead of naming it. A card
       // draft runs in whichever project comes first, so that repo stays out of it too.
-      args.purpose === 'task-name' || args.purpose === 'card-layout' || args.purpose === 'resources'
+      args.purpose === 'task-name' ||
+      args.purpose === 'task-block' ||
+      args.purpose === 'card-layout' ||
+      args.purpose === 'resources'
         ? '--system-prompt'
         : '--append-system-prompt',
       askCodeSystemPrompt(args.purpose),

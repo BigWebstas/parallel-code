@@ -66,7 +66,7 @@ vi.mock('../ipc/tasks.js', () => ({ deleteTask: mocks.remove }));
 vi.mock('./worktree-diff.js', () => ({ getWorktreeDiff: mocks.worktreeDiff }));
 vi.mock('./canvas-config.js', () => ({
   canConfigureCanvasMcp: (command: string, args: string[]) =>
-    command === 'codex' && !args.includes('--mcp-config'),
+    ['codex', 'claude'].includes(command) && !args.includes('--mcp-config'),
 }));
 const { DelegationService, listedWorktree } = await import('./delegation.js');
 const { linkChatSession } = await import('../chat/peer-sessions.js');
@@ -936,6 +936,34 @@ describe('delegation authority and creation', () => {
     );
   });
 
+  it("hands a child the skip args its agent's definition names", async () => {
+    await register('parent', { agentCommand: 'codex', agentSkipArgs: ['--auto'] });
+    await service.create(assignment());
+    expect(core.createTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentCommand: 'codex', agentSkipArgs: ['--auto'] }),
+    );
+    expect(service.getTask('child')?.agentSkipArgs).toEqual(['--auto']);
+  });
+
+  it.each([
+    { name: 'own skip args', extra: { agentSkipArgs: ['--own'] }, expected: ['--own'] },
+    { name: 'own args only', extra: { agentArgs: ['--verbose'] }, expected: ['--auto'] },
+    { name: 'another command', extra: { agentCommand: 'claude' }, expected: undefined },
+  ])('resolves skip args for an assignment with $name', async ({ extra, expected }) => {
+    await register('parent', { agentCommand: 'codex', agentSkipArgs: ['--auto'] });
+    await service.create(assignment(extra));
+    expect(core.createTask.mock.calls[0][0].agentSkipArgs).toEqual(expected);
+    expect(service.getTask('child')?.agentSkipArgs).toEqual(expected);
+  });
+
+  it('accepts a task without skip args and rejects malformed ones', async () => {
+    await register('parent');
+    await expect(service.create(assignment())).resolves.toMatchObject({ taskId: 'child' });
+    await expect(register('bad', { agentSkipArgs: [1] as unknown as string[] })).rejects.toThrow(
+      'Invalid agent arguments',
+    );
+  });
+
   it('rejects a malformed land_self from an automatic child before landing anything', async () => {
     await register('parent');
     await register('child', { parentTaskId: 'parent', integrationPolicy: 'automatic' });
@@ -1363,6 +1391,59 @@ describe('held peer messages and access', () => {
       state: 'closed',
       deliveryFailed: true,
       reason: expect.stringContaining('Claude chat stopped'),
+    });
+  });
+
+  describe('what the panel shows for a message to a chat', () => {
+    let parent: SessionCaller;
+    let chat: SessionCaller;
+    const shown = () =>
+      service.state('peer').messages.map(({ toChat, reason }) => ({ toChat, reason }));
+
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      await register('parent');
+      await register('peer');
+      policy(true);
+      parent = session('parent');
+      chat = session('peer', 'chat-instance');
+      chat.agentId = 'chat-canvas-id';
+      const busyChat = fakeChat([]);
+      busyChat.state.status = 'working';
+      unlinks.push(linkChatSession(chat.agentId, () => busyChat));
+    });
+
+    // The renderer knows no chat session, so only the mark tells it from an ended terminal.
+    it('marks the message, and leaves one to a terminal unmarked', async () => {
+      await send(parent, chat, 'to-chat');
+      await send(parent, session('peer', 'terminal-instance'), 'to-terminal');
+      expect(shown()).toEqual([
+        { toChat: true, reason: 'Recipient is working' },
+        { toChat: undefined, reason: undefined },
+      ]);
+    });
+
+    it('closes the message when the chat ends, instead of keeping its last reason', async () => {
+      await send(parent, chat);
+      // What a closing chat does to its session.
+      for (const unlink of unlinks.splice(0)) unlink();
+      sessions = sessions.filter((entry) => entry !== chat);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(shown()).toEqual([]);
+    });
+
+    it('drops an ended pause from a message behind the first', async () => {
+      await send(parent, chat, 'first');
+      await send(parent, chat, 'second');
+      await service.request({ action: 'pause', taskId: 'peer', paused: true });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(shown().map(({ reason }) => reason)).toEqual([
+        'Delivery is paused',
+        'Delivery is paused',
+      ]);
+      await service.request({ action: 'pause', taskId: 'peer', paused: false });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(shown().map(({ reason }) => reason)).toEqual(['Recipient is working', undefined]);
     });
   });
 
@@ -2768,6 +2849,69 @@ describe('project coordinator', () => {
     await expect(send(owned, lead, 'back')).rejects.toThrow('scope');
   });
 
+  it('reads the other open tasks with peer access, and messages only those it follows', async () => {
+    const lead = await coordinator();
+    await register('other');
+    await register('checkout', { gitIsolation: 'direct', worktreePath: '/repo' });
+    await register('owned', { createdByTaskId: coordinatorId });
+    const other = session('other');
+    session('checkout');
+    session('owned');
+    const read = () =>
+      service.callTool(lead, 'get_agent_output', {
+        agentId: other.agentId,
+        sessionInstanceId: other.sessionInstanceId,
+      });
+    policy(true);
+
+    await expect(service.callTool(lead, 'list_agent_sessions', {})).resolves.toEqual([
+      expect.objectContaining({ taskId: 'other', readOnly: true }),
+      expect.objectContaining({ taskId: 'checkout', readOnly: true }),
+      expect.objectContaining({ taskId: 'owned', readOnly: false }),
+    ]);
+    await expect(read()).resolves.toMatchObject({ output: 'Hello peer' });
+    await expect(send(lead, other)).rejects.toThrow('hand it to you');
+    expect(service.state('other').messages).toEqual([]);
+
+    // The hand-over is what lets it write; taking the task back leaves the reading.
+    await service.request({ action: 'handOver', taskId: 'other', to: coordinatorId });
+    await expect(send(lead, other)).resolves.toMatchObject({ state: 'waiting' });
+    await service.request({ action: 'handOver', taskId: 'other', to: null });
+    await expect(send(lead, other, 'again')).rejects.toThrow('hand it to you');
+    await expect(read()).resolves.toMatchObject({ output: 'Hello peer' });
+
+    policy(false);
+    await expect(read()).rejects.toThrow('scope');
+  });
+
+  it('reads no sub-task, page agent, closing task or other project with peer access', async () => {
+    const lead = await coordinator();
+    const page = { gitIsolation: 'none' as const, worktreePath: '/repo', branchName: '' };
+    await register('gh-agent-project', page);
+    await register('parent');
+    service.registerChild(childRecord());
+    await register('closing');
+    Object.assign(service.getTask('closing') ?? {}, { closing: true });
+    await register('foreign', { projectId: 'elsewhere', projectRoot: '/elsewhere' });
+    const github = { ...session('gh-agent-project'), capabilities: lead.capabilities };
+    for (const taskId of ['parent', 'child', 'closing', 'foreign']) session(taskId);
+    policy(true);
+    service.updatePolicy({
+      projectId: 'elsewhere',
+      projectName: 'Elsewhere',
+      allowPeerAccess: true,
+    });
+
+    await expect(service.callTool(lead, 'list_agent_sessions', {})).resolves.toEqual([
+      expect.objectContaining({ taskId: 'parent', readOnly: true }),
+    ]);
+    await expect(service.callTool(lead, 'list_created_tasks', {})).resolves.toEqual([
+      expect.objectContaining({ taskId: 'parent', readOnly: true }),
+    ]);
+    // The GitHub page's agent coordinates nothing, so it reads nothing.
+    await expect(service.callTool(github, 'list_agent_sessions', {})).resolves.toEqual([]);
+  });
+
   it('holds its messages to a task the user paused', async () => {
     const lead = await coordinator();
     await register('owned', { createdByTaskId: coordinatorId });
@@ -3110,6 +3254,41 @@ describe('project coordinator', () => {
     ).rejects.toMatchObject({ statusCode: 403 });
   });
 
+  it('lists the other open tasks as read-only with peer access, after those it follows', async () => {
+    const lead = await coordinator();
+    await register('other');
+    // Its agents are stopped: nothing to read, but still work Project chat could duplicate.
+    await register('minimized');
+    await register('owned', { createdByTaskId: coordinatorId });
+    session('other');
+    policy(true);
+
+    const listed = (await service.callTool(lead, 'list_created_tasks', {})) as unknown[];
+    expect(listed).toEqual([
+      expect.objectContaining({ taskId: 'owned', createdBy: 'project-chat' }),
+      expect.objectContaining({
+        taskId: 'other',
+        readOnly: true,
+        sessions: [{ agentId: 'agent-other', sessionInstanceId: 'instance-other' }],
+      }),
+      expect.objectContaining({ taskId: 'minimized', readOnly: true, sessions: [] }),
+    ]);
+    // Marked only where it limits something, and no claim about who started a task it was not given.
+    expect(listed[0]).not.toHaveProperty('readOnly');
+    expect(listed[1]).not.toHaveProperty('createdBy');
+  });
+
+  it('leaves out a task whose access ended while the app answered', async () => {
+    const lead = await coordinator();
+    await register('other');
+    await register('handed', { handedToTaskId: coordinatorId });
+    policy(true);
+    const answer = service.callTool(lead, 'list_created_tasks', {});
+    policy(false);
+    await service.request({ action: 'handOver', taskId: 'handed', to: null });
+    await expect(answer).resolves.toEqual([]);
+  });
+
   // Without the session IDs Project chat could not read a Chat task's answer or prompt it.
   it('gives the session IDs of a task it follows whose agent runs in the Chat view', async () => {
     const lead = await coordinator();
@@ -3153,6 +3332,8 @@ describe('project coordinator', () => {
       impacts: [],
     });
     expect(mergeImpact).toHaveBeenCalledWith({ coordinatorTaskId: coordinatorId, taskId: 'owned' });
+    // Not even with peer access, which only lets it read the task.
+    policy(true);
     await expect(service.callTool(lead, 'merge_impact', { taskId: 'other' })).rejects.toMatchObject(
       { statusCode: 403 },
     );
@@ -3325,6 +3506,16 @@ describe('project coordinator', () => {
           card: 'Login flow',
         }),
       ).rejects.toThrow('Only Project chat starts tasks from cards');
+      // Nor choose a model: that is for the user, who asks Project chat for one.
+      await expect(
+        service.callTool(page, 'create_task', {
+          requestId: 'r3',
+          relation: 'independent',
+          name: 'Fix auth',
+          prompt: 'Fix the login flow',
+          model: 'haiku',
+        }),
+      ).rejects.toThrow('Only Project chat chooses a model or effort for its tasks');
     });
 
     it('starts or proposes Project chat’s task from a plan card', async () => {
@@ -3359,6 +3550,71 @@ describe('project coordinator', () => {
       await expect(fromCard('r3', 'Login\nflow')).rejects.toMatchObject({
         message: 'card must be one line: the title of a card on KANBAN.md',
         statusCode: 400,
+      });
+    });
+
+    it('passes on the model and effort Project chat asks for, started or proposed', async () => {
+      const lead = await coordinator();
+      const withModel = (requestId: string, choice: Record<string, unknown>) =>
+        service.callTool(lead, 'create_task', {
+          requestId,
+          relation: 'independent',
+          name: 'Fix auth',
+          prompt: 'Fix the login flow',
+          ...choice,
+        });
+      confirmTasks(false);
+      createIndependent.mockResolvedValueOnce({ taskId: 'direct' });
+      await expect(withModel('r1', { model: 'haiku', effort: 'low' })).resolves.toMatchObject({
+        taskId: 'direct',
+      });
+      expect(createIndependent).toHaveBeenCalledWith(
+        expect.objectContaining({ creatorTaskId: coordinatorId, model: 'haiku', effort: 'low' }),
+      );
+      // The model is part of the assignment a request id stands for.
+      await expect(withModel('r1', { model: 'opus' })).rejects.toThrow('Request ID reused');
+
+      confirmTasks(true);
+      await expect(withModel('r2', { effort: 'high' })).resolves.toMatchObject({
+        status: 'awaiting_approval',
+      });
+      expect(taskProposals).toHaveBeenCalledWith({
+        action: 'propose',
+        creatorTaskId: coordinatorId,
+        requestId: 'r2',
+        name: 'Fix auth',
+        prompt: 'Fix the login flow',
+        effort: 'high',
+      });
+      await expect(withModel('r3', { model: 7 })).rejects.toMatchObject({ statusCode: 400 });
+
+      // The app knows the agent's own model as an empty one, and answers what the card shows.
+      taskProposals.mockResolvedValueOnce({
+        status: 'awaiting_approval',
+        proposalId,
+        effort: 'high',
+      });
+      await expect(withModel('r4', { model: 'default' })).resolves.toEqual({
+        status: 'awaiting_approval',
+        proposalId,
+        effort: 'high',
+        relation: 'independent',
+        message: expect.any(String),
+      });
+      expect(taskProposals).toHaveBeenLastCalledWith(
+        expect.objectContaining({ requestId: 'r4', model: '' }),
+      );
+    });
+
+    it('says what is true of a card still waiting when the user no longer confirms tasks', async () => {
+      const lead = await coordinator();
+      confirmTasks(false);
+      const card = { status: 'awaiting_approval' as const, proposalId, model: 'haiku' };
+      createIndependent.mockResolvedValueOnce({ proposal: card });
+      await expect(create(lead, 'r1')).resolves.toEqual({
+        ...card,
+        relation: 'independent',
+        message: expect.not.stringContaining('confirms tasks'),
       });
     });
 
