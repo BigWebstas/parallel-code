@@ -1,12 +1,13 @@
 // Task reports: what happened to the tasks Project chat follows, so it can
 // follow up without polling them. The renderer watches what the Board shows
 // for each followed task and records a report when the task finishes a turn,
-// starts waiting on the user, reports its work done, fails, exits, or opens a
-// Finish request. Reports gather for 30 seconds per project, the newest per
-// task, then become one batch: staged above Project chat's prompt box for the
+// starts waiting on the user, reports its work done, fails, exits, opens a
+// Finish request, or can be merged. Reports gather for 30 seconds per project, the
+// newest per task, then become one batch: staged above Project chat's prompt box for the
 // user, or sent through the outbox with "Send task reports automatically".
-// Automatic sending holds routine reports, such as a finished turn, until a
-// report that needs a decision goes out or they have waited 10 minutes.
+// Automatic sending holds routine reports, such as a finished turn without a
+// question, until a report that needs a decision goes out or they have waited
+// 10 minutes.
 
 import { createEffect, createRoot, on } from 'solid-js';
 import { quotableText } from '../../electron/shared/memory';
@@ -30,6 +31,7 @@ import { isAgentSuspended } from './agent-suspend';
 import { setStore, store } from './core';
 import { triggerFocus } from './focused-panel';
 import { showNotification } from './notification';
+import { pullRequestsLane } from './pr-checks-state';
 import { projectChatSettingOn } from '../lib/project-chat';
 import { projectChatSettings } from './project-chat';
 import {
@@ -37,6 +39,7 @@ import {
   sendToProjectChat,
   taskReportsOptions,
 } from './project-chat-send';
+import { taskPrsChecks, toldPrsReady } from './task-prs';
 import { setPrefillPrompt } from './tasks';
 import type { Task } from './types';
 
@@ -49,6 +52,8 @@ export interface ReportedState {
   finishRequestAt?: number;
   /** Every agent exited, not suspended. */
   exited: boolean;
+  /** The commits Babysit last found ready to merge. */
+  readyHeads?: string;
 }
 
 /** The report a change in a followed task calls for; null when none does. */
@@ -77,6 +82,7 @@ function reportedState(task: Task): ReportedState {
         const agent = store.agents[id];
         return agent?.status === 'exited' && !isAgentSuspended(agent);
       }),
+    readyHeads: task.prFollowUp?.readyHeads,
   };
 }
 
@@ -168,15 +174,29 @@ export function reportToProjectChat(projectId: string, report: TaskReport): void
 // Superseded once the task works again: the turn, question or review is over.
 const OVER_WHEN_WORKING: ReadonlySet<TaskReportEvent> = new Set(['turn-done', 'waiting', 'review']);
 
+/** Whether a report that the task can be merged no longer holds: it was merged, a newer
+ *  commit has yet to pass, or the PR needs the user again. Right after a restart no
+ *  checks have loaded, so nobody knows and the report stays. */
+function noLongerReady(task: Task): boolean {
+  const checks = taskPrsChecks(task);
+  if (checks.includes(undefined)) return false;
+  return !toldPrsReady(task) || pullRequestsLane(checks, false) === 'needs';
+}
+
 /** Reports as the Board shows their tasks now, without those a working task made moot. */
 function refreshReports(reports: TaskReport[]): TaskReport[] {
   return reports.flatMap((report) => {
     const task = report.taskId ? store.tasks[report.taskId] : undefined;
+    // A task closed meanwhile was merged or given up.
+    if (report.event === 'pr-ready' && (!task || noLongerReady(task))) return [];
     // Closed meanwhile, or not about a task: as it was heard.
     if (!task) return [report];
     if (OVER_WHEN_WORKING.has(report.event) && boardTaskState(task) === 'active') return [];
+    // Its question stays when the reply read now has none: a restart drops the reply, and
+    // the user may have selected another pane. The task's next turn makes a newer report.
+    const heard = report.question && { question: report.question };
     // Refreshed, keeping its key: a hand-over is reported apart from the task's own changes.
-    return [{ ...taskReport(task, report.event, report.at), key: report.key }];
+    return [{ ...heard, ...taskReport(task, report.event, report.at), key: report.key }];
   });
 }
 
@@ -201,11 +221,9 @@ function setStaged(projectId: string, staged: StagedTaskReports | undefined): vo
 export const autoSends = (projectId: string) =>
   projectChatSettingOn(projectChatSettings(projectId), 'autoSendReports');
 
-export function routineReports(projectId: string, reports: TaskReport[]): boolean {
-  const answers = taskReportsOptions(projectId).answerQuestions;
-  return reports.every(
-    (report) => ROUTINE_EVENTS.has(report.event) && !(answers && report.question),
-  );
+/** Whether none of these needs a decision; a finished turn's question does, whoever answers it. */
+export function routineReports(reports: TaskReport[]): boolean {
+  return reports.every((report) => ROUTINE_EVENTS.has(report.event) && !report.question);
 }
 
 function deliverReports(projectId: string, reports: TaskReport[]): void {
@@ -218,7 +236,7 @@ function deliverReports(projectId: string, reports: TaskReport[]): void {
   // the outbox full, the batch stays staged in the tray, where the user sees it.
   if (
     autoSend &&
-    !routineReports(projectId, merged) &&
+    !routineReports(merged) &&
     sendToProjectChat(projectId, { kind: 'reports', reports: merged }) !== 'full'
   ) {
     if (staged) setStaged(projectId, undefined);
@@ -237,6 +255,7 @@ export const ROUTINE_REPORT_HOLD_MS = 10 * 60_000;
 // sending holds them until a decision goes out or they have waited long enough.
 const ROUTINE_EVENTS: ReadonlySet<TaskReportEvent> = new Set([
   'turn-done',
+  'pr-ready',
   'started',
   'dismissed',
   'taken-back',
@@ -304,6 +323,11 @@ export function dismissStagedReports(projectId: string): void {
   setStaged(projectId, undefined);
 }
 
+// Apart from the task's other reports, since it holds whatever the agent does next.
+function reportReady(task: Task): void {
+  reportToProjectChat(task.projectId, { ...taskReport(task, 'pr-ready'), key: `pr:${task.id}` });
+}
+
 /** Watches the tasks Project chat follows and reports their changes. Returns the stop function. */
 export function startProjectChatReports(): () => void {
   const dispose = createRoot((disposeRoot) => {
@@ -328,6 +352,7 @@ export function startProjectChatReports(): () => void {
             if (!before) continue;
             const event = reportEvent(before, now);
             if (event) reportToProjectChat(task.projectId, taskReport(task, event));
+            if (now.readyHeads && now.readyHeads !== before.readyHeads) reportReady(task);
           }
           for (const id of seen.keys()) if (!present.has(id)) seen.delete(id);
         },

@@ -1,8 +1,5 @@
-import { batch, createSignal } from 'solid-js';
+import { createSignal } from 'solid-js';
 import { kanbanAgentTaskId } from '../documents/task-id';
-import { closeBoardChat } from '../store/board-chat';
-import { openLibrary } from '../store/library-page';
-import { closeProjectThread } from '../store/project-thread';
 import { confirm } from '../lib/dialog';
 import { projectChatSettingOn, type ProjectChatSetting } from '../lib/project-chat';
 import { triggerFocus } from '../store/focused-panel';
@@ -19,6 +16,8 @@ import {
   startFreshProjectChatWithHandover,
   writingHandover,
 } from '../store/project-chat-fresh-handover';
+import { openProjectTab } from '../store/project-tab';
+import { setUpProject } from '../store/project-setup';
 import type { Project } from '../store/types';
 import { MoreMenu, type MoreMenuItem } from './chat/MoreMenu';
 import { KebabIcon } from './icons';
@@ -80,12 +79,7 @@ export function ProjectChatMenu(props: { project: Project }) {
   const items = (): MoreMenuItem[] => [
     {
       label: 'Project brief',
-      run: () =>
-        batch(() => {
-          closeBoardChat();
-          openLibrary(props.project.id, 'overview');
-          closeProjectThread();
-        }),
+      run: () => openProjectTab(props.project.id, 'overview'),
     },
     {
       label: 'Plan a goal…',
@@ -93,11 +87,17 @@ export function ProjectChatMenu(props: { project: Project }) {
         'Puts a planning prompt in the prompt box to fill in with your goal; a draft there is kept',
       run: () => planGoal(props.project),
     },
+    {
+      label: 'Set up this project',
+      title:
+        'Project chat reads the repository, then proposes a goal, rules, first tasks and schedules; nothing starts before you answer',
+      run: () => setUpProject(props.project.id),
+    },
     { label: 'Models and reasoning…', run: () => setModelsOpen(true) },
     setting(
       'autoSendReports',
       'Send task reports automatically',
-      'Reports on the tasks Project chat follows go to it on their own, when it is idle; routine ones, such as a finished turn, wait up to 10 minutes for one that needs a decision. Otherwise they wait above its prompt box for you to send',
+      'Reports on the tasks Project chat follows go to it on their own, when it is idle; routine ones, such as a finished turn without a question, wait up to 10 minutes for one that needs a decision. Otherwise they wait above its prompt box for you to send',
     ),
     setting(
       'keepRunning',
@@ -108,6 +108,11 @@ export function ProjectChatMenu(props: { project: Project }) {
       'answerTaskQuestions',
       'Answer routine questions from tasks',
       'When a task it follows ends its turn with a question that the task’s assignment, its card or project memory settles, Project chat answers it and says so in its chat. Questions about scope, cost or data, requests for permission, and prompts a task waits at still come to you',
+    ),
+    setting(
+      'babysitTasks',
+      'Babysit its pull requests',
+      'When a task Project chat created opens a pull request, its failing checks, conflicts and review comments from people who can push to the repository go to the task’s agent. Only for pull requests you opened; turning Babysit off on a task keeps it off for that pull request. Unticking this leaves it on where it is on already',
     ),
     {
       label: 'Confirm tasks before they start',

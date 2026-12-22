@@ -24,7 +24,7 @@ import {
   handoffClaudeTerminal,
 } from './pty.js';
 import { resolveClipboardPaste } from './clipboard-paste.js';
-import { listSiblingImageNames, readImageDataUrl } from './image-file.js';
+import { imageFileExists, listSiblingImageNames, readImageDataUrl } from './image-file.js';
 import { readTaskFile } from '../remote/task-file.js';
 import { listTaskImages, readTaskImage, taskImageError } from '../remote/task-image.js';
 import { openHtmlPage } from '../html-page/register.js';
@@ -147,6 +147,7 @@ import type { TaskSuggestionRequest, TaskSuggestionResult } from '../shared/task
 import type { VisualizationOffer, VisualizationOfferResult } from '../shared/visualization.js';
 import type { FinishRequestInput, FinishRequestResult } from '../shared/finish-request.js';
 import type { DecisionFlagInput } from '../shared/project-chat-decision.js';
+import type { ScheduleProposalInput, ScheduleProposalResult } from '../shared/schedule-proposal.js';
 import {
   buildMcpLaunchArgs,
   isAntigravityCommand,
@@ -185,6 +186,7 @@ import {
   getCommitChangedFiles,
   getCommitDiffs,
 } from './git.js';
+import { commitTimesUnsupported, setKeepCommitTimes } from './commit-times.js';
 import { getMergeImpact } from './git-merge-impact.js';
 import {
   findNestedRepos,
@@ -379,6 +381,7 @@ export function validateStartMCPServerArgs(args: Record<string, unknown>): void 
   }
   if (args.agentCommand !== undefined) assertString(args.agentCommand, 'agentCommand');
   if (args.agentArgs !== undefined) assertStringArray(args.agentArgs, 'agentArgs');
+  if (args.agentSkipArgs !== undefined) assertStringArray(args.agentSkipArgs, 'agentSkipArgs');
   assertOptionalString(args.agentEnvFile, 'agentEnvFile');
   assertOptionalBoolean(args.skipPermissions, 'skipPermissions');
   assertOptionalBoolean(args.propagateSkipPermissions, 'propagateSkipPermissions');
@@ -1518,6 +1521,7 @@ If you allow it, this agent session can start more tasks in that project until t
         tasks?: Record<string, { id: string; name: string }>;
         coordinatorNotificationDelayMs?: unknown;
         maxIndependentTasksPerCreator?: unknown;
+        keepCommitTimes?: unknown;
       };
       if (state.tasks) {
         for (const t of Object.values(state.tasks)) {
@@ -1532,6 +1536,7 @@ If you allow it, this agent session can start more tasks in that project until t
       delegation.setMaxIndependentPerCreator(
         typeof independentLimit === 'number' ? independentLimit : Number.NaN,
       );
+      setKeepCommitTimes(state.keepCommitTimes === true);
     } catch (e) {
       console.warn('Ignoring malformed saved state:', e);
     }
@@ -1663,11 +1668,13 @@ If you allow it, this agent session can start more tasks in that project until t
     validateVerifyCommand(args.command);
     assertOptionalString(args.branchName, 'branchName');
     assertString(args.onOutput?.__CHANNEL_ID__, 'channelId');
+    assertOptionalString(args.onStart?.__CHANNEL_ID__, 'onStart channelId');
     assertOptionalBoolean(args.checkSuite, 'checkSuite');
     if (args.checkSuite) assertString(args.checkId, 'checkId');
     assertOptionalString(args.expectedHeadSha, 'expectedHeadSha');
     assertOptionalBoolean(args.lowPriority, 'lowPriority');
     const channel = `channel:${args.onOutput.__CHANNEL_ID__}`;
+    const startChannel = args.onStart && `channel:${args.onStart.__CHANNEL_ID__}`;
     return verificationRunner.start({
       // Check-suite checks have their own keys so they never cancel a manual run.
       key: args.checkSuite ? suiteRunKey(args.taskId, args.checkId) : args.taskId,
@@ -1679,6 +1686,9 @@ If you allow it, this agent session can start more tasks in that project until t
       env: buildVerifyEnv({ taskId: args.taskId, branchName: args.branchName, worktreePath }),
       onOutput: (chunk) => {
         if (!win.isDestroyed()) win.webContents.send(channel, chunk);
+      },
+      onStart: (startedAt) => {
+        if (startChannel && !win.isDestroyed()) win.webContents.send(startChannel, startedAt);
       },
     });
   });
@@ -1700,6 +1710,7 @@ If you allow it, this agent session can start more tasks in that project until t
     assertOptionalString(args.taskName, 'taskName');
     assertOptionalString(args.previous, 'previous');
     assertOptionalBoolean(args.askedByUser, 'askedByUser');
+    assertOptionalString(args.onStart?.__CHANNEL_ID__, 'onStart channelId');
     if ((args.taskName?.length ?? 0) > 500) throw new Error('taskName too long');
     if ((args.previous?.length ?? 0) > CARD_PUBLISH_MAX_BYTES)
       throw new Error('previous too large');
@@ -1707,6 +1718,7 @@ If you allow it, this agent session can start more tasks in that project until t
     // only when the user asks, whatever the renderer believes about the task.
     if (args.askedByUser !== true && sandboxedWorktreeOf(worktreePath) !== null)
       throw new Error("A Docker task's checks run only when you ask for them.");
+    const startChannel = args.onStart && `channel:${args.onStart.__CHANNEL_ID__}`;
     return runCardCheck(verificationRunner, {
       key: cardRunKey(args.taskId, args.cardId),
       taskId: args.taskId,
@@ -1720,6 +1732,9 @@ If you allow it, this agent session can start more tasks in that project until t
       },
       previous: args.previous,
       diff: args.diff,
+      onStart: (startedAt) => {
+        if (startChannel && !win.isDestroyed()) win.webContents.send(startChannel, startedAt);
+      },
     });
   });
   // A Project chat schedule's change check, in the project root.
@@ -1921,6 +1936,13 @@ If you allow it, this agent session can start more tasks in that project until t
     const filePath = expandHome(args.filePath);
     validatePath(filePath, 'filePath');
     return readImageDataUrl(filePath);
+  });
+
+  ipcMain.handle(IPC.ImageFileExists, (_e, args) => {
+    assertString(args.filePath, 'filePath');
+    const filePath = expandHome(args.filePath);
+    validatePath(filePath, 'filePath');
+    return imageFileExists(filePath);
   });
 
   ipcMain.handle(IPC.OpenHtmlPage, (_e, args) => {
@@ -2302,6 +2324,8 @@ If you allow it, this agent session can start more tasks in that project until t
       callRenderer<FinishRequestResult>(IPC.MCP_FinishRequest, { taskId, input }),
     flagDecision: (taskId: string, input: DecisionFlagInput) =>
       callRenderer<{ ok: true; message: string }>(IPC.MCP_FlagDecisionRequest, { taskId, input }),
+    proposeSchedule: (taskId: string, input: ScheduleProposalInput) =>
+      callRenderer<ScheduleProposalResult>(IPC.MCP_ProposeScheduleRequest, { taskId, input }),
     consult: consultBridge(consults),
     publishGitHubList: (taskId: string, list: GitHubCustomList) =>
       callRenderer<{ ok: boolean }>(IPC.MCP_PublishGitHubListRequest, { taskId, list }),
@@ -2361,8 +2385,12 @@ If you allow it, this agent session can start more tasks in that project until t
       callRenderer<{ ok: boolean }>(IPC.Remote_StartCloudHandoffRequest, req, 15 * 60_000).then(
         () => {},
       ),
-    mergeTaskFromMobile: (req: { taskId: string; squash: boolean; cleanup: boolean }) =>
-      callRenderer<{ ok: boolean }>(IPC.Remote_MergeTaskRequest, req).then(() => {}),
+    mergeTaskFromMobile: (req: {
+      taskId: string;
+      squash: boolean;
+      cleanup: boolean;
+      setAside: boolean;
+    }) => callRenderer<{ ok: boolean }>(IPC.Remote_MergeTaskRequest, req).then(() => {}),
     getTaskAttention: (taskId: string): RemoteAttentionState => taskAttention.get(taskId) ?? 'idle',
     getTaskContext: (taskId: string) => taskContext.get(taskId),
     getCollapsedTaskIds: (): string[] => {
@@ -2750,6 +2778,7 @@ If you allow it, this agent session can start more tasks in that project until t
         propagateSkipPermissions?: boolean;
         agentCommand?: string;
         agentArgs?: string[];
+        agentSkipArgs?: string[];
         agentEnvFile?: string;
         dockerContainerName?: string;
         dockerImage?: string;
@@ -2895,11 +2924,11 @@ If you allow it, this agent session can start more tasks in that project until t
         server.subtaskToken,
         mcpServerPath,
       );
-      coordinator.setCoordinatorSpawnDefaults(
-        args.coordinatorTaskId,
-        args.agentCommand ?? 'claude',
-        args.agentArgs ?? [],
-      );
+      coordinator.setCoordinatorSpawnDefaults(args.coordinatorTaskId, {
+        command: args.agentCommand ?? 'claude',
+        args: args.agentArgs ?? [],
+        skipArgs: args.agentSkipArgs ?? [],
+      });
       coordinator.setCoordinatorAgentEnvFile(args.coordinatorTaskId, args.agentEnvFile);
 
       // In docker mode the coordinator agent auto-discovers .mcp.json in the project root.
@@ -3001,6 +3030,7 @@ If you allow it, this agent session can start more tasks in that project until t
   ipcMain.handle(IPC.GetCodexUsage, () => fetchCodexUsage());
   ipcMain.handle(IPC.GetAntigravityUsage, () => fetchAntigravityUsage());
   ipcMain.handle(IPC.GetResourceUsage, () => getResourceSnapshot());
+  ipcMain.handle(IPC.CheckKeepCommitTimes, () => commitTimesUnsupported());
   ipcMain.handle(IPC.GetTaskCpuLimit, () => taskCpuLimit.get());
   ipcMain.handle(IPC.SetTaskCpuLimit, (_event, input: unknown) => taskCpuLimit.set(input));
 

@@ -22,12 +22,18 @@ import { delegationRequest } from './delegation';
 import { importWorktreeForAgent } from './agent-import-worktree';
 import { newTaskGitDefaults } from './task-git-defaults';
 import { changeTaskSuggestions } from './task-suggestions';
-import { answerTaskProposalRequest, createTaskForAgent, proposalResultFor } from './task-proposals';
+import {
+  answerFromProposal,
+  answerTaskProposalRequest,
+  createTaskForAgent,
+} from './task-proposals';
 import { projectChatMergeImpact } from './project-chat-merge-impact';
+import { newTaskAgentDef } from './project-chat-models';
 import { sendToProjectChatFromPhone } from './project-chat-send';
 import { offerVisualization } from './visualization-offers';
 import { requestFinish } from './finish-requests';
 import { flagProjectChatDecision } from './project-chat-decision';
+import { proposeSchedule } from './schedule-proposals';
 import { createdTaskDetails } from './created-tasks';
 import { addProject, codeProjects, getProject, getProjectPath } from './projects';
 import {
@@ -38,6 +44,7 @@ import {
   sendPrompt,
   updateTaskNotes,
 } from './tasks';
+import { armSpCompletion } from './superProductivity';
 import { cloudHandoffForMobile, startCloudHandoffFromMobile } from './claude-cloud';
 import { getVerifyCommand } from './verification';
 import { getPrChecks } from './pr-checks-state';
@@ -48,17 +55,21 @@ import { taskPrUrl } from '../components/pr-actions';
 import { parseGitHubUrl } from '../lib/github-url';
 import { invoke } from '../lib/ipc';
 import { errMessage } from '../lib/log';
+import { canSetAside, describeTargetChanges } from '../lib/merge-target';
 import { getTaskDiffBaseBranch, loadTaskDiff } from '../lib/load-task-diff';
+import { PROJECT_SETUP_HEAD } from '../lib/project-setup';
 import { IPC } from '../../electron/ipc/channels';
+import { isKanbanAgentTaskId } from '../../electron/shared/project-page-agents';
 import { resolveSkipPermissionsArgs } from '../../electron/shared/skip-permissions';
-import {
-  ASK_CODE_CLAUDE_MODELS,
-  askCodeEfforts,
-  type CodexModelChoice,
-} from '../../electron/shared/ask-code-models';
 import { reviewerWithModel } from '../lib/agent-handoff';
+import {
+  agentEffortChoices,
+  agentModelChoices,
+  codexModelList,
+  requestedModelChoice,
+} from '../lib/agent-model-choices';
 import { effortInArgs, modelInArgs, modelProvider } from '../lib/agent-args';
-import type { AgentDef, MergeStatus, WorktreeStatus } from '../ipc/types';
+import type { AgentDef, MergeStatus, MergeTargetChanges, WorktreeStatus } from '../ipc/types';
 import type { Task } from './types';
 import type {
   ImportWorktreeRequest as ImportWorktreeInput,
@@ -67,7 +78,6 @@ import type {
 import type {
   RemoteAgentChoice,
   RemoteCloseResult,
-  RemoteModelChoice,
   RemoteTaskDiff,
 } from '../../electron/remote/protocol';
 
@@ -90,6 +100,8 @@ interface CreateIndependentTaskRequest extends RendererRequest {
   prompt: string;
   projectId?: string;
   card?: string;
+  model?: string;
+  effort?: string;
   requestId?: string;
   launchId: string;
 }
@@ -168,50 +180,6 @@ async function handleGetProjects(req: RendererRequest): Promise<void> {
 /** The agent the desktop New task dialog preselects: the last one used, else the first. */
 export function defaultAgent(): AgentDef | undefined {
   return store.availableAgents.find((a) => a.id === store.lastAgentId) ?? store.availableAgents[0];
-}
-
-/**
- * Models a phone may pick for an agent: the Claude aliases and the Codex CLI's
- * cached list, the same choices the desktop model menus offer. Other agents
- * only run with the model their own arguments configure.
- */
-function agentModelChoices(agent: AgentDef, codexModels: CodexModelChoice[]): RemoteModelChoice[] {
-  const provider = modelProvider(agent);
-  const models =
-    provider === 'claude'
-      ? ASK_CODE_CLAUDE_MODELS.map((model) => ({ id: model, label: model }))
-      : provider === 'codex'
-        ? codexModels.map((m) => ({ id: m.slug, label: m.displayName }))
-        : [];
-  return models.map((m) => ({ ...m, efforts: agentEffortChoices(agent, codexModels, m.id) }));
-}
-
-async function codexModelList(): Promise<CodexModelChoice[]> {
-  try {
-    const list = await invoke<CodexModelChoice[]>(IPC.ListCodexModels);
-    return Array.isArray(list) ? list : [];
-  } catch {
-    // The CLI may not have written its cache yet; the agent still runs with its default.
-    return [];
-  }
-}
-
-/**
- * Reasoning levels a phone may pick, as the desktop New task model menu offers
- * them: for Codex only levels every listed model (or the chosen one) takes.
- */
-function agentEffortChoices(
-  agent: AgentDef,
-  codexModels: CodexModelChoice[],
-  model = '',
-): readonly string[] {
-  const provider = modelProvider(agent);
-  if (provider !== 'codex') return provider ? askCodeEfforts(provider) : [];
-  const listed = codexModels.filter((m) => !model || m.slug === model);
-  if (listed.length === 0) return [];
-  return askCodeEfforts('codex').filter((effort) =>
-    listed.every((m) => m.efforts?.includes(effort)),
-  );
 }
 
 async function handleGetAgents(req: RendererRequest): Promise<void> {
@@ -305,12 +273,21 @@ async function handleCreateIndependentTask(req: CreateIndependentTaskRequest): P
   try {
     if (!isKnownTask(store.tasks, req.creatorTaskId)) throw new Error('Creating task not found');
     const creator = store.tasks[req.creatorTaskId];
-    // Proposed before a restart made the main process forget it: the user's answer
-    // stands, so the request stays a proposal even with confirming turned off.
+    // Already on a card, from before a restart or before confirming was turned off: the
+    // user's answer stands, so the request stays a proposal and starts nothing.
     const proposed =
-      typeof req.requestId === 'string' ? proposalResultFor(creator.id, req.requestId) : undefined;
+      typeof req.requestId === 'string'
+        ? await answerFromProposal({ ...req, requestId: req.requestId })
+        : undefined;
     if (proposed) {
       reply(req.reqId, true, { proposal: proposed });
+      return;
+    }
+    // "Set up this project" promises that nothing starts before the user answers, so until
+    // the next message its tasks wait also where created tasks start at once.
+    if (isKanbanAgentTaskId(creator.id) && creator.lastPrompt.startsWith(PROJECT_SETUP_HEAD)) {
+      const asProposal = proposalRequest({ ...req, action: 'propose' });
+      reply(req.reqId, true, { proposal: await answerTaskProposalRequest(asProposal) });
       return;
     }
     // Refused before anything starts, so the agent can name the card again.
@@ -318,6 +295,7 @@ async function handleCreateIndependentTask(req: CreateIndependentTaskRequest): P
       throw new Error(
         `No card titled “${req.card}” on KANBAN.md; pass a card's exact title, or no card.`,
       );
+    const model = await requestedModelChoice(newTaskAgentDef(creator), req);
     const taskId = await createTaskForAgent(
       creator,
       {
@@ -325,6 +303,7 @@ async function handleCreateIndependentTask(req: CreateIndependentTaskRequest): P
         prompt: req.prompt,
         ...(typeof req.card === 'string' && { card: req.card }),
         ...(typeof req.projectId === 'string' && { projectId: req.projectId }),
+        ...(model && { model }),
       },
       // Building the worktree takes a while; the user may pause creation meanwhile. The
       // task is named so that its creator's cap counts it as this launch's.
@@ -344,7 +323,7 @@ async function handleCreateIndependentTask(req: CreateIndependentTaskRequest): P
 
 /** Project chat's create_task while the user confirms tasks first, or its list of what waits. */
 function proposalRequest(req: Record<string, unknown>): TaskProposalRequest {
-  const { action, creatorTaskId, requestId, name, prompt, card, projectId } = req;
+  const { action, creatorTaskId, requestId, name, prompt, card, projectId, model, effort } = req;
   if (typeof creatorTaskId !== 'string') throw new Error('Invalid proposal request');
   if (action === 'list') return { action, creatorTaskId };
   if (
@@ -353,7 +332,9 @@ function proposalRequest(req: Record<string, unknown>): TaskProposalRequest {
     typeof name !== 'string' ||
     typeof prompt !== 'string' ||
     (card !== undefined && typeof card !== 'string') ||
-    (projectId !== undefined && typeof projectId !== 'string')
+    (projectId !== undefined && typeof projectId !== 'string') ||
+    (model !== undefined && typeof model !== 'string') ||
+    (effort !== undefined && typeof effort !== 'string')
   )
     throw new Error('Invalid proposal request');
   return {
@@ -364,6 +345,8 @@ function proposalRequest(req: Record<string, unknown>): TaskProposalRequest {
     prompt,
     ...(card !== undefined && { card }),
     ...(projectId !== undefined && { projectId }),
+    ...(model !== undefined && { model }),
+    ...(effort !== undefined && { effort }),
   };
 }
 
@@ -438,6 +421,7 @@ async function handleCloseTask(req: CloseTaskRequest): Promise<void> {
         return;
       }
     }
+    armSpCompletion(req.taskId, { kind: 'closed' });
     await closeTask(req.taskId);
     // closeTask records backend failures on the task instead of throwing.
     const after = store.tasks[req.taskId];
@@ -505,6 +489,7 @@ interface MergeTaskRequest extends RendererRequest {
   taskId: string;
   squash?: boolean;
   cleanup?: boolean;
+  setAside?: boolean;
 }
 
 /**
@@ -544,6 +529,8 @@ async function handleGetMergeReadiness(req: GetTaskDiffRequest): Promise<void> {
       invoke<MergeStatus>(IPC.CheckMergeStatus, {
         worktreePath: task.worktreePath,
         baseBranch: task.baseBranch,
+        // Also reports uncommitted changes where the merge would land.
+        projectRoot: getProjectPath(task.projectId),
       }),
       invoke<WorktreeStatus>(IPC.GetWorktreeStatus, {
         worktreePath: task.worktreePath,
@@ -564,10 +551,13 @@ async function handleGetMergeReadiness(req: GetTaskDiffRequest): Promise<void> {
       // the check reports "no task coverage report" instead of guessing.
       coverage: null,
     });
-    const overall = summarizeReadiness(readiness.checks);
+    const target = targetChangesCheck(mergeStatus.target_uncommitted);
+    const checks = target ? [...readiness.checks, target.check] : readiness.checks;
+    const overall = summarizeReadiness(checks);
     reply(req.reqId, true, {
-      readiness: { overall, checks: readiness.checks },
+      readiness: { overall, checks },
       canMerge: overall !== 'blocked',
+      ...(target && { targetChanges: target.targetChanges }),
       baseBranch: task.baseBranch ?? mergeStatus.base_branch ?? '',
       branchName: task.branchName,
       // Same rule closeTask applies, so the phone's close copy matches what happens.
@@ -578,6 +568,22 @@ async function handleGetMergeReadiness(req: GetTaskDiffRequest): Promise<void> {
   } catch (err) {
     reply(req.reqId, false, undefined, errMessage(err));
   }
+}
+
+/** The desktop's notice about the checkout a merge lands in, as a row the phone shows. */
+function targetChangesCheck(
+  target: MergeTargetChanges | undefined,
+): { check: MergeReadinessCheck; targetChanges: 'set-aside' | 'blocked' } | undefined {
+  if (!target) return undefined;
+  const ok = canSetAside(target);
+  return {
+    check: {
+      label: 'Merge target',
+      status: ok ? 'warning' : 'blocked',
+      detail: describeTargetChanges(target),
+    },
+    targetChanges: ok ? 'set-aside' : 'blocked',
+  };
 }
 
 /** The phone shows one headline state; the worst check decides it. */
@@ -604,6 +610,8 @@ async function handleMergeTask(req: MergeTaskRequest): Promise<void> {
       // Cleanup is opt-in and defaults off: a phone tap should not delete a
       // worktree and branch the way the desktop checkbox explicitly allows.
       cleanup: req.cleanup === true,
+      // Only a phone that named the changes asks for this.
+      allowDirtyTarget: req.setAside === true,
     });
     void advanceKanbanCard(projectId, branchName, 'done');
     reply(req.reqId, true, { ok: true });
@@ -1005,6 +1013,19 @@ export function startRemoteTaskHandlers(): () => void {
       }
     },
   );
+  const offProposeSchedule = window.electron.ipcRenderer.on(
+    IPC.MCP_ProposeScheduleRequest,
+    (data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const req = data as GetNotesRequest & { input: unknown };
+      // Validated again here, for the same reason.
+      try {
+        reply(req.reqId, true, proposeSchedule(req.taskId, req.input));
+      } catch (error) {
+        reply(req.reqId, false, undefined, errMessage(error));
+      }
+    },
+  );
   const offPublishGitHubList = window.electron.ipcRenderer.on(
     IPC.MCP_PublishGitHubListRequest,
     (data: unknown) => {
@@ -1071,6 +1092,7 @@ export function startRemoteTaskHandlers(): () => void {
     offVisualizationOffer();
     offFinishRequest();
     offFlagDecision();
+    offProposeSchedule();
     offPublishGitHubList();
     offProjects();
     offAddProject();
