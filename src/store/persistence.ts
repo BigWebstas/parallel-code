@@ -22,6 +22,7 @@ import { restoreTaskSuggestions } from '../../electron/shared/task-suggestion';
 import { restoreFinishRequest } from '../../electron/shared/finish-request';
 import { restoreReviewDismissed } from '../lib/review-summary';
 import type { PrBabysit } from '../lib/pr-babysit';
+import type { PrFollowUp } from '../lib/pr-feedback';
 import { parseProjectChecks } from '../../electron/shared/check-settings';
 import { delegationRequest, taskAuthorityInput } from './delegation';
 import { restoreCanvasTaskLinks } from '../lib/canvas-task-links';
@@ -69,6 +70,11 @@ import {
   SP_FOCUS_SETTLE_MS,
   SP_MIN_FOCUS_CHOICES_MS,
 } from '../../electron/shared/super-productivity';
+import {
+  isSpGrouping,
+  type SpPlacement,
+  type SpTag,
+} from '../../electron/shared/super-productivity-blocks';
 import { parseAgentTourPayload } from '../../electron/shared/agent-tour';
 import {
   DEFAULT_BRIEF_MODEL,
@@ -393,26 +399,48 @@ function restoredCanvas(pt: PersistedTask): Pick<Task, 'canvasTabs' | 'canvasAct
 
 function restoreSuperProductivityLink(value: unknown): SuperProductivityLink | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  const { taskId, syncedTitle, groupTaskId, offToday } = value as Record<string, unknown>;
+  const { taskId, syncedTitle, groupTaskId, isPlannedBlock, offToday } = value as Record<
+    string,
+    unknown
+  >;
   if (!isValidSpId(taskId) || typeof syncedTitle !== 'string') return undefined;
   return {
     taskId,
     syncedTitle,
     ...(isValidSpId(groupTaskId) ? { groupTaskId } : {}),
+    ...(isValidSpId(groupTaskId) && isPlannedBlock === true ? { isPlannedBlock } : {}),
     ...(typeof offToday === 'boolean' ? { offToday } : {}),
   };
+}
+
+function restoreSpPlacement(value: unknown): SpPlacement | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { blockId, categoryTagId } = value as Record<string, unknown>;
+  return {
+    ...(isValidSpId(blockId) ? { blockId } : {}),
+    ...(isValidSpId(categoryTagId) ? { categoryTagId } : {}),
+  };
+}
+
+function restoreSpTag(value: unknown): SpTag | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { id, title } = value as Record<string, unknown>;
+  return isValidSpId(id) && typeof title === 'string' ? { id, title } : undefined;
 }
 
 function validBranch(value: unknown, exclude?: string): string | undefined {
   return typeof value === 'string' && value.length > 0 && value !== exclude ? value : undefined;
 }
 
+function restoredCount(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
 function restoredPrBabysit(value: unknown): PrBabysit | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { attempts, lastSentSha, stalled } = value as Record<string, unknown>;
   return {
-    attempts:
-      typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 0,
+    attempts: restoredCount(attempts),
     ...(typeof lastSentSha === 'string' && lastSentSha ? { lastSentSha } : {}),
     ...(stalled === true ? { stalled } : {}),
   };
@@ -422,6 +450,17 @@ function restoredStringList(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const list = value.filter((item): item is string => typeof item === 'string' && item !== '');
   return list.length > 0 ? list : undefined;
+}
+
+function restoredPrFollowUp(value: unknown): PrFollowUp | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { sentFeedback, rounds, readyHeads, gaveUpHeads } = value as Record<string, unknown>;
+  return {
+    sentFeedback: restoredStringList(sentFeedback) ?? [],
+    rounds: restoredCount(rounds),
+    ...(typeof readyHeads === 'string' && readyHeads ? { readyHeads } : {}),
+    ...(typeof gaveUpHeads === 'string' && gaveUpHeads ? { gaveUpHeads } : {}),
+  };
 }
 
 function isTaskIdea(value: unknown): value is TaskIdea {
@@ -494,6 +533,7 @@ function toPersistedTask(task: Task, agentDefs: AgentDef[], collapsed?: boolean)
     prUrl: task.prUrl,
     cloudSessionId: task.cloudSessionId,
     superProductivity: task.superProductivity,
+    superProductivityPlacement: task.superProductivityPlacement,
     savedInitialPrompt: task.savedInitialPrompt,
     savedSelectedAgentIndex: task.savedSelectedAgentIndex,
     savedAgentSessionIds: task.savedAgentSessionIds,
@@ -515,6 +555,7 @@ function toPersistedTask(task: Task, agentDefs: AgentDef[], collapsed?: boolean)
     snoozedUntilCi: task.snoozedUntilCi,
     snoozedUntilTaskId: task.snoozedUntilTaskId,
     prBabysit: task.prBabysit,
+    prFollowUp: task.prFollowUp,
     autoBabysatPrs: task.autoBabysatPrs,
     ...(collapsed ? { collapsed: true } : {}),
     delegationParent: task.delegationParent,
@@ -654,7 +695,14 @@ export async function saveState(): Promise<void> {
     // Always stored: a missing value marks an install that predates the tips.
     featureHintsEnabled: store.featureHintsEnabled,
     seenFeatureHints: store.seenFeatureHints.length > 0 ? [...store.seenFeatureHints] : undefined,
-    superProductivityGroupTasks: store.superProductivityGroupTasks || undefined,
+    superProductivityGrouping:
+      store.superProductivityGrouping !== 'off' ? store.superProductivityGrouping : undefined,
+    superProductivityPickBlock: store.superProductivityPickBlock || undefined,
+    superProductivityUnplannedTag: store.superProductivityUnplannedTag,
+    superProductivityCategoryTags:
+      store.superProductivityCategoryTags.length > 0
+        ? [...store.superProductivityCategoryTags]
+        : undefined,
     superProductivityMinFocusMs:
       store.superProductivityMinFocusMs !== SP_FOCUS_SETTLE_MS
         ? store.superProductivityMinFocusMs
@@ -895,7 +943,12 @@ interface LegacyPersistedState {
   terminals?: unknown;
   keybindingMigrationDismissed?: unknown;
   featureHintsEnabled?: unknown;
+  /** Before blocks, grouping was on or off; on meant by project. */
   superProductivityGroupTasks?: unknown;
+  superProductivityGrouping?: unknown;
+  superProductivityPickBlock?: unknown;
+  superProductivityUnplannedTag?: unknown;
+  superProductivityCategoryTags?: unknown;
   superProductivityMinFocusMs?: unknown;
   seenFeatureHints?: unknown;
   taskIdeas?: unknown;
@@ -1005,6 +1058,7 @@ export async function loadState(): Promise<void> {
     p.evidenceChecks = parseProjectChecks(p.evidenceChecks);
     p.schedules = restoreSchedules(p.schedules);
     p.projectChat = restoreProjectChatSettings(p.projectChat);
+    p.babysitSince = Number.isFinite(p.babysitSince) ? p.babysitSince : undefined;
     p.projectChatModels = restoreProjectChatModels(p.projectChatModels);
     p.projectChatOutbox = restoreProjectChatOutbox(p.projectChatOutbox);
     p.projectChatReports = restoreStagedReports(p.projectChatReports);
@@ -1053,6 +1107,7 @@ export async function loadState(): Promise<void> {
     p.superProductivityGroupTaskId = isValidSpId(p.superProductivityGroupTaskId)
       ? p.superProductivityGroupTaskId
       : undefined;
+    p.superProductivityPickBlock = p.superProductivityPickBlock === false ? false : undefined;
     // Migrate defaultDirectMode -> defaultGitIsolation
     const legacy = p as Project & {
       defaultDirectMode?: boolean;
@@ -1439,7 +1494,16 @@ export async function loadState(): Promise<void> {
       s.seenFeatureHints = Array.isArray(raw.seenFeatureHints)
         ? raw.seenFeatureHints.filter(isFeatureHintId)
         : [];
-      s.superProductivityGroupTasks = raw.superProductivityGroupTasks === true;
+      s.superProductivityGrouping = isSpGrouping(raw.superProductivityGrouping)
+        ? raw.superProductivityGrouping
+        : raw.superProductivityGroupTasks === true
+          ? 'project'
+          : 'off';
+      s.superProductivityPickBlock = raw.superProductivityPickBlock === true;
+      s.superProductivityUnplannedTag = restoreSpTag(raw.superProductivityUnplannedTag);
+      s.superProductivityCategoryTags = Array.isArray(raw.superProductivityCategoryTags)
+        ? raw.superProductivityCategoryTags.flatMap((tag) => restoreSpTag(tag) ?? [])
+        : [];
       const rawMinFocus = raw.superProductivityMinFocusMs;
       s.superProductivityMinFocusMs =
         typeof rawMinFocus === 'number' && SP_MIN_FOCUS_CHOICES_MS.includes(rawMinFocus)
@@ -1507,6 +1571,7 @@ export async function loadState(): Promise<void> {
           snoozedUntilTaskId:
             typeof pt.snoozedUntilTaskId === 'string' ? pt.snoozedUntilTaskId : undefined,
           prBabysit: restoredPrBabysit(pt.prBabysit),
+          prFollowUp: restoredPrFollowUp(pt.prFollowUp),
           autoBabysatPrs: restoredStringList(pt.autoBabysatPrs),
           notes: pt.notes,
           ...revealingDraft(
@@ -1539,6 +1604,7 @@ export async function loadState(): Promise<void> {
           prUrl: pt.prUrl,
           cloudSessionId: isClaudeSessionId(pt.cloudSessionId) ? pt.cloudSessionId : undefined,
           superProductivity: restoreSuperProductivityLink(pt.superProductivity),
+          superProductivityPlacement: restoreSpPlacement(pt.superProductivityPlacement),
           savedInitialPrompt: pt.savedInitialPrompt,
           savedSelectedAgentIndex: validAgentIndex(pt.savedSelectedAgentIndex),
           savedPromptedAgentIndexes: validPromptedAgentIndexes(pt.savedPromptedAgentIndexes),
@@ -1714,6 +1780,7 @@ export async function loadState(): Promise<void> {
           prUrl: pt.prUrl,
           cloudSessionId: isClaudeSessionId(pt.cloudSessionId) ? pt.cloudSessionId : undefined,
           superProductivity: restoreSuperProductivityLink(pt.superProductivity),
+          superProductivityPlacement: restoreSpPlacement(pt.superProductivityPlacement),
           savedInitialPrompt: pt.savedInitialPrompt,
           savedSelectedAgentIndex: validAgentIndex(pt.savedSelectedAgentIndex),
           savedPromptedAgentIndexes: validPromptedAgentIndexes(pt.savedPromptedAgentIndexes),
@@ -1731,6 +1798,7 @@ export async function loadState(): Promise<void> {
           snoozedUntil: restoredSnoozedUntil(pt.snoozedUntil),
           // A collapsed task keeps its PR: babysitting picks up where it left off.
           prBabysit: restoredPrBabysit(pt.prBabysit),
+          prFollowUp: restoredPrFollowUp(pt.prFollowUp),
           autoBabysatPrs: restoredStringList(pt.autoBabysatPrs),
           savedAgentSessionIds: Array.isArray(pt.savedAgentSessionIds)
             ? agentDefs.map((_, index) => {

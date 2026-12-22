@@ -14,7 +14,8 @@ import { containSelection } from './contain-selection';
 import { enableCopyOnSelect } from './copy-on-select';
 import { ChatFilesContext, linkedFile } from './chat-markdown';
 import type { ChatFiles } from '../../lib/chat-file-lookup';
-import { focusRequestCard, type RespondToRequest } from './RequestCard';
+import { focusRequestCard, writtenAnswer, type RespondToRequest } from './RequestCard';
+import type { LinkedImageSource } from './LinkedImages';
 import { Transcript, type ChatEmptyState } from './Transcript';
 import { TranscriptSearch } from './TranscriptSearch';
 import { SideQuestionPanel, createSideQuestions, type AskSideQuestion } from './SideQuestions';
@@ -23,9 +24,10 @@ import './chat.css';
 
 export interface ChatActions {
   focus: () => void;
-  /** Gives the keyboard to the first pending request; false when there is none, or when
-   *  the composer holds an unsent message, since Enter there means "send my message". */
-  focusRequest: () => boolean;
+  /** Gives the keyboard to the clicked request, or else to the one with a half-written
+   *  answer or the first; false when there is none, or when the composer holds
+   *  an unsent message, since Enter there means "send my message". */
+  focusRequest: (clicked?: Element | null) => boolean;
   send: () => Promise<void>;
 }
 
@@ -43,6 +45,8 @@ export interface ChatProps {
   onDraft: (text: string) => void;
   /** Input the host cannot see in the draft text, including queued messages. */
   onComposerBusy?: (busy: boolean) => void;
+  /** The user sent a prompt or command, which may still wait in the queue before `onSend`. */
+  onSubmit?: () => void;
   onSend: (text: string, images: ChatImage[]) => Promise<void>;
   /** Runs a `!` draft as a shell command; omitted where the agent cannot record one. */
   onShell?: (command: string) => Promise<void>;
@@ -57,6 +61,9 @@ export interface ChatProps {
   canOpenFile?: (path: string) => boolean;
   /** Finds files named relative to the worktree, so they link; omitted on the phone. */
   files?: ChatFiles;
+  /** Shows the image files answers link to as thumbnails; omitted on the phone, where
+   *  each would download in full. */
+  linkedImages?: LinkedImageSource;
   onOpenTour?: () => void;
   /** Links the tasks the agent started where it started them; omitted on the phone. */
   threadsIn?: (items: readonly ChatItem[]) => ChatThread[];
@@ -79,6 +86,9 @@ export interface ChatProps {
   history?: ChatHistoryEntry[];
   /** Replaces the default invitation shown before the first message. */
   empty?: ChatEmptyState;
+  /** Offers the host a place for its own cards, between the conversation and the prompt box;
+   *  undefined once it is gone. Omitted on the phone. */
+  onCardsPlace?: (place: HTMLElement | undefined) => void;
 }
 
 function Conversation(props: { chat: ChatProps; threadId: string }) {
@@ -140,16 +150,20 @@ function Conversation(props: { chat: ChatProps; threadId: string }) {
       (running) => running && toLatest?.(),
     ),
   );
+  const pendingRequest = () => {
+    const cards = [...(root?.querySelectorAll('.chat-request') ?? [])];
+    return cards.find(writtenAnswer) ?? cards[0];
+  };
   onMount(() =>
     chat.onActions({
       focus,
       // Attachments can be the whole message and a shell draft can hide its `!`.
-      focusRequest: () =>
+      focusRequest: (clicked) =>
         !textarea?.value.trim() &&
         !composer.images().length &&
         !composer.files().length &&
         !composer.shellMode() &&
-        focusRequestCard(root?.querySelector('.chat-request')),
+        focusRequestCard(clicked ?? pendingRequest()),
       send: () => composer.send(),
     }),
   );
@@ -166,6 +180,10 @@ function Conversation(props: { chat: ChatProps; threadId: string }) {
     element.scrollIntoView({ block: 'center' });
     element.tabIndex = -1;
     element.focus({ preventScroll: true });
+    // Left focusable, the message would take the keyboard on every later click on its text.
+    element.addEventListener('pointerdown', () => element.removeAttribute('tabindex'), {
+      once: true,
+    });
   }
   function findShortcut(event: KeyboardEvent) {
     const mod = event.metaKey || event.ctrlKey;
@@ -196,6 +214,19 @@ function Conversation(props: { chat: ChatProps; threadId: string }) {
       composer.setError(String(error));
     }
   }
+  function offerCardsPlace(place: HTMLElement) {
+    const offer = chat.onCardsPlace;
+    if (!offer) return;
+    offer(place);
+    // A request may need the whole chat, which leaves the cards no height until it is
+    // answered: meanwhile Tab must not reach buttons nobody can see.
+    const room = new ResizeObserver(() => (place.inert = place.clientHeight === 0));
+    room.observe(place);
+    onCleanup(() => {
+      room.disconnect();
+      offer(undefined);
+    });
+  }
   return (
     // Answers in the side panel link to files too.
     <div class="chat-body" onClick={openLink}>
@@ -211,24 +242,28 @@ function Conversation(props: { chat: ChatProps; threadId: string }) {
             </Show>
           </div>
         </Show>
-        <ChatScroll
-          onControls={(controls) => {
-            toLatest = controls.toLatest;
-            hold = controls.hold;
-          }}
-        >
-          <Transcript
-            state={chat.state}
-            pending={composer.pendingMessage()}
-            onReview={chat.onReview}
-            onOpenFile={chat.onOpenFile}
-            canOpenFile={chat.canOpenFile}
-            onOpenTour={chat.onOpenTour}
-            threadsIn={chat.threadsIn}
-            quiet={chat.quiet}
-            empty={chat.empty}
-          />
-        </ChatScroll>
+        <div class="chat-log">
+          <ChatScroll
+            onControls={(controls) => {
+              toLatest = controls.toLatest;
+              hold = controls.hold;
+            }}
+          >
+            <Transcript
+              state={chat.state}
+              pending={composer.pendingMessage()}
+              onReview={chat.onReview}
+              onOpenFile={chat.onOpenFile}
+              canOpenFile={chat.canOpenFile}
+              linkedImages={chat.linkedImages}
+              onOpenTour={chat.onOpenTour}
+              threadsIn={chat.threadsIn}
+              quiet={chat.quiet}
+              empty={chat.empty}
+            />
+          </ChatScroll>
+          <div ref={offerCardsPlace} class="chat-cards" />
+        </div>
         <Composer
           composer={composer}
           agentName={chat.agentName}

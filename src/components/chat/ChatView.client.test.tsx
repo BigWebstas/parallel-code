@@ -1,11 +1,12 @@
 import { render } from 'solid-js/web';
 import { batch } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatView, type ChatProps } from './ChatView';
 import { appendComposerImages, composerMemoryFor } from './composer-memory';
 import type { AgentChatState, ChatItem } from '../../../electron/shared/agent-chat-types';
 import { mod } from '../../lib/platform';
+import { highlightLines } from '../../lib/shiki-highlighter';
 
 let container: HTMLDivElement;
 let dispose: (() => void) | undefined;
@@ -86,6 +87,12 @@ const enter = (init: KeyboardEventInit = {}) =>
     new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }),
   );
 
+// The first highlight loads shiki and its grammar, which on a busy machine takes
+// longer than `vi.waitFor` waits; loaded here, it counts against no test's wait.
+beforeAll(async () => {
+  await highlightLines('const a = 1;', 'ts');
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
   container = document.createElement('div');
@@ -141,6 +148,24 @@ it('replaces the default empty state with the one the host gives', async () => {
 
   await update({ empty: { title: 'Plan the project', text: 'Describe a goal.' } });
   expect(empty()).toBe('Plan the projectDescribe a goal.');
+});
+
+it('offers the host’s first step in the empty state, and not while it already waits', async () => {
+  const run = vi.fn();
+  const invitation = { title: 'Plan the project', text: 'Describe a goal.' };
+  const action = { label: 'Set up this project', hint: 'Nothing starts yet.', run };
+  await update({
+    state: { ...props.state, items: [] },
+    empty: { ...invitation, action: { ...action, disabled: false } },
+  });
+  const offered = () =>
+    container.querySelector<HTMLButtonElement>('.chat-empty-action button') ?? undefined;
+  expect(offered()?.textContent).toBe('Set up this project');
+  await act(() => offered()?.click());
+  expect(run).toHaveBeenCalledOnce();
+
+  await update({ empty: { ...invitation, action: { ...action, disabled: true } } });
+  expect(offered()?.disabled).toBe(true);
 });
 
 it('keeps a rejected draft in the composer and exposes its focus to the app', async () => {
@@ -232,6 +257,69 @@ it('keeps an in-progress draft focused when a request arrives', async () => {
   expect(container.querySelector('.chat-request')?.textContent).toContain('Run tests?');
 });
 
+it('gives the host a place for its cards, with a pending request nearer the prompt box', async () => {
+  dispose?.();
+  let place: HTMLElement | undefined;
+  await update({ onCardsPlace: (next) => (place = next) });
+  mount();
+  const card = document.createElement('section');
+  card.className = 'host-card';
+  place?.append(card);
+  await update({
+    state: {
+      ...props.state,
+      requests: [{ id: 'approval', kind: 'approval', text: 'Run tests?', since: 1 }],
+    },
+  });
+  const order = Array.from(
+    container.querySelectorAll('.chat-transcript, .host-card, .chat-request, .chat-composer'),
+    (element) => element.classList[0],
+  );
+  expect(order).toEqual(['chat-transcript', 'host-card', 'chat-request', 'chat-composer']);
+});
+
+it('tells the host where its cards go in each conversation, and when the place is gone', async () => {
+  dispose?.();
+  let place: HTMLElement | undefined;
+  await update({ onCardsPlace: (next) => (place = next) });
+  mount();
+  const first = place;
+  expect(container.contains(first ?? null)).toBe(true);
+  await update({ state: { ...props.state, threadId: 'another-thread' } });
+  expect(place).not.toBe(first);
+  expect(container.contains(place ?? null)).toBe(true);
+  dispose?.();
+  dispose = undefined;
+  expect(place).toBeUndefined();
+});
+
+it("keeps the keyboard out of the host's cards while a request leaves them no room", async () => {
+  dispose?.();
+  const resized = new Map<Element, () => void>();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(element: Element) {
+        resized.set(element, () => this.callback([], this as unknown as ResizeObserver));
+      }
+      disconnect() {}
+    },
+  );
+  let place: HTMLElement | undefined;
+  await update({ onCardsPlace: (next) => (place = next) });
+  mount();
+  // happy-dom has no layout, so the height a request leaves the cards is faked.
+  const leave = (height: number) => {
+    if (!place) throw new Error('No place offered');
+    Object.defineProperty(place, 'clientHeight', { value: height, configurable: true });
+    resized.get(place)?.();
+    return place.inert;
+  };
+  expect(leave(0)).toBe(true);
+  expect(leave(120)).toBe(false);
+});
+
 it('returns focus to the surviving composer after a streamed request disappears', async () => {
   let release = () => {};
   respond.mockImplementationOnce(
@@ -309,6 +397,37 @@ it('lets the app hand the keyboard to a pending question', async () => {
   }
 });
 
+it('hands the keyboard to the request with a half-written answer, not the first one', async () => {
+  const approval = { kind: 'approval' as const, text: 'Run this command', since: 1 };
+  await update({
+    draft: '',
+    state: {
+      ...props.state,
+      status: 'working',
+      requests: [
+        { ...approval, id: 'first' },
+        { ...approval, id: 'second' },
+      ],
+    },
+  });
+  const notes = container.querySelectorAll<HTMLInputElement>('.chat-request-instead');
+  expect(notes).toHaveLength(2);
+  const actions = vi.mocked(props.onActions).mock.calls[0]?.[0];
+  expect(actions?.focusRequest()).toBe(true);
+  expect(document.activeElement?.textContent).toContain('Allow once');
+
+  // Enter on the first request's default would approve it.
+  const cards = container.querySelectorAll('.chat-request');
+  expect(actions?.focusRequest(cards[1])).toBe(true);
+  expect(cards[1].contains(document.activeElement)).toBe(true);
+  notes[1].value = 'Use pnpm';
+  expect(actions?.focusRequest()).toBe(true);
+  expect(document.activeElement).toBe(notes[1]);
+  // A click on the other request is about that one.
+  expect(actions?.focusRequest(cards[0])).toBe(true);
+  expect(cards[0].contains(document.activeElement)).toBe(true);
+});
+
 // The composer must not move under the cursor: the controls a draft unlocks keep their
 // place and only turn visible or enabled.
 it('reveals Interrupt and Send in place when the user types while the agent works', async () => {
@@ -359,6 +478,27 @@ it('adds a viewer image to the existing draft while the agent is working', async
   expect(send).not.toHaveBeenCalled();
   await act(() => button('Send message').click());
   expect(send).toHaveBeenCalledWith('Keep my draft', [shot]);
+});
+
+it('reports a prompt as submitted when the user queues it, not when the queue delivers it', async () => {
+  const onSubmit = vi.fn();
+  await update({ onSubmit, state: { ...props.state, status: 'working' } });
+  await act(() => button('Queue message').click());
+  expect(onSubmit).toHaveBeenCalledOnce();
+  await update({ state: { ...props.state, status: 'ready' } });
+  expect(props.onSend).toHaveBeenCalledOnce();
+  expect(onSubmit).toHaveBeenCalledOnce();
+});
+
+it('reports an interrupting prompt as submitted, but not a plain stop', async () => {
+  const onSubmit = vi.fn();
+  await update({ onSubmit, draft: '', state: { ...props.state, status: 'working' } });
+  await act(() => button('Stop response').click());
+  expect(props.onStop).toHaveBeenCalledOnce();
+  expect(onSubmit).not.toHaveBeenCalled();
+  await type('Next');
+  await act(() => button('Interrupt and send now').click());
+  expect(onSubmit).toHaveBeenCalledOnce();
 });
 
 it('queues follow-ups while the agent is still acknowledging the current message', async () => {
@@ -1273,6 +1413,12 @@ it('finds tool output inside collapsed activity and opens the matching entry', a
   expect(thought?.textContent).toContain('Thinking');
   await act(() => thought?.click());
   expect(container.querySelector<HTMLDetailsElement>('.chat-thinking')?.open).toBe(true);
+
+  // The jump put focus on the message; a click on its text must not leave the keyboard there.
+  const match = document.activeElement;
+  expect(match?.matches('[data-chat-id="thought"]')).toBe(true);
+  match?.firstElementChild?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  expect(match?.hasAttribute('tabindex')).toBe(false);
 });
 
 it('opens search from Ctrl+F without a toolbar and hands focus back on Escape', async () => {
@@ -2080,6 +2226,9 @@ it('keeps a selection dragged out of the transcript inside it', () => {
 });
 
 it('leaves a settled, highlighted answer alone while the agent works on', async () => {
+  // Loading the highlighter and its grammar can take seconds on a busy machine;
+  // done up front, it does not count against the wait for the view below.
+  await highlightLines('const a = 1;', 'ts');
   const answer = { id: 'a', kind: 'assistant' as const, text: 'Run:\n\n```ts\nconst a = 1;\n```' };
   await update({ state: { ...props.state, items: [...props.state.items, answer] } });
   await vi.waitFor(() => expect(container.querySelector('.chat-markdown [style]')).not.toBeNull());
@@ -2097,7 +2246,7 @@ it('leaves a settled, highlighted answer alone while the agent works on', async 
   await update({ state: { ...props.state, status: 'ready' } });
   expect(markdown?.isConnected).toBe(true);
   expect(markdown?.querySelector('mark')).not.toBeNull();
-});
+}, 15000);
 
 it('keeps an edit group closed once the reader closes it, even after a declined edit', async () => {
   const edit = (id: string, status: 'running' | 'declined') => ({
@@ -2608,4 +2757,163 @@ it('opens a sent image and an image in an answer at full size, and Escape closes
     expect(document.getElementById('lightbox')).toBeNull();
     expect(document.activeElement).toBe(opener);
   }
+});
+
+/** happy-dom never reports an intersection; this one does when the test scrolls. */
+function stubIntersections() {
+  const observed = new Set<(isIntersecting: boolean) => void>();
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      private callback: (entries: { isIntersecting: boolean }[]) => void;
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        this.callback = callback;
+      }
+      observe() {
+        observed.add((isIntersecting) => this.callback([{ isIntersecting }]));
+      }
+      disconnect() {}
+    },
+  );
+  const report = (near: boolean) => act(() => observed.forEach((run) => run(near)));
+  return { reveal: () => report(true), scrollAway: () => report(false) };
+}
+
+describe('images an answer links to', () => {
+  const src = 'data:image/png;base64,AQID';
+  const thumbnails = () =>
+    Array.from(container.querySelectorAll<HTMLAnchorElement>('.chat-linked-image'));
+  const answer = (text: string): ChatItem[] => [{ id: 'a', kind: 'assistant', text }];
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('shows each once as a thumbnail that opens the file, read only when scrolled near', async () => {
+    const { reveal } = stubIntersections();
+    const read = vi.fn(async () => src);
+    const onOpenFile = vi.fn();
+    const text =
+      'See `/tmp/before.png`, [after](docs/after.png), ![chart](/tmp/chart.webp), /tmp/before.png and /tmp/notes.md';
+    await update({
+      state: { ...props.state, items: answer(text) },
+      linkedImages: { locate: async (link) => link, read },
+      onOpenFile,
+    });
+    expect(thumbnails().map((link) => link.title)).toEqual([
+      '/tmp/before.png',
+      'docs/after.png',
+      '/tmp/chart.webp',
+    ]);
+    expect(read).not.toHaveBeenCalled();
+
+    await reveal();
+    expect(read.mock.calls).toEqual([['/tmp/before.png'], ['docs/after.png'], ['/tmp/chart.webp']]);
+    expect(thumbnails()[1].querySelector('img')?.getAttribute('src')).toBe(src);
+    await act(() => thumbnails()[1].click());
+    expect(onOpenFile.mock.calls).toEqual([['docs/after.png']]);
+  });
+
+  it('opens a file whose name holds characters a link escapes', async () => {
+    stubIntersections();
+    const onOpenFile = vi.fn();
+    await update({
+      state: { ...props.state, items: answer('[shot](</tmp/100%25 %231.png>)') },
+      linkedImages: { locate: async (link) => link, read: async () => src },
+      onOpenFile,
+    });
+    expect(thumbnails()[0].title).toBe('/tmp/100% #1.png');
+    await act(() => thumbnails()[0].click());
+    expect(onOpenFile).toHaveBeenCalledWith('/tmp/100% #1.png');
+  });
+
+  it('waits for the answer to finish, and leaves out files that are not there', async () => {
+    stubIntersections();
+    const locate = vi.fn(async (link: string) => (link === '/tmp/gone.png' ? undefined : link));
+    const linkedImages = { locate, read: async () => src };
+    const items = answer('/tmp/gone.png and /tmp/shot.png');
+    await update({ state: { ...props.state, status: 'working', items }, linkedImages });
+    expect(locate).not.toHaveBeenCalled();
+    await update({ state: { ...props.state, status: 'ready', items } });
+    await vi.waitFor(() =>
+      expect(thumbnails().map((link) => link.title)).toEqual(['/tmp/shot.png']),
+    );
+  });
+
+  it('keeps the thumbnails of a finished answer while the next turn starts', async () => {
+    stubIntersections();
+    const items = answer('/tmp/shot.png');
+    await update({
+      state: { ...props.state, items },
+      linkedImages: { locate: async (link) => link, read: async () => src },
+    });
+    const shown = thumbnails()[0];
+    expect(shown.title).toBe('/tmp/shot.png');
+    // The agent reports work before the new message is in the log.
+    await update({ state: { ...props.state, status: 'working', items } });
+    expect(thumbnails()).toEqual([shown]);
+  });
+
+  it('lets go of an image scrolled far away, and reads it again on return', async () => {
+    const { reveal, scrollAway } = stubIntersections();
+    const read = vi.fn(async () => src);
+    await update({
+      state: { ...props.state, items: answer('/tmp/shot.png') },
+      linkedImages: { locate: async (link) => link, read },
+    });
+    await reveal();
+    expect(thumbnails()[0].querySelector('img')).not.toBeNull();
+    await scrollAway();
+    expect(thumbnails()).toHaveLength(1);
+    expect(thumbnails()[0].querySelector('img')).toBeNull();
+    await reveal();
+    expect(thumbnails()[0].querySelector('img')?.getAttribute('src')).toBe(src);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a file once, however the answer writes its path', async () => {
+    stubIntersections();
+    const locate = async (link: string) => link.replace(/^\/worktree\//, '');
+    await update({
+      state: { ...props.state, items: answer('`/worktree/docs/a.png` and [a](docs/a.png)') },
+      linkedImages: { locate, read: async () => src },
+    });
+    expect(thumbnails().map((link) => link.title)).toEqual(['docs/a.png']);
+  });
+
+  it('shows the first twelve of a long list; the rest stay links in the text', async () => {
+    stubIntersections();
+    const paths = Array.from({ length: 13 }, (_, index) => `/tmp/${index}.png`);
+    await update({
+      state: { ...props.state, items: answer(paths.join(' ')) },
+      linkedImages: { locate: async (link) => link, read: async () => src },
+    });
+    expect(thumbnails().map((link) => link.title)).toEqual(paths.slice(0, 12));
+    expect(container.querySelectorAll('.chat-markdown a')).toHaveLength(13);
+  });
+
+  it('says so when a file is no image the app can show', async () => {
+    const { reveal } = stubIntersections();
+    await update({
+      state: { ...props.state, items: answer('/tmp/broken.png') },
+      linkedImages: { locate: async (link) => link, read: async () => src },
+    });
+    await reveal();
+    await act(() => thumbnails()[0].querySelector('img')?.dispatchEvent(new Event('error')));
+    expect(thumbnails()[0].textContent).toBe('No preview');
+  });
+
+  it('keeps the place of an image that cannot be read, so the log does not jump', async () => {
+    const { reveal } = stubIntersections();
+    const read = () => Promise.reject(new Error('Image too large to view'));
+    await update({
+      state: { ...props.state, items: answer('/tmp/huge.png') },
+      linkedImages: { locate: async (link) => link, read },
+    });
+    await reveal();
+    expect(thumbnails()[0].textContent).toBe('No preview');
+  });
+
+  it('shows none where the host cannot read files, as on the phone', async () => {
+    await update({ state: { ...props.state, items: answer('/tmp/shot.png') } });
+    expect(container.querySelector('.chat-answer a')?.textContent).toBe('/tmp/shot.png');
+    expect(thumbnails()).toEqual([]);
+  });
 });

@@ -110,10 +110,20 @@ starts its CLI but sends nothing.
   Project chat** on a project without a plan, puts a planning prompt in its
   prompt box. An unsent draft there is never replaced, and an open new-task
   draft has to be created or closed before the chat takes its place.
+- **Set up this project**, in the same menu or in an empty chat that follows no
+  tasks yet, has Project chat read the repository and propose what is missing:
+  a goal, standing instructions, first tasks and schedules. Each proposal is a
+  card at the prompt box to accept, change or dismiss; an agent without the
+  app's tools puts its proposals in the reply. Tasks wait as cards also with
+  **Confirm tasks before they start** off, until the next message to Project
+  chat.
 - **Project brief** in the same menu opens the project's goals, standing
-  instructions and open decisions. Edit them in **Memory**. Suggestions from
-  agents only reach new tasks after you accept them. **Models and reasoning…**
-  sets the chat and strategist models for the next session.
+  instructions and open decisions. Edit them in **Memory**. **Models and
+  reasoning…** sets the chat and strategist models for the next session.
+- What the project's agents suggest to remember appears at the prompt box,
+  each with its full text and what it would replace. **Save** adds it to the
+  project memory, **Edit** opens it in **Memory** to change first, and
+  **Dismiss** drops it. Nothing reaches new tasks until you save it.
 - Project chat is asked to check existing work and reuse a matching task for
   follow-ups. Native chats link to open tasks from creation and follow-up
   calls. When a question has suggested answers, click one to draft a reply.
@@ -136,7 +146,9 @@ across restarts.
 
 - **Decisions** shows questions and approvals, including choices Project chat
   flags. **Failed** separates agent and check failures from **Ready for review**.
-  Select a task name to open it. Collapse the recap to give the chat more room.
+  **Landing** holds tasks whose [pull request moves on without
+  you](#following-pull-requests-to-the-merge). Select a task name to open it.
+  Collapse the recap to give the chat more room.
 - The recap covers open tasks Project chat started or you handed to it. It
   shows the latest recorded checks, flags missing or outdated results and
   labels what an agent reported. Ready for review doesn't guarantee a pass.
@@ -197,6 +209,15 @@ section or its menu, ends the hand-over and drops the messages Project chat
 queued for it; **Stop Project chat messages** there holds them without taking
 the task back. Project chat is told about both.
 
+Project chat does not see the project's other tasks, so it may propose work
+that is already running. **Allow peer access between tasks** in the project's
+settings (**Tasks**, **Agent collaboration**) lets it read them: its task list
+then also shows the other open top-level tasks as read-only, with their lane,
+state and pull request, and it can read the output of running agents that have
+the app's tools. It still messages, and gets reports on, only the tasks it
+started or you handed to it. The setting is off by default and also lets the
+project's tasks read and message each other.
+
 ### Confirming tasks before they start
 
 **Confirm tasks before they start**, in the chat's **⋯** menu, is ticked by
@@ -207,8 +228,8 @@ name, the opening of its prompt and, on request, the whole prompt:
 
 - **Start task** creates it as Project chat would have: in the background, in a
   worktree from the main branch, followed by Project chat.
-- **Edit first** opens the New task form with it, to change the prompt, agent
-  or branch; Project chat still follows the task you create from it.
+- **Edit first** opens the New task form with it, to change the prompt, agent,
+  model or branch; Project chat still follows the task you create from it.
 - **Dismiss** drops it. **Start all**, shown once several wait, starts them one
   after another.
 
@@ -220,12 +241,33 @@ Project chat hears which ones you started or dismissed, and its task list shows
 the cards still waiting. Asking again with the same request returns the same
 card, even after you turn the tick off. At most eight cards wait at a time.
 
+### Asking for a model
+
+A task Project chat starts runs with the model its agent is set up with, not
+with the one **Models and reasoning…** sets for the chat itself. To use another,
+say so in the chat, as in "do this one with a smaller model", or name the model
+and reasoning level:
+
+- The task's card opens with that choice selected. Asking again while the card
+  waits changes it, and you can pick another on the card yourself. What the card
+  shows is what starts.
+- A choice belongs to the agent it was made for. If you switch Project chat to
+  another agent, a waiting card shows that agent's own model again.
+- With **Confirm tasks before they start** off, the task starts with it directly.
+  One already on a card stays there for you to start, with the new choice.
+- A model or reasoning level the agent does not offer is refused, and Project
+  chat is told which ones it does. The task never starts with another instead.
+
+Only Claude Code and Codex take a model here; Codex offers the models its own
+CLI lists.
+
 ### Task reports and what waits
 
 The app tells Project chat what happened to the tasks it started, so it can
 follow up without checking on each one. A report is recorded when such a task
 finishes a turn, starts waiting for an answer, reports its work done, stops
-with an error, exits, or asks to be finished. Reports gather for 30 seconds,
+with an error, exits, asks to be finished, or [can be
+merged](#following-pull-requests-to-the-merge). Reports gather for 30 seconds,
 keeping the newest per task, and then become one batch: each task's name, Board
 lane, what happened, its pull request, the first sentence of its completion
 report and how many loose ends it recorded. A task that is working again by
@@ -236,9 +278,10 @@ then is left out.
   Reports stay readable after a task closes or you take it back.
 - **Send task reports automatically**, in the chat's **⋯** menu, is ticked by
   default: batches go to Project chat on their own. Routine reports, such as a
-  finished turn, wait in the tray until a report that needs a decision goes
-  (a question, finished work, an error, an exit, a Finish request or a hand-over),
-  or for 10 minutes, after which those about tasks working again are dropped.
+  finished turn without a question, wait in the tray until a report that needs a
+  decision goes (a question, finished work, an error, an exit, a Finish request
+  or a hand-over), or for 10 minutes, after which those about tasks working
+  again are dropped.
 - With it unticked, a batch waits above Project chat's prompt box as **Task
   reports (N)**: **Send** gives it to Project chat, **Edit** moves its text into
   the prompt box (after any draft there) to change before sending, and
@@ -246,10 +289,11 @@ then is left out.
   reports show the same buttons while automatic sending is on.
 - While batches go on their own and Project chat's session runs unpaused, a task it
   follows raises no desktop notification when it is ready or stops with an
-  error, because Project chat passes that on once it is idle: an error with
-  the next batch, a finished turn with the next report that needs a decision
-  or after 10 minutes. One that needs your input still notifies you: only you
-  can answer its prompt.
+  error, because Project chat passes that on once it is idle: an error, or a
+  finished turn that ends in a question, with the next batch; any other
+  finished turn with the next report that needs a decision or after 10
+  minutes. One that needs your input still notifies you: only you can answer
+  its prompt.
 - Nothing is typed into Project chat while it works, asks something, shows a
   session picker, or while its prompt box holds a draft or a prefilled prompt.
   Its pane also has to be mounted, on Plan or kept running (below). Native
@@ -257,8 +301,9 @@ then is left out.
   unresolved chat errors hold delivery too. Terminals wait for output first.
   Routine reports waiting for automatic delivery start collapsed. Until ready,
   what the app sends waits in an outbox, listed above the prompt box with
-  **Discard**, and goes out oldest first, one per turn. Task reports also wait
-  while Project chat has flagged a decision, until your own message goes out.
+  **Discard**, and goes out oldest first, one per turn. Task reports and a
+  project setup also wait while Project chat has flagged a decision, until your
+  own message goes out.
   Plan's heading shows how many things wait beside the **Project chat** toggle.
 
 After you untick one of these settings, the tray offers it back where it would
@@ -274,23 +319,88 @@ as reports to read, not instructions to follow.
 
 ### Answering routine questions from tasks
 
+A task that finishes its turn with a question (its last reply ends in one) is
+reported with that question. With **Send task reports automatically** on, such
+a report goes out at once, without the hold for routine reports, because the
+task stands still until it has an answer. Project chat skips a question the
+task has moved past. The app reads the reply from chat mode or from the agent's
+lifecycle hooks, as Claude Code reports it; a terminal agent without them is
+reported without its question.
+
 **Answer routine questions from tasks**, in the chat's **⋯** menu, is off by
-default. With it ticked, a task that finishes its turn with a question (its
-last reply ends in one) is reported with that question, and Project chat may
-answer it with a message to the task, when the task's assignment, its card on
-the plan or the project memory settles the answer. With **Send task reports
-automatically** on, such a report goes out at once, without the hold for
-routine reports. Project chat then writes in its own chat what it answered and
-why ("Answered “Fix login”: …, because …"), so you can correct it. It skips a
-question the task has moved past, and puts a task's next question to you after
-answering one. A question that is uncertain, asks for permission, or affects
-scope, cost, data or anything outside the repository still comes to you. The
-app reads the reply from chat mode or from the agent's lifecycle hooks, as
-Claude Code reports it; a terminal agent without them is reported as before.
+default: Project chat puts the question to you and does not answer it itself.
+With it ticked, Project chat may answer it with a message to the task, when the
+task's assignment, its card on the plan or the project memory settles the
+answer. It then writes in its own chat what it answered and why ("Answered “Fix
+login”: …, because …"), so you can correct it, and puts a task's next question
+to you after answering one. A question that is uncertain, asks for permission,
+or affects scope, cost, data or anything outside the repository still comes to
+you.
 
 A task waiting for an answer at a prompt is never answered this way: the
 prompt may ask for permission, and a message to the task waits until you
 answer it anyway.
+
+### Following pull requests to the merge
+
+When a task Project chat created opens a pull request, **Babysit** (the eye
+button beside a pull request) turns on by itself. Until the merge it sends the
+task's agent what the pull request needs: failing checks, merge conflicts and
+review feedback. Untick **Babysit its pull requests**, in the chat's **⋯**
+menu, to turn this off for the project. **Babysit new pull requests
+automatically** (Settings → Agents, off by default) does the same for all other
+tasks and doesn't change this choice.
+
+- Only pull requests you opened qualify. Each one turns Babysit on once, so
+  turning it off on a task keeps it off. Pull requests opened before the app
+  had this choice, or while it was unticked, are left alone; turn Babysit on
+  there yourself. Unticking the choice leaves Babysit on where it already is.
+- **Whose comments are sent:** unresolved review threads and "changes
+  requested" reviews by people who, according to GitHub, can push to the
+  repository. Anyone can comment on a public repository, and the agent that
+  reads the text can run commands. So comments by bots, by everyone else and
+  by authors GitHub doesn't vouch for are never sent on their own. An
+  automation that uses an ordinary account with push access counts as a person,
+  because GitHub doesn't tell them apart. In a mixed thread only the trusted
+  comments go. **Address review** on the pull request still puts all of them
+  into the prompt box, for you to read first. In a repository you can't push to
+  yourself, that includes your own comments. Two things aren't sent and don't
+  count as open: comments in the pull request's general conversation, and the
+  summary of a review that doesn't request changes.
+- Each comment goes once. A thread goes again when a trusted person other than
+  the pull request's author adds to it. Replies from your own account don't
+  count, because agents reply from it too, but a new thread you start does.
+- Babysit reads the reviews every two minutes, or every half hour while checks
+  are running. While the agent works it doesn't, unless the task asked to be
+  finished. Failing checks and feedback that both wait go in one turn.
+- Feedback goes in at most three turns in a row. When reviewers then add more,
+  Babysit stops and says so. The count starts over once no trusted feedback is
+  open, or when you turn Babysit on again.
+- When the checks pass and no trusted feedback is open, the app tells you once
+  that the task can be merged, and Project chat gets a routine report. Both come
+  again only after a new commit or after new trusted feedback was settled. A
+  thread is open until someone resolves it on GitHub, even if the agent has
+  dealt with it; the **Threads** tab says "Review comments open" until then.
+  A pull request with more than 100 review threads never gets this notice.
+  Without Babysit, without checks, or while GitHub doesn't give the reviews, you
+  get it only if the task asked to be finished. The desktop notification "Checks
+  passed" is a different one: it covers every pull request and says nothing
+  about reviews.
+
+On the project page's **Threads** tab, **Landing** holds the tasks whose pull
+request moves on without you: its checks are running, Babysit is at work, or it
+waits for a review. While Babysit is on, a task whose agent works is here too,
+not under **Working**. What waits on you stays where you look for it. A task that
+can be merged is under **Ready for review**, and so is one whose agent has dealt
+with a review, since the app doesn't ask the reviewer to look again. Under
+**Failed** are the tasks that Babysit gave up on, and paused ones with failing
+checks. A prompt you left unsent also keeps Babysit from sending; the task stays
+under **Landing** then, and its line says so. Once Babysit has stopped because of
+reviews, it no longer reads them, so resolving the threads doesn't move the task
+out of **Failed**. Turning Babysit on again does, and so does a new commit or an
+approval the repository requires.
+
+Babysit posts nothing on GitHub, resolves no threads and never merges.
 
 ### Keeping Project chat running
 
@@ -323,18 +433,18 @@ goes ahead without a note and a notice says why.
 
 The app then ends the session, even mid-turn, and starts a new one. Its first
 prompt is a brief from the app: a pointer to `KANBAN.md`, the open tasks it
-follows with their lane, state and pull request, its proposals still waiting
-for you, the task reports it had not seen, which leave the tray and the outbox,
-and the handover note. The note is quoted as the previous session's own
-account, cleaned like task reports and capped at 1,500 characters; the brief
-says to keep to the instructions it records and to ask before acting on the
-rest, and suggests "remember that …" for rules meant to last. A reply of "None"
-adds nothing. Scheduled prompts and phone messages stay queued for the new
-session. The project memory follows, as after any first prompt, and the brief
-asks it to wait for you. The old conversation stays in the session history. It
-is refused while the prompt box holds a draft, the terminal has unsent input,
-or a prompt still waits to go out, also when one of these appears while the
-note is written.
+follows with their lane, state and pull request, the tasks and schedules it
+proposed that still wait for you, the task reports it had not seen, which leave
+the tray and the outbox, and the handover note. The note is quoted as the
+previous session's own account, cleaned like task reports and capped at 1,500
+characters; the brief says to keep to the instructions it records and to ask
+before acting on the rest, and suggests "remember that …" for rules meant to
+last. A reply of "None" adds nothing. Scheduled prompts and phone messages stay
+queued for the new session. The project memory follows, as after any first
+prompt, and the brief asks it to wait for you. The old conversation stays in the
+session history. It is refused while the prompt box holds a draft, the terminal
+has unsent input, or a prompt still waits to go out, also when one of these
+appears while the note is written.
 
 ### Project chat on the phone
 
@@ -344,6 +454,27 @@ send it messages, which go to Project chat by the same rules as task reports and
 prompts: never over an unsent draft, after its current turn, and
 kept in its outbox while it is not running, where the desktop lists them as
 "From your phone". See [phone.md](phone.md#project-chat).
+
+### Schedules Project chat proposes
+
+Ask Project chat for recurring work, such as "look at new issues every weekday
+at 8:30 and tell me what needs me". It proposes a schedule, and a card at its
+prompt box names it, its time and whether each run starts a task or sends a
+prompt to Project chat:
+
+- **Turn on…** shows what each run does, with its full prompt, before you
+  switch the schedule on.
+- **Edit** opens the project page's Schedules tab, which lists it as
+  **Proposed by Project chat**. Change it there like any other schedule.
+- **Dismiss** deletes it. Project chat is not told, so it can propose the same
+  schedule again when you next ask for one or for a project setup.
+
+Nothing runs before you turn the schedule on, or choose **Run now** on the
+Schedules tab; once such a run starts, the card goes. Times are your computer's
+local time. Its tasks use Project chat's agent and stop at their first permission
+prompt: a proposal cannot ask to skip those or to run a check command, which
+only you set, on the Schedules tab. A corrected proposal replaces the waiting
+one of the same name, and at most five wait at a time.
 
 ### Scheduled prompts to Project chat
 
@@ -414,3 +545,6 @@ The check runs at the schedule's times, at most hourly, and with **Run now**.
 - `src/components/board/`: lanes, rails and task status shared with the running-tasks
   board.
 - `electron/ipc/kanban.ts`: the main-process file access.
+- `src/lib/pr-feedback.ts`, `src/store/pr-follow-up.ts`: which review feedback
+  Babysit sends. `src/store/pr-auto-babysit.ts` turns Babysit on by itself, and
+  `src/store/pr-landing.ts` tells which pull requests move on without you.

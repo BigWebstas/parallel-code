@@ -14,6 +14,7 @@ export type TaskReportEvent =
   | 'failed'
   | 'exited'
   | 'finish-request'
+  | 'pr-ready'
   | 'started'
   | 'dismissed'
   | 'handed-over'
@@ -26,6 +27,7 @@ const EVENTS: ReadonlySet<string> = new Set<TaskReportEvent>([
   'failed',
   'exited',
   'finish-request',
+  'pr-ready',
   'started',
   'dismissed',
   'handed-over',
@@ -76,7 +78,9 @@ export type ProjectChatOutboxItem =
       createdAt: string;
     }
   /** The user's own message from a paired phone, sent as typed. */
-  | { id: string; kind: 'phone'; text: string; createdAt: string };
+  | { id: string; kind: 'phone'; text: string; createdAt: string }
+  /** The user asked for a project setup; worded when it is sent (`project-setup.ts`). */
+  | { id: string; kind: 'setup'; createdAt: string };
 
 export const PROJECT_CHAT_OUTBOX_LIMITS = {
   /** Items waiting per project. More are refused, never dropped: each sender was told it waits. */
@@ -201,6 +205,8 @@ function eventLine(report: TaskReport, options: TaskReportsOptions): string {
     case 'turn-done':
       if (options.answerQuestions && report.question && report.taskId)
         return answerLine(report, name, lane);
+      if (report.question)
+        return `${name}${lane} finished a turn with a question: ${quote(report.question)} Skip it if list_created_tasks no longer shows the task idle or its output shows the user answered. Otherwise put the question to the user, and do not answer it yourself.`;
       return `${name}${lane} finished a turn and is idle, with no question pending: nothing to do unless it should still be working.`;
     case 'waiting':
       return `${name}${lane} is waiting for an answer from the user; suggest one to the user if you know it.${options.answerQuestions ? ' Never answer it yourself: it may ask for permission, and your message would only arrive after the user answers.' : ''}`;
@@ -212,6 +218,8 @@ function eventLine(report: TaskReport, options: TaskReportsOptions): string {
       return `${name}${lane}: its agent exited. Tell the user if its work looks unfinished.`;
     case 'finish-request':
       return `${name}${lane} asks to be finished; the user decides: nothing to do unless asked.`;
+    case 'pr-ready':
+      return `${name}${lane} can be merged now: its checks pass and no trusted reviewer is known to wait for a change. The app told the user, who merges it: nothing to do unless asked.`;
     case 'started':
       return `The user started ${name} from your proposal: follow up when it reports.`;
     case 'dismissed':
@@ -261,9 +269,9 @@ export function taskReportsText(
   ].join('\n');
 }
 
-/** The message an outbox item becomes in Project chat. */
+/** The message an outbox item becomes in Project chat; a setup's needs the project. */
 export function outboxItemText(
-  item: ProjectChatOutboxItem,
+  item: Exclude<ProjectChatOutboxItem, { kind: 'setup' }>,
   options: TaskReportsOptions = {},
 ): string {
   if (item.kind === 'reports') return taskReportsText(item.reports, options);
@@ -290,6 +298,8 @@ export function taskReportLabel(report: TaskReport): string {
       return `${name}: its agent exited`;
     case 'finish-request':
       return `${name} asks to be finished`;
+    case 'pr-ready':
+      return `${name} can be merged`;
     case 'started':
       return `You started ${name} from a proposal`;
     case 'dismissed':
@@ -308,7 +318,7 @@ export function outboxItemLabel(item: ProjectChatOutboxItem): string {
     const line = item.text.replace(/\s+/g, ' ').trim();
     return `From your phone: ${line.length > 60 ? `${line.slice(0, 59).trimEnd()}…` : line}`;
   }
-  return `Scheduled: ${item.name}`;
+  return item.kind === 'setup' ? 'Project setup' : `Scheduled: ${item.name}`;
 }
 
 function shortString(value: unknown, max: number): string | undefined {
@@ -410,6 +420,7 @@ function restoreOutboxItem(value: unknown): ProjectChatOutboxItem | null {
     const text = shortString(raw.text, PROJECT_CHAT_OUTBOX_LIMITS.text);
     return text ? { id, kind: 'phone', text, createdAt: raw.createdAt } : null;
   }
+  if (raw.kind === 'setup') return { id, kind: 'setup', createdAt: raw.createdAt };
   return null;
 }
 

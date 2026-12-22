@@ -22,7 +22,9 @@ import {
   outboxWaitsForDecision,
   projectChatOutbox,
 } from '../store/project-chat-send';
+import { scheduleProposals } from '../store/schedule-proposals';
 import { taskProposals } from '../store/task-proposals';
+import { createProjectMemory } from './MemoryPanel';
 import {
   AutoSendHint,
   ConfirmTasksHint,
@@ -30,6 +32,8 @@ import {
   KeepRunningHint,
   outboxWaitsForStart,
 } from './ProjectChatHints';
+import { MemoryProposalCards, MemoryReadError, memoryProposals } from './ProjectMemoryCards';
+import { ScheduleProposalCards } from './ProjectScheduleCards';
 import { TaskProposalCards } from './TaskSuggestionCards';
 
 function ReportList(props: { chatTaskId: string; reports: TaskReport[] }) {
@@ -93,11 +97,15 @@ export function ProjectChatTray(props: { projectId: string }) {
   const staged = () => stagedTaskReports(props.projectId);
   const outbox = () => projectChatOutbox(props.projectId);
   const startedTask = createConfirmHintTask(untrack(() => props.projectId));
+  const memory = createProjectMemory(() => store.projects.find((p) => p.id === props.projectId));
   return (
     <Show
       when={
         decision()?.answers ||
         taskProposals(chatTaskId()).length > 0 ||
+        memory.view.error ||
+        memoryProposals(memory).length > 0 ||
+        scheduleProposals(props.projectId).length > 0 ||
         staged() ||
         outbox().length > 0 ||
         startedTask()
@@ -126,15 +134,19 @@ export function ProjectChatTray(props: { projectId: string }) {
           )}
         </Show>
         <ConfirmTasksHint projectId={props.projectId} task={startedTask()} />
+        <MemoryReadError memory={memory} />
+        {/* A task reads the memory as it starts, so the goal and rules Project chat
+            proposes come before the tasks it proposes; what other tasks noted can wait. */}
+        <MemoryProposalCards projectId={props.projectId} memory={memory} from="project-chat" />
         <TaskProposalCards creatorTaskId={chatTaskId()} />
+        <MemoryProposalCards projectId={props.projectId} memory={memory} from="tasks" />
+        <ScheduleProposalCards projectId={props.projectId} />
         <Show when={staged()}>
           {(batch) => (
             <details
               class="task-suggestion"
               aria-label="Task reports"
-              open={
-                !autoSends(props.projectId) || !routineReports(props.projectId, batch().reports)
-              }
+              open={!autoSends(props.projectId) || !routineReports(batch().reports)}
             >
               <summary>
                 Task reports ({batch().reports.length}),{' '}
