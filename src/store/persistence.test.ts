@@ -296,7 +296,7 @@ describe('landing state persistence', () => {
         projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
         lastProjectId: 'project-1',
         lastAgentId: null,
-        taskOrder: ['task-1', 'task-2'],
+        taskOrder: ['task-1', 'task-2', 'task-3'],
         collapsedTaskOrder: [],
         tasks: {
           'task-1': { ...persistedTask(def), verificationRun: finished },
@@ -304,6 +304,17 @@ describe('landing state persistence', () => {
             ...persistedTask(def),
             id: 'task-2',
             verificationRun: { ...finished, status: 'running', exitCode: null, finishedAt: null },
+          },
+          'task-3': {
+            ...persistedTask(def),
+            id: 'task-3',
+            verificationRun: {
+              ...finished,
+              status: 'running',
+              queued: true,
+              exitCode: null,
+              finishedAt: null,
+            },
           },
         },
         activeTaskId: 'task-1',
@@ -315,6 +326,7 @@ describe('landing state persistence', () => {
 
     expect(store.tasks['task-1'].verificationRun).toEqual(finished);
     expect(store.tasks['task-2'].verificationRun).toBeUndefined();
+    expect(store.tasks['task-3'].verificationRun).toBeUndefined();
   });
 });
 
@@ -643,6 +655,7 @@ describe('background verify persistence', () => {
       kind: 'custom',
       command: 'npm test',
       status: 'running',
+      queued: true,
       exitCode: null,
       headSha: 'a'.repeat(40),
       dirty: false,
@@ -673,6 +686,7 @@ describe('background verify persistence', () => {
     const pkg = store.tasks['task-1'].evidence;
     expect(pkg).toMatchObject({ id: 'pkg-1', assembling: false, skipped: [] });
     expect(pkg?.checks[0]).toMatchObject({ checkId: 'verify', status: 'cancelled' });
+    expect(pkg?.checks[0].queued).toBeUndefined();
     expect(store.projects[0]).not.toHaveProperty('evidenceModel');
     expect(store.projects[0]).not.toHaveProperty('evidenceAutoBuild');
 
@@ -805,8 +819,15 @@ describe('completion report persistence', () => {
             path: '/repo',
             color: 'hsl(0, 70%, 75%)',
             projectChat: { closed: true, keepRunning: 'yes', confirmTasks: false, extra: true },
+            babysitSince: 1_766_000_000_000,
           },
-          { id: 'project-2', name: 'Other', path: '/other', color: 'hsl(0, 70%, 75%)' },
+          {
+            id: 'project-2',
+            name: 'Other',
+            path: '/other',
+            color: 'hsl(0, 70%, 75%)',
+            babysitSince: '2025-12-17',
+          },
         ],
         taskOrder: [],
         collapsedTaskOrder: [],
@@ -823,6 +844,8 @@ describe('completion report persistence', () => {
       confirmTasks: false,
     });
     expect(byId(store.projects, 'project-2')?.projectChat).toBeUndefined();
+    expect(byId(store.projects, 'project-1')?.babysitSince).toBe(1_766_000_000_000);
+    expect(byId(store.projects, 'project-2')?.babysitSince).toBeUndefined();
     // Confirming Project chat's tasks is on unless the user turned it off.
     for (const [projectId, confirmTasks] of [
       ['project-1', false],
@@ -841,6 +864,7 @@ describe('completion report persistence', () => {
       closed: true,
       confirmTasks: false,
     });
+    expect(byId(saved.projects, 'project-1')?.babysitSince).toBe(1_766_000_000_000);
   });
 
   it("keeps what waits for a project's Project chat across a restart", async () => {
@@ -968,6 +992,43 @@ describe('completion report persistence', () => {
       expect(saved.tasks[taskId].createdByTaskId).toBe('kanban-agent-project-1');
       expect(saved.tasks[taskId].coordinatorMessagesHeld).toBe(true);
     }
+  });
+
+  it('keeps the model a Project chat card starts with across a restart', async () => {
+    const chat = 'kanban-agent-project-1';
+    const proposal = {
+      id: 'suggestion_ab12cd34',
+      title: 'Fix auth',
+      tldr: 'Fix the login flow.',
+      prompt: 'Fix the login flow.',
+      createdAt: 1,
+      status: 'pending',
+      requestId: 'r1',
+      modelChoice: { provider: 'claude', model: 'haiku', effort: 'low' },
+    };
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        taskOrder: [],
+        tasks: {
+          [chat]: {
+            ...persistedTask(agentDef()),
+            id: chat,
+            gitIsolation: 'none',
+            taskSuggestions: [proposal],
+          },
+        },
+        activeTaskId: null,
+        sidebarVisible: true,
+      }),
+    );
+    await loadState();
+    expect(store.tasks[chat].taskSuggestions).toEqual([proposal]);
+    await saveState();
+    const savedCall = [...mockInvoke.mock.calls]
+      .reverse()
+      .find(([channel]) => channel === IPC.SaveAppState);
+    expect(JSON.parse(savedCall?.[1].json).tasks[chat].taskSuggestions).toEqual([proposal]);
   });
 
   // Cleanup deletes an instruction file left blank once the rules are out, unless it was there before.
@@ -1215,7 +1276,8 @@ describe('Super Productivity link persistence', () => {
       JSON.stringify({ ...state, superProductivityGroupTasks: true }),
     );
     await loadState();
-    expect(store.superProductivityGroupTasks).toBe(true);
+    // Saved before blocks existed, when grouping was only by project.
+    expect(store.superProductivityGrouping).toBe('project');
     expect(store.projects[0].superProductivityGroupTaskId).toBe('sp-group');
     expect(store.tasks['task-1'].superProductivity?.groupTaskId).toBe('sp-group');
 
@@ -1223,7 +1285,8 @@ describe('Super Productivity link persistence', () => {
     await saveState();
     const lastCall = mockInvoke.mock.calls[mockInvoke.mock.calls.length - 1];
     const saved = JSON.parse(lastCall[1].json);
-    expect(saved.superProductivityGroupTasks).toBe(true);
+    expect(saved.superProductivityGrouping).toBe('project');
+    expect(saved.superProductivityGroupTasks).toBeUndefined();
     expect(saved.projects[0].superProductivityGroupTaskId).toBe('sp-group');
     expect(saved.tasks['task-1'].superProductivity.groupTaskId).toBe('sp-group');
     expect(saved.tasks['task-1'].superProductivity.offToday).toBe(true);
@@ -1231,8 +1294,57 @@ describe('Super Productivity link persistence', () => {
     // Off by default, and a malformed group id is dropped.
     mockInvoke.mockResolvedValueOnce(stateWith({}, { superProductivityGroupTaskId: '../x' }));
     await loadState();
-    expect(store.superProductivityGroupTasks).toBe(false);
+    expect(store.superProductivityGrouping).toBe('off');
     expect(store.projects[0].superProductivityGroupTaskId).toBeUndefined();
+  });
+
+  it('round-trips the block setup and drops malformed parts of it', async () => {
+    const def = agentDef();
+    const blockSetup = {
+      superProductivityGrouping: 'block',
+      superProductivityPickBlock: true,
+      superProductivityUnplannedTag: { id: 'tag-u', title: 'Unplanned' },
+      superProductivityCategoryTags: [{ id: 'tag-b', title: 'Bugfix' }],
+    };
+    const state = JSON.parse(
+      stateWith(
+        {
+          'task-1': {
+            ...persistedTask(def),
+            superProductivity: {
+              taskId: 'sp-1',
+              syncedTitle: 'Fix',
+              groupTaskId: 'block-1',
+              isPlannedBlock: true,
+            },
+            superProductivityPlacement: { blockId: 'block-1' },
+          },
+        },
+        { superProductivityPickBlock: false },
+      ),
+    ) as Record<string, unknown>;
+    mockInvoke.mockResolvedValueOnce(JSON.stringify({ ...state, ...blockSetup }));
+    await loadState();
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await saveState();
+    const saved = JSON.parse(mockInvoke.mock.calls.at(-1)?.[1].json);
+    expect(saved).toMatchObject(blockSetup);
+    expect(saved.projects[0].superProductivityPickBlock).toBe(false);
+    expect(saved.tasks['task-1'].superProductivity.isPlannedBlock).toBe(true);
+    expect(saved.tasks['task-1'].superProductivityPlacement).toEqual({ blockId: 'block-1' });
+
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        ...state,
+        superProductivityGrouping: 'weekly',
+        superProductivityUnplannedTag: { id: '../x', title: 'T' },
+        superProductivityCategoryTags: [{ id: 'ok', title: 'Ok' }, { id: 'no-title' }, null],
+      }),
+    );
+    await loadState();
+    expect(store.superProductivityGrouping).toBe('off');
+    expect(store.superProductivityUnplannedTag).toBeUndefined();
+    expect(store.superProductivityCategoryTags).toEqual([{ id: 'ok', title: 'Ok' }]);
   });
 
   it('round-trips the minimum focus time and falls back to 1.5 s for other values', async () => {
@@ -1696,6 +1808,52 @@ describe('PR URL persistence', () => {
     expect(store.tasks['task-3'].prBabysit).toBeUndefined();
     expect(store.tasks['task-1'].autoBabysatPrs).toEqual(['https://github.com/a/b/pull/1']);
     expect(store.tasks['task-2'].autoBabysatPrs).toBeUndefined();
+  });
+
+  it('round-trips what became of a PR beyond its checks, and repairs malformed values', async () => {
+    const def = agentDef();
+    const prFollowUp = {
+      sentFeedback: ['PRRC_1', 'PRR_2'],
+      rounds: 2,
+      readyHeads: 'abc',
+      gaveUpHeads: 'def',
+    };
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: 'hsl(0, 70%, 75%)' }],
+        lastProjectId: 'project-1',
+        lastAgentId: null,
+        taskOrder: ['task-1', 'task-2', 'task-3'],
+        collapsedTaskOrder: ['task-4'],
+        tasks: {
+          'task-1': { ...persistedTask(def), prFollowUp },
+          'task-2': {
+            ...persistedTask(def),
+            id: 'task-2',
+            prFollowUp: { sentFeedback: [], rounds: 'x', readyHeads: 7 },
+          },
+          'task-3': { ...persistedTask(def), id: 'task-3' },
+          'task-4': { ...persistedTask(def), id: 'task-4', collapsed: true, prFollowUp },
+        },
+        activeTaskId: 'task-1',
+        sidebarVisible: true,
+      }),
+    );
+
+    await loadState();
+
+    expect(store.tasks['task-1'].prFollowUp).toEqual(prFollowUp);
+    // An empty list stays: without it, the feedback open now would count as from before an update.
+    expect(store.tasks['task-2'].prFollowUp).toEqual({ sentFeedback: [], rounds: 0 });
+    expect(store.tasks['task-3'].prFollowUp).toBeUndefined();
+    expect(store.tasks['task-4'].prFollowUp).toEqual(prFollowUp);
+
+    await saveState();
+    const saved = JSON.parse(
+      mockInvoke.mock.calls.findLast(([channel]) => channel === IPC.SaveAppState)?.[1].json,
+    );
+    expect(saved.tasks['task-1'].prFollowUp).toEqual(prFollowUp);
+    expect(saved.tasks['task-4'].prFollowUp).toEqual(prFollowUp);
   });
 
   it('restores PR babysitting on a collapsed task', async () => {
@@ -2494,6 +2652,25 @@ describe('new task defaults persistence', () => {
     mockInvoke.mockResolvedValueOnce(basePayload({ defaultSkipPermissions: value }));
     await loadState();
     expect(store.defaultSkipPermissions).toBe(false);
+  });
+
+  // --- keepCommitTimes ---
+
+  it.each([true, false, undefined, 'true', 1])(
+    'restores keepCommitTimes only from boolean true (%j)',
+    async (value) => {
+      setStore('keepCommitTimes', value !== true);
+      mockInvoke.mockResolvedValueOnce(basePayload({ keepCommitTimes: value }));
+      await loadState();
+      expect(store.keepCommitTimes).toBe(value === true);
+    },
+  );
+
+  it.each([true, false])('persists keepCommitTimes=%s', async (value) => {
+    setStore('keepCommitTimes', value);
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await saveState();
+    expect(JSON.parse(mockInvoke.mock.calls[0][1].json).keepCommitTimes).toBe(value);
   });
 
   // --- maxIndependentTasksPerCreator ---
@@ -3733,6 +3910,23 @@ describe('task automation settings persistence', () => {
       expect(JSON.parse(save?.[1].json).tasks['task-1']).toMatchObject(options);
     },
   );
+
+  it("registers a saved task with its custom agent's skip args", async () => {
+    const def = { ...agentDef(), skip_permissions_args: ['--yes-always'] };
+    mockInvoke.mockResolvedValueOnce(
+      JSON.stringify({
+        projects: [{ id: 'project-1', name: 'Repo', path: '/repo', color: '' }],
+        taskOrder: ['task-1'],
+        collapsedTaskOrder: [],
+        tasks: { 'task-1': persistedTask(def) },
+      }),
+    );
+    await loadState();
+    expect(mockInvoke).toHaveBeenCalledWith(IPC.DelegationRequest, {
+      action: 'register',
+      task: expect.objectContaining({ agentSkipArgs: ['--yes-always'] }),
+    });
+  });
 
   it('restores legacy task transport while ignoring the retired global coordinator switch', async () => {
     mockInvoke.mockResolvedValueOnce(

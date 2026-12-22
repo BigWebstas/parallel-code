@@ -80,6 +80,12 @@ import {
   type DecisionFlagInput,
 } from '../shared/project-chat-decision.js';
 import {
+  parseScheduleProposal,
+  SCHEDULE_PROPOSAL_LIMITS,
+  type ScheduleProposalInput,
+  type ScheduleProposalResult,
+} from '../shared/schedule-proposal.js';
+import {
   DOCUMENT_AGENT_TASK_PREFIX,
   isKanbanAgentTaskId,
   kanbanAgentTaskId,
@@ -609,6 +615,7 @@ type CanvasOps = Pick<
   | 'offerVisualization'
   | 'requestFinish'
   | 'flagDecision'
+  | 'proposeSchedule'
   | 'readMemory'
   | 'proposeMemory'
   | 'searchLibrary'
@@ -629,6 +636,7 @@ type CanvasRoute =
   | 'visualizations'
   | 'finish-requests'
   | 'decision-flags'
+  | 'schedule-proposals'
   | 'memory'
   | 'library'
   | 'consults';
@@ -749,6 +757,14 @@ async function canvasRequest(
     if (!ops.flagDecision) throw httpError(503, 'Decision flags unavailable');
     const input = parseDecisionFlag(await readJsonBody(req, DECISION_FLAG_LIMITS.payloadBytes));
     return ops.flagDecision(taskId, input);
+  }
+  if (route === 'schedule-proposals') {
+    if (req.method !== 'POST') throw httpError(405, 'Method not allowed');
+    if (!ops.proposeSchedule) throw httpError(503, 'Schedule proposals unavailable');
+    const input = parseScheduleProposal(
+      await readJsonBody(req, SCHEDULE_PROPOSAL_LIMITS.payloadBytes),
+    );
+    return ops.proposeSchedule(taskId, input);
   }
   // The GitHub page's agent and a document workspace's agent change no code in
   // the project, so they have nothing to record about it or look up in its past.
@@ -1348,6 +1364,11 @@ export function startRemoteServer(opts: {
     taskId: string,
     input: DecisionFlagInput,
   ) => Promise<{ ok: true; message: string }>;
+  /** Save a schedule Project chat proposes, off until the user turns it on (renderer-backed). */
+  proposeSchedule?: (
+    taskId: string,
+    input: ScheduleProposalInput,
+  ) => Promise<ScheduleProposalResult>;
   /** Start, read or cancel a consult the agent asks another agent; the caller is its own agent. */
   consult?: (taskId: string, agentId: string, body: unknown) => Promise<unknown>;
   /** The active project memory the agent's task may see (renderer resolves the project). */
@@ -1382,6 +1403,7 @@ export function startRemoteServer(opts: {
     taskId: string;
     squash: boolean;
     cleanup: boolean;
+    setAside: boolean;
   }) => Promise<void>;
   /** Persist a task's notes (renderer-backed). */
   setTaskNotes?: (taskId: string, notes: string) => Promise<void>;
@@ -1770,7 +1792,7 @@ export function startRemoteServer(opts: {
       const stillPaired = () => !stopping && classifyCandidate(rawToken) === 'paired';
 
       const mapMatch = url.pathname.match(
-        /^\/api\/(mindmaps|reasoning|canvas|tours|confidence|cards|card-config|pr-drafts|finish-items|github-lists|task-suggestions|visualizations|finish-requests|decision-flags|memory|library|consults)\/([^/]+)$/,
+        /^\/api\/(mindmaps|reasoning|canvas|tours|confidence|cards|card-config|pr-drafts|finish-items|github-lists|task-suggestions|visualizations|finish-requests|decision-flags|schedule-proposals|memory|library|consults)\/([^/]+)$/,
       );
       if (mapMatch) {
         const route = mapMatch[1] as CanvasRoute;
@@ -1806,6 +1828,11 @@ export function startRemoteServer(opts: {
         // Shared tokens reach many tasks; only Project chat's own agent flags itself.
         if (route === 'decision-flags' && (tokenClass !== 'canvas' || !isKanbanAgentTaskId(taskId)))
           return jsonEnd(403, { error: 'Only Project chat’s own agent can flag a decision.' });
+        if (
+          route === 'schedule-proposals' &&
+          (tokenClass !== 'canvas' || !isKanbanAgentTaskId(taskId))
+        )
+          return jsonEnd(403, { error: 'Only Project chat’s own agent can propose a schedule.' });
         if (req.method !== 'GET' && req.method !== 'POST')
           return jsonEnd(405, { error: 'Method not allowed' });
         if (route === 'consults') {
@@ -2352,10 +2379,13 @@ export function startRemoteServer(opts: {
               return jsonEnd(400, { error: 'squash must be a boolean' });
             if (body.cleanup !== undefined && typeof body.cleanup !== 'boolean')
               return jsonEnd(400, { error: 'cleanup must be a boolean' });
+            if (body.setAside !== undefined && typeof body.setAside !== 'boolean')
+              return jsonEnd(400, { error: 'setAside must be a boolean' });
             return mergeTaskFromMobile({
               taskId,
               squash: body.squash === true,
               cleanup: body.cleanup === true,
+              setAside: body.setAside === true,
             }).then(
               () => jsonEnd(200, { ok: true }),
               (err: unknown) => jsonEnd(500, { error: String(err) }),

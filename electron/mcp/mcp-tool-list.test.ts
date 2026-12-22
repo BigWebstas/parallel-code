@@ -284,6 +284,15 @@ describe('request_finish', () => {
   });
 });
 
+describe('schedule_propose', () => {
+  it('is offered to Project chat only', () => {
+    const names = (taskId: string) => selectTools(taskId, '', true).map((tool) => tool.name);
+    expect(names('kanban-agent-p1')).toContain('schedule_propose');
+    expect(names('gh-agent-p1')).not.toContain('schedule_propose');
+    expect(names('task')).not.toContain('schedule_propose');
+  });
+});
+
 describe('flag_decision', () => {
   const names = (...args: Parameters<typeof selectTools>) =>
     selectTools(...args).map((tool) => tool.name);
@@ -405,6 +414,16 @@ it('gives the project coordinator its created-task list and peer tools, nothing 
   ).not.toContain('list_created_tasks');
 });
 
+it('tells Project chat that readOnly tasks count as overlap but take no messages', () => {
+  const capabilities = { profile: 'page' as const, canCreate: true, peers: true };
+  expect(sessionInstructions(capabilities)).toContain(
+    'if it is readOnly, ask the user to hand it to you',
+  );
+  const tools = selectTools('kanban-agent-p1', '', false, capabilities);
+  for (const name of ['list_created_tasks', 'list_agent_sessions', 'send_agent_prompt'])
+    expect(tools.find((tool) => tool.name === name)?.description).toContain('readOnly');
+});
+
 it('offers merge_impact to Project chat only', () => {
   const names = (taskId: string, peers: boolean) =>
     selectTools(taskId, '', false, { profile: 'page', canCreate: true, peers }).map(
@@ -419,16 +438,20 @@ it('offers merge_impact to Project chat only', () => {
   ).not.toContain('merge_impact');
 });
 
-it('tells only Project chat that its create_task may wait for the user, or start from a card', () => {
+it('tells only Project chat that its create_task may wait for the user, start from a card or take a model', () => {
   const tool = (taskId: string, peers: boolean) =>
     selectTools(taskId, '', false, { profile: 'page', canCreate: true, peers }).find(
       (t) => t.name === 'create_task',
     );
   expect(tool('kanban-agent-p1', true)?.description).toContain('awaiting_approval');
-  expect(tool('kanban-agent-p1', true)?.inputSchema.properties.card).toEqual({ type: 'string' });
   expect(tool('gh-agent-p1', false)?.description).not.toContain('awaiting_approval');
   expect(tool('gh-agent-p1', false)?.description).toContain('The result reports only its taskId.');
-  expect(tool('gh-agent-p1', false)?.inputSchema.properties.card).toBeUndefined();
+  for (const property of ['card', 'model', 'effort']) {
+    expect(tool('kanban-agent-p1', true)?.inputSchema.properties[property]).toEqual({
+      type: 'string',
+    });
+    expect(tool('gh-agent-p1', false)?.inputSchema.properties[property]).toBeUndefined();
+  }
 });
 
 it('explains the canvases to every session that advertises canvas tools', () => {
