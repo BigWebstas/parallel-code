@@ -30,6 +30,7 @@ class ChatQueueTest {
                     action = null,
                     details = null,
                     questions = emptyList(),
+                    diffs = emptyList(),
                     defaultToNo = false,
                     canAlwaysAllow = false,
                     alwaysAllowNote = null,
