@@ -357,19 +357,17 @@ describe('session id validation', () => {
     expect(session?.id).toBe(ID_A);
   });
 
-  it('matches Windows paths case-insensitively and across slash styles', async () => {
-    const origPlatform = process.platform;
-    Object.defineProperty(process, 'platform', { value: 'win32' });
-    try {
-      const winCwd = 'C:\\repo\\worktree';
-      await writeClaude(winCwd, ID_A);
+  // Real Windows only: the project folder is found by a name that differs in case,
+  // which needs a filesystem that ignores case, not just a faked platform.
+  it.runIf(process.platform === 'win32')(
+    'matches Windows paths case-insensitively and across slash styles',
+    async () => {
+      await writeClaude('C:\\repo\\worktree', ID_A);
       const sessions = await listSessionsForCwd('c:/repo/worktree', { claudeRoot, codexRoot });
       expect(sessions).toHaveLength(1);
       expect(sessions[0]?.id).toBe(ID_A);
-    } finally {
-      Object.defineProperty(process, 'platform', { value: origPlatform });
-    }
-  });
+    },
+  );
 });
 
 describe('readClaudeEntries', () => {

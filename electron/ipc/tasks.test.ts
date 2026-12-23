@@ -374,7 +374,9 @@ describe.skipIf(process.platform === 'win32')('deleteTask teardown', () => {
       teardownScript: 'echo cannot reach docker\nexit 7',
     });
 
-    expect(mocks.removeWorktree).toHaveBeenCalledWith(projectRoot, 'task/x', true, worktreePath);
+    expect(mocks.removeWorktree).toHaveBeenCalledWith(projectRoot, 'task/x', true, worktreePath, {
+      deferIfLocked: expect.any(Function),
+    });
     expect(result.teardownWarning).toContain('exited with code 7');
     expect(result.teardownWarning).toContain('cannot reach docker');
   });
