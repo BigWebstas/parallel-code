@@ -1,11 +1,8 @@
-import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { promisify } from 'util';
+import { exec } from '../ipc/git-exec.js';
 import { validatePath } from '../ipc/validate.js';
-
-const execFileAsync = promisify(execFile);
 
 const MAX_NAME_LENGTH = 100;
 
@@ -47,6 +44,6 @@ export async function createProjectFolder(parentDir: unknown, rawName: unknown):
       throw new Error('a folder with that name already exists');
     throw err;
   }
-  await execFileAsync('git', ['init'], { cwd: projectPath });
+  await exec('git', ['init'], { cwd: projectPath });
   return projectPath;
 }
