@@ -647,10 +647,14 @@ private fun ToolItem(item: ChatItem) {
         Modifier
             .fillMaxWidth()
             .border(BorderStroke(1.dp, AppTheme.extra.borderSubtle), MaterialTheme.shapes.small)
-            .clickable(enabled = hasDetails) { open = !open }
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = hasDetails) { open = !open },
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Text(mark, color = color, fontWeight = FontWeight.Bold)
             Text(
                 heading,
@@ -662,37 +666,41 @@ private fun ToolItem(item: ChatItem) {
             )
         }
         if (open) {
-            if (diffs.isNotEmpty()) {
-                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    diffs.forEach { diff -> InlineChatDiff(diff) }
-                }
-            } else if (files.isNotEmpty()) {
-                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    files.forEach { path ->
+            SelectionContainer {
+                Column {
+                    if (diffs.isNotEmpty()) {
+                        Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            diffs.forEach { diff -> InlineChatDiff(diff) }
+                        }
+                    } else if (files.isNotEmpty()) {
+                        Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            files.forEach { path ->
+                                Text(
+                                    path,
+                                    fontFamily = AppFonts.mono,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                    color = AppTheme.extra.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.StartEllipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (output.isNotBlank()) {
                         Text(
-                            path,
+                            output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
+                            Modifier
+                                .padding(top = 6.dp)
+                                .horizontalScroll(rememberScrollState()),
                             fontFamily = AppFonts.mono,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
-                            color = AppTheme.extra.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.StartEllipsis,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            softWrap = false,
                         )
                     }
                 }
-            }
-            if (output.isNotBlank()) {
-                Text(
-                    output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
-                    Modifier
-                        .padding(top = 6.dp)
-                        .horizontalScroll(rememberScrollState()),
-                    fontFamily = AppFonts.mono,
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    softWrap = false,
-                )
             }
         }
     }
@@ -867,17 +875,42 @@ private fun ChatProgressBar(chat: ChatState) {
 @Composable
 private fun ThinkingItem(item: ChatItem) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    Text(
-        if (open) item.text else "Thinking · ${item.text.trim().lineSequence().first().replace("**", "")}",
-        Modifier
-            .fillMaxWidth()
-            .clickable { open = !open }
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        style = MaterialTheme.typography.bodySmall,
-        color = AppTheme.extra.textMuted,
-        maxLines = if (open) Int.MAX_VALUE else 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+    if (!open) {
+        Text(
+            "Thinking · ${item.text.trim().lineSequence().first().replace("**", "")}",
+            Modifier
+                .fillMaxWidth()
+                .clickable { open = true }
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.extra.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    } else {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "▾ Thinking",
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { open = false },
+                style = MaterialTheme.typography.labelSmall,
+                color = AppTheme.extra.textMuted,
+            )
+            SelectionContainer {
+                Text(
+                    item.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.extra.textMuted,
+                )
+            }
+        }
+    }
 }
 
 /** The desktop's DiffView for a proposed edit: the file, its line counts, and its lines tinted by kind. */
@@ -983,8 +1016,12 @@ private fun RequestCard(
             color = AppTheme.extra.warningText,
         )
         if (!isQuestion) {
-            Text(request.text, style = MaterialTheme.typography.bodyMedium)
-            request.diffs.forEach { RequestDiff(it) }
+            SelectionContainer {
+                Text(request.text, style = MaterialTheme.typography.bodyMedium)
+            }
+            request.diffs.forEach { diff ->
+                SelectionContainer { RequestDiff(diff) }
+            }
             request.details?.let { details ->
                 Text(
                     if (showDetails) "Hide details" else "Details",
@@ -993,12 +1030,16 @@ private fun RequestCard(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (showDetails) {
-                    Text(details, fontFamily = AppFonts.mono, fontSize = 11.sp, lineHeight = 14.sp)
+                    SelectionContainer {
+                        Text(details, fontFamily = AppFonts.mono, fontSize = 11.sp, lineHeight = 14.sp)
+                    }
                 }
             }
         }
         request.questions.forEach { q ->
-            Text(q.question, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            SelectionContainer {
+                Text(q.question, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            }
             if (q.options.isNotEmpty()) {
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),

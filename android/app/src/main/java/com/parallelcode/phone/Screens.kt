@@ -103,11 +103,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -1404,6 +1402,11 @@ private sealed interface SelectionDragKind {
     data class Handle(val fixedAnchor: TerminalCell) : SelectionDragKind
 }
 
+private sealed interface TerminalTouchOutcome {
+    data class Tapped(val position: Offset, val uptimeMillis: Long) : TerminalTouchOutcome
+    data object Cancelled : TerminalTouchOutcome
+}
+
 @Composable
 private fun TerminalText(
     snapshot: TerminalSnapshot,
@@ -1660,9 +1663,10 @@ private fun TerminalText(
         val endGeom = selection?.let { cellGeometry(it.end) }
         val currentStartGeom by rememberUpdatedState(startGeom)
         val currentEndGeom by rememberUpdatedState(endGeom)
+        val maxHandleTipY = (viewHeightPx - handleRadiusPx * 2f).coerceAtLeast(0f)
 
-        // Interactive terminal surface: handle drag, pinch-zoom, long-press highlight-and-drag,
-        // and tap to dismiss all live on this ancestor so the Canvas overlay never blocks scrolling.
+        // Interactive terminal surface: handle drag, pinch-zoom, and unified tap/double-tap/long-press
+        // all live on this ancestor so nothing consumes down before long-press can trigger.
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1673,8 +1677,14 @@ private fun TerminalText(
                         val sel = currentSelection ?: return@awaitEachGesture
                         val sGeom = currentStartGeom
                         val eGeom = currentEndGeom
-                        val startCenter = sGeom?.let { Offset(it.leftScreenX - handleRadiusPx, it.bottomScreenY + handleRadiusPx) }
-                        val endCenter = eGeom?.let { Offset(it.rightScreenX + handleRadiusPx, it.bottomScreenY + handleRadiusPx) }
+                        val startCenter = sGeom?.let {
+                            val tipY = it.bottomScreenY.coerceAtMost(maxHandleTipY)
+                            Offset(it.leftScreenX - handleRadiusPx, tipY + handleRadiusPx)
+                        }
+                        val endCenter = eGeom?.let {
+                            val tipY = it.bottomScreenY.coerceAtMost(maxHandleTipY)
+                            Offset(it.rightScreenX + handleRadiusPx, tipY + handleRadiusPx)
+                        }
 
                         fun hitDistanceSq(center: Offset?): Float? {
                             if (center == null) return null
@@ -1760,26 +1770,76 @@ private fun TerminalText(
                     }
                 }
                 .pointerInput(Unit) {
+                    var lastTapUptime = 0L
+                    var lastTapPos = Offset.Zero
+                    val doubleTapSlopPx = 48.dp.toPx()
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = true)
-                        val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                        val cell = hitTestCell(longPress.position) ?: return@awaitEachGesture
+                        val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
+                        val downPos = down.position
+                        val touchSlop = viewConfiguration.touchSlop
+                        var latestPos = downPos
+                        var outcome: TerminalTouchOutcome? = null
+
+                        val completedBeforeTimeout = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || change.isConsumed || event.changes.count { it.pressed } >= 2) {
+                                    outcome = TerminalTouchOutcome.Cancelled
+                                    return@withTimeoutOrNull Unit
+                                }
+                                latestPos = change.position
+                                if (!change.pressed) {
+                                    outcome = TerminalTouchOutcome.Tapped(change.position, change.uptimeMillis)
+                                    return@withTimeoutOrNull Unit
+                                }
+                                if ((change.position - downPos).getDistance() > touchSlop) {
+                                    outcome = TerminalTouchOutcome.Cancelled
+                                    return@withTimeoutOrNull Unit
+                                }
+                            }
+                        }
+
+                        if (completedBeforeTimeout != null) {
+                            val tapped = outcome as? TerminalTouchOutcome.Tapped ?: return@awaitEachGesture
+                            if (currentSelection != null) {
+                                currentOnSelectionChange(null)
+                                lastTapUptime = 0L
+                            } else {
+                                val dt = tapped.uptimeMillis - lastTapUptime
+                                val withinDoubleTap = dt in 1..viewConfiguration.doubleTapTimeoutMillis &&
+                                    (tapped.position - lastTapPos).getDistance() <= doubleTapSlopPx
+                                if (withinDoubleTap) {
+                                    zoom = 1f
+                                    pan = Offset.Zero
+                                    lastTapUptime = 0L
+                                } else {
+                                    lastTapUptime = tapped.uptimeMillis
+                                    lastTapPos = tapped.position
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        // Long-press fired: highlight the token under the finger and capture drag on
+                        // Initial pass so LazyColumn and HorizontalPager cannot steal vertical or
+                        // horizontal drags while extending the highlight.
+                        val cell = hitTestCell(latestPos) ?: return@awaitEachGesture
                         val word = wordSelectionAt(currentSnapshot, cell) ?: return@awaitEachGesture
-                        longPress.consume()
+                        lastTapUptime = 0L
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         currentOnSelectionChange(word)
                         var drag = ActiveSelectionDrag(
                             kind = SelectionDragKind.LongPress(word),
-                            pointerScreen = longPress.position,
+                            pointerScreen = latestPos,
                             grabOffset = Offset.Zero,
                         )
                         activeDrag = drag
                         try {
                             while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == longPress.id } ?: break
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    // Consume lift so detectTapGestures doesn't clear the new selection.
                                     change.consume()
                                     break
                                 }
@@ -1795,19 +1855,6 @@ private fun TerminalText(
                             activeDrag = null
                         }
                     }
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = {
-                            if (currentSelection != null) currentOnSelectionChange(null)
-                        },
-                        onDoubleTap = {
-                            if (currentSelection == null) {
-                                zoom = 1f
-                                pan = Offset.Zero
-                            }
-                        },
-                    )
                 },
         ) {
             LazyColumn(
@@ -1855,7 +1902,7 @@ private fun TerminalText(
                 Canvas(Modifier.fillMaxSize()) {
                     startGeom?.let { g ->
                         drawTeardropHandle(
-                            tip = Offset(g.leftScreenX, g.bottomScreenY),
+                            tip = Offset(g.leftScreenX, g.bottomScreenY.coerceAtMost(maxHandleTipY)),
                             radius = handleRadiusPx,
                             isStart = true,
                             fill = handleFill,
@@ -1864,7 +1911,7 @@ private fun TerminalText(
                     }
                     endGeom?.let { g ->
                         drawTeardropHandle(
-                            tip = Offset(g.rightScreenX, g.bottomScreenY),
+                            tip = Offset(g.rightScreenX, g.bottomScreenY.coerceAtMost(maxHandleTipY)),
                             radius = handleRadiusPx,
                             isStart = false,
                             fill = handleFill,
