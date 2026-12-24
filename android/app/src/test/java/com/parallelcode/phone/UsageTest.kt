@@ -91,4 +91,37 @@ class UsageTest {
         assertEquals("reset due", formatReset(at(28, 9), now, zone, Locale.US))
         assertEquals("", formatReset(null, now, zone, Locale.US))
     }
+
+    @Test
+    fun matchesTaskAgentNamesToTheirUsageProvider() {
+        val usage = parseUsage(
+            JSONObject(
+                """{
+                "claude": {"fiveHour": {"usedPercent": 20, "resetsAt": null}, "sevenDay": null, "status": "ok", "error": null},
+                "codex": {"fiveHour": {"usedPercent": 50, "resetsAt": null}, "sevenDay": null, "status": "ok", "error": null},
+                "antigravity": {"fiveHour": {"usedPercent": 10, "resetsAt": null}, "sevenDay": null, "status": "ok", "error": null}
+                }""",
+            ),
+        )
+        assertEquals("Claude", usageForAgent("Claude Code", usage)?.label)
+        assertEquals("Claude", usageForAgent("Claude", usage)?.label)
+        assertEquals("Codex", usageForAgent("Codex CLI", usage)?.label)
+        assertEquals("Codex", usageForAgent("codex", usage)?.label)
+        assertEquals("Antigravity", usageForAgent("Antigravity CLI", usage)?.label)
+        assertEquals("Antigravity", usageForAgent("agy", usage)?.label)
+        assertEquals(null, usageForAgent("OpenCode", usage))
+        assertEquals(null, usageForAgent("Copilot CLI", usage))
+        assertEquals(null, usageForAgent(null, usage))
+        assertEquals(null, usageForAgent("   ", usage))
+    }
+
+    @Test
+    fun matchesDemoAgentToDemoUsageProvider() {
+        val demoUsage = listOf(
+            ProviderUsage("Demo subscription", UsageWindow(32.0, null), UsageWindow(18.0, null), "ready", null),
+        )
+        assertEquals("Demo subscription", usageForAgent("Demo terminal agent", demoUsage)?.label)
+        assertEquals("Demo subscription", usageForAgent("Demo chat agent", demoUsage)?.label)
+        assertEquals(null, usageForAgent("OpenCode", demoUsage))
+    }
 }

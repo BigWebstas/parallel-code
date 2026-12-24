@@ -123,6 +123,7 @@ fun ChatScreen(
     sendQuickReplies: Boolean = false,
     promptHistory: PromptHistoryStore? = null,
     chatQueue: ChatQueueStore? = null,
+    showTaskUsageGauge: Boolean = false,
     pageLabel: String? = null,
     onBack: () -> Unit,
     onPair: () -> Unit,
@@ -227,6 +228,13 @@ fun ChatScreen(
                         }
                     },
                 )
+                if (showTaskUsageGauge) {
+                    TaskUsageGauge(
+                        agentName = agent?.agentName,
+                        client = client,
+                        connected = state.status == ConnectionStatus.CONNECTED,
+                    )
+                }
                 HorizontalDivider(thickness = 1.dp, color = AppTheme.extra.border)
             }
         },

@@ -154,6 +154,9 @@ class PhoneViewModel internal constructor(application: Application, internal val
     private val _showMinimizedTasks = MutableStateFlow(settingsStore.showMinimizedTasks)
     val showMinimizedTasks: StateFlow<Boolean> = _showMinimizedTasks.asStateFlow()
 
+    private val _showTaskUsageGauge = MutableStateFlow(settingsStore.showTaskUsageGauge)
+    val showTaskUsageGauge: StateFlow<Boolean> = _showTaskUsageGauge.asStateFlow()
+
     private val _quickReplies = MutableStateFlow(settingsStore.quickReplies)
     val quickReplies: StateFlow<List<String>> = _quickReplies.asStateFlow()
 
@@ -216,6 +219,11 @@ class PhoneViewModel internal constructor(application: Application, internal val
         _showMinimizedTasks.value = value
     }
 
+    fun setShowTaskUsageGauge(value: Boolean) {
+        settingsStore.showTaskUsageGauge = value
+        _showTaskUsageGauge.value = value
+    }
+
     private val _widgetTransparency = MutableStateFlow(settingsStore.widgetTransparency)
     val widgetTransparency: StateFlow<Int> = _widgetTransparency.asStateFlow()
 
@@ -244,6 +252,7 @@ class PhoneViewModel internal constructor(application: Application, internal val
         _darkThemePreset.value = settingsStore.darkThemePreset
         _lightThemePreset.value = settingsStore.lightThemePreset
         _showMinimizedTasks.value = settingsStore.showMinimizedTasks
+        _showTaskUsageGauge.value = settingsStore.showTaskUsageGauge
         _quickReplies.value = settingsStore.quickReplies
         _sendQuickReplies.value = settingsStore.sendQuickReplies
         _fitTerminalToPhone.value = settingsStore.fitTerminalToPhone
@@ -552,6 +561,7 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                 val darkThemePreset by model.darkThemePreset.collectAsState()
                 val lightThemePreset by model.lightThemePreset.collectAsState()
                 val showMinimizedTasks by model.showMinimizedTasks.collectAsState()
+                val showTaskUsageGauge by model.showTaskUsageGauge.collectAsState()
                 val latencyMs by model.client.latencyMs.collectAsState()
                 val alwaysFollowOutput by model.alwaysFollowOutput.collectAsState()
                 val notifications by model.notifications.collectAsState()
@@ -588,6 +598,8 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                     onLightThemePresetChange = model::setLightThemePreset,
                     showMinimizedTasks = showMinimizedTasks,
                     onShowMinimizedTasksChange = model::setShowMinimizedTasks,
+                    showTaskUsageGauge = showTaskUsageGauge,
+                    onShowTaskUsageGaugeChange = model::setShowTaskUsageGauge,
                     alwaysFollowOutput = alwaysFollowOutput,
                     onAlwaysFollowOutputChange = model::setAlwaysFollowOutput,
                     fitTerminalToPhone = model.fitTerminalToPhone.collectAsState().value,
@@ -659,11 +671,13 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                 val quickReplies by model.quickReplies.collectAsState()
                 val sendQuickReplies by model.sendQuickReplies.collectAsState()
                 val fitTerminalToPhone by model.fitTerminalToPhone.collectAsState()
+                val showTaskUsageGauge by model.showTaskUsageGauge.collectAsState()
                 // The active tasks in the order the list shows them: swipe sideways to move between them.
                 val pages = remember(agents) { swipeOrder(agents) }
                 val openIndex = pages.indexOfFirst { it.agentId == currentScreen.agentId }
-                // The task whose terminal is pinch-zoomed; its sideways pans must not turn the page.
-                var zoomedAgentId by remember { mutableStateOf<String?>(null) }
+                // The task whose terminal is pinch-zoomed or has an active text selection;
+                // sideways pans and handle drags must not swipe to a neighbour task.
+                var pagerLockedAgentId by remember { mutableStateOf<String?>(null) }
 
                 @Composable
                 fun Task(agentId: String, active: Boolean, pageLabel: String?) {
@@ -679,6 +693,7 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                             sendQuickReplies = sendQuickReplies,
                             promptHistory = model.promptHistory,
                             chatQueue = model.chatQueue,
+                            showTaskUsageGauge = showTaskUsageGauge,
                             pageLabel = pageLabel,
                             onBack = { screenKey = "agents" },
                             onPair = { screenKey = "pair" },
@@ -690,14 +705,15 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                         client = model.client,
                         alwaysFollowOutput = alwaysFollowOutput,
                         fitTerminalToPhone = fitTerminalToPhone && active,
+                        showTaskUsageGauge = showTaskUsageGauge,
                         quickReplies = quickReplies,
                         sendQuickReplies = sendQuickReplies,
                         promptHistory = model.promptHistory,
                         pageLabel = pageLabel,
                         nextNeedingYou = nextTaskNeedingYou(agents, agentId),
                         onOpenTask = { screenKey = "agent:$it" },
-                        onZoomedChange = { zoomed ->
-                            zoomedAgentId = if (zoomed) agentId else zoomedAgentId.takeUnless { it == agentId }
+                        onPagerLockedChange = { locked ->
+                            pagerLockedAgentId = if (locked) agentId else pagerLockedAgentId.takeUnless { it == agentId }
                         },
                         onBack = { screenKey = "agents" },
                         onPair = { screenKey = "pair" },
@@ -731,7 +747,7 @@ private fun PhoneApp(model: PhoneViewModel, onDemo: () -> Unit) {
                     }
                     HorizontalPager(
                         state = pager,
-                        userScrollEnabled = zoomedAgentId != currentScreen.agentId,
+                        userScrollEnabled = pagerLockedAgentId != currentScreen.agentId,
                         key = { pages[it].agentId },
                         pageSpacing = 8.dp,
                     ) { page ->

@@ -86,6 +86,8 @@ fun SettingsScreen(
     onLightThemePresetChange: (String) -> Unit,
     showMinimizedTasks: Boolean,
     onShowMinimizedTasksChange: (Boolean) -> Unit,
+    showTaskUsageGauge: Boolean,
+    onShowTaskUsageGaugeChange: (Boolean) -> Unit,
     alwaysFollowOutput: Boolean,
     onAlwaysFollowOutputChange: (Boolean) -> Unit,
     fitTerminalToPhone: Boolean,
@@ -392,6 +394,13 @@ fun SettingsScreen(
                             description = "List minimized tasks in the Snoozed & minimized lane at the end of the overview. A minimized task that needs you always shows.",
                             checked = showMinimizedTasks,
                             onCheckedChange = onShowMinimizedTasksChange,
+                        )
+                        HorizontalDivider(thickness = 1.dp, color = AppTheme.extra.borderSubtle)
+                        SettingSwitchRow(
+                            title = "Show agent usage gauge in tasks",
+                            description = "Show a compact usage meter for the task's AI agent below its title bar.",
+                            checked = showTaskUsageGauge,
+                            onCheckedChange = onShowTaskUsageGaugeChange,
                         )
                     }
                 }

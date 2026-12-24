@@ -49,6 +49,13 @@ class SettingsStore(private val prefs: SharedPreferences) {
             prefs.edit { putBoolean(KEY_SHOW_MINIMIZED_TASKS, value) }
         }
 
+    /** Show a compact usage gauge for the task's AI agent inside its terminal or chat screen. */
+    var showTaskUsageGauge: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_TASK_USAGE_GAUGE, false)
+        set(value) {
+            prefs.edit { putBoolean(KEY_SHOW_TASK_USAGE_GAUGE, value) }
+        }
+
     /** Jump to new terminal output even when scrolled up; off, output is followed only at the bottom. */
     var alwaysFollowOutput: Boolean
         get() = prefs.getBoolean(KEY_ALWAYS_FOLLOW_OUTPUT, false)
@@ -142,6 +149,7 @@ class SettingsStore(private val prefs: SharedPreferences) {
         const val KEY_DARK_THEME_PRESET = "darkThemePreset"
         const val KEY_LIGHT_THEME_PRESET = "lightThemePreset"
         const val KEY_SHOW_MINIMIZED_TASKS = "showMinimizedTasks"
+        const val KEY_SHOW_TASK_USAGE_GAUGE = "showTaskUsageGauge"
         const val KEY_ALWAYS_FOLLOW_OUTPUT = "alwaysFollowOutput"
         const val KEY_FIT_TERMINAL = "fitTerminalToPhone"
         const val KEY_QUICK_REPLIES = "quickReplies"

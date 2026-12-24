@@ -19,8 +19,10 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,6 +71,7 @@ data class ProviderUsage(
     val status: String,
     val error: String?,
     val creditUsage: CreditUsage? = null,
+    val key: String = "",
 ) {
     val hasSnapshot: Boolean
         get() = fiveHour != null || sevenDay != null || creditUsage != null
@@ -94,7 +97,7 @@ fun parseUsage(json: JSONObject): List<ProviderUsage> {
     for ((key, label) in PROVIDERS) {
         val p = json.optJSONObject(key) ?: continue
         seen.add(key)
-        val usage = parseProvider(label, p)
+        val usage = parseProvider(key, label, p)
         if (usage.hasSnapshot || usage.status == "error") {
             result.add(usage)
         }
@@ -107,7 +110,7 @@ fun parseUsage(json: JSONObject): List<ProviderUsage> {
             "antigravity", "agy" -> "Antigravity"
             else -> key.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
         }
-        val usage = parseProvider(label, p)
+        val usage = parseProvider(key, label, p)
         if (usage.hasSnapshot || usage.status == "error") {
             result.add(usage)
         }
@@ -116,14 +119,51 @@ fun parseUsage(json: JSONObject): List<ProviderUsage> {
     return result
 }
 
-private fun parseProvider(label: String, p: JSONObject) = ProviderUsage(
+private fun parseProvider(key: String, label: String, p: JSONObject) = ProviderUsage(
     label = label,
     fiveHour = p.optJSONObject("fiveHour")?.let(::parseWindow),
     sevenDay = p.optJSONObject("sevenDay")?.let(::parseWindow),
     status = p.optString("status"),
     error = if (p.isNull("error")) null else p.optString("error"),
     creditUsage = p.optJSONObject("creditUsage")?.let(::parseCreditUsage),
+    key = key.lowercase(Locale.ROOT),
 )
+
+/**
+ * Finds the [ProviderUsage] entry that belongs to a task's AI agent (e.g. "Claude Code" -> Claude,
+ * "Codex CLI" -> Codex, "Antigravity CLI" -> Antigravity). Returns null when the agent has no
+ * matching usage provider.
+ */
+fun usageForAgent(agentName: String?, usage: List<ProviderUsage>): ProviderUsage? {
+    val name = agentName?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+    if (usage.isEmpty()) return null
+
+    val canonical = when {
+        "claude" in name -> "claude"
+        "codex" in name -> "codex"
+        "antigravity" in name || name == "agy" || name.startsWith("agy ") || name.endsWith(" agy") -> "antigravity"
+        else -> null
+    }
+    if (canonical != null) {
+        return usage.firstOrNull { provider ->
+            val key = provider.key.lowercase(Locale.ROOT)
+            val label = provider.label.lowercase(Locale.ROOT)
+            when (canonical) {
+                "antigravity" -> key == "antigravity" || key == "agy" || label == "antigravity"
+                else -> key == canonical || label == canonical
+            }
+        }
+    }
+
+    // Fallback for unknown future providers whose key or label matches the agent name, plus offline demo.
+    return usage.firstOrNull { provider ->
+        val key = provider.key.lowercase(Locale.ROOT)
+        val label = provider.label.lowercase(Locale.ROOT)
+        (key.isNotEmpty() && key in name) ||
+            (label.isNotEmpty() && label in name) ||
+            (name.startsWith("demo") && label.startsWith("demo"))
+    }
+}
 
 private fun parseCreditUsage(c: JSONObject) = CreditUsage(
     used = c.optDouble("used", 0.0),
@@ -308,6 +348,190 @@ private fun UsageMeter(label: String, window: UsageWindow, stale: Boolean) {
                     " · $reset",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.extra.textMuted,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact single-row usage gauge for a task's AI agent, shown under the task title bar when
+ * enabled in Settings. Hidden when the agent has no matching usage provider.
+ */
+@Composable
+fun TaskUsageGauge(
+    agentName: String?,
+    client: PhoneClient,
+    connected: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val usage by client.usage.collectAsState()
+    var refresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(client, connected, refresh) {
+        while (connected) {
+            try {
+                client.fetchUsage()
+            } catch (_: ApiException) {
+                // Keep the last snapshot; connection status reports outages separately.
+            }
+            delay(USAGE_POLL_MS)
+        }
+    }
+    val provider = remember(agentName, usage) { usageForAgent(agentName, usage) } ?: return
+    val stale = provider.status == "error"
+    val windows = remember(provider) {
+        buildList {
+            provider.fiveHour?.let { add("5h" to it) }
+            provider.sevenDay?.let { add("7d" to it) }
+        }
+    }
+    val description = buildString {
+        append("${provider.label} usage")
+        windows.forEach { (name, w) ->
+            append(", $name ${w.remainingPercent}% remaining")
+            val reset = if (w.remainingPercent == 100) "" else formatReset(w.resetsAt)
+            if (reset.isNotEmpty()) append(" ($reset)")
+        }
+        provider.creditUsage?.let { append(", credits ${formatCredit(it)}") }
+        if (!provider.hasSnapshot) append(", unavailable")
+        append(", tap to refresh")
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .semantics(mergeDescendants = true) { contentDescription = description }
+            .clickable { refresh++ },
+    ) {
+        HorizontalDivider(thickness = 1.dp, color = AppTheme.extra.borderSubtle)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                provider.label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = AppTheme.extra.textMuted,
+                maxLines = 1,
+            )
+            when {
+                windows.isNotEmpty() -> {
+                    val showReset = windows.size == 1 && provider.creditUsage == null
+                    windows.forEach { (label, window) ->
+                        CompactUsageMeter(
+                            label = label,
+                            window = window,
+                            stale = stale,
+                            showReset = showReset,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    provider.creditUsage?.let { credit ->
+                        Text(
+                            formatCredit(credit),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = when {
+                                stale -> AppTheme.extra.textSubtle
+                                credit.warn -> AppTheme.extra.warningText
+                                else -> MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+                provider.creditUsage != null -> {
+                    CreditRow(provider.creditUsage, stale)
+                }
+                else -> {
+                    Text(
+                        "Usage unavailable" + (provider.error?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppTheme.extra.textSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactUsageMeter(
+    label: String,
+    window: UsageWindow,
+    stale: Boolean,
+    showReset: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val left = window.remainingPercent
+    val isCritical = left <= 5 || window.usedPercent >= 95.0
+    val accent = when {
+        stale -> AppTheme.extra.textSubtle
+        isCritical -> MaterialTheme.colorScheme.error
+        window.warn -> AppTheme.extra.warningText
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val textColor = when {
+        stale -> AppTheme.extra.textSubtle
+        isCritical -> MaterialTheme.colorScheme.error
+        window.warn -> AppTheme.extra.warningText
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val target = (left / 100f).coerceIn(0f, 1f)
+    val progress = remember { Animatable(target) }
+    LaunchedEffect(target) {
+        progress.animateTo(target, tween(durationMillis = 200, easing = FastOutSlowInEasing))
+    }
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = AppTheme.extra.textMuted,
+            maxLines = 1,
+        )
+        Box(
+            Modifier
+                .weight(1f)
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(MaterialTheme.colorScheme.background)
+                .border(BorderStroke(1.dp, AppTheme.extra.border), RoundedCornerShape(3.dp)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(progress.value)
+                    .background(accent),
+            )
+        }
+        Text(
+            "$left%",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = textColor,
+            maxLines = 1,
+        )
+        if (showReset) {
+            val reset = if (left == 100) "" else formatReset(window.resetsAt)
+            if (reset.isNotEmpty()) {
+                Text(
+                    "· $reset",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AppTheme.extra.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

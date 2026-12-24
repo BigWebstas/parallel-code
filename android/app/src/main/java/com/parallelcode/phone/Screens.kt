@@ -1,5 +1,7 @@
 package com.parallelcode.phone
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -27,6 +29,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,13 +58,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -100,18 +103,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
@@ -121,6 +131,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -146,9 +157,12 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -917,21 +931,21 @@ fun AgentScreen(
     client: PhoneClient,
     alwaysFollowOutput: Boolean,
     fitTerminalToPhone: Boolean,
+    showTaskUsageGauge: Boolean = false,
     quickReplies: List<String> = emptyList(),
     sendQuickReplies: Boolean = false,
     promptHistory: PromptHistoryStore? = null,
     pageLabel: String? = null,
     nextNeedingYou: RemoteAgent? = null,
     onOpenTask: (agentId: String) -> Unit = {},
-    onZoomedChange: (Boolean) -> Unit = {},
+    onPagerLockedChange: (Boolean) -> Unit = {},
     onBack: () -> Unit,
     onPair: () -> Unit,
 ) {
     val buffer = remember(agentId) { client.getTerminalBuffer(agentId) }
     val version by buffer.version.collectAsState()
     // Recomposition is batched per frame, so a burst of output renders the text once.
-    val lines = remember(version) { buffer.screen.styledLines() }
-    val fullScreen = remember(version) { buffer.screen.alternateScreen }
+    val snapshot = remember(version) { buffer.screen.snapshot() }
     var tab by rememberSaveable { mutableStateOf(AgentTab.TERMINAL) }
     var closing by remember { mutableStateOf(false) }
     var merging by remember { mutableStateOf(false) }
@@ -941,11 +955,15 @@ fun AgentScreen(
     var cloudTask by rememberSaveable { mutableStateOf<String?>(null) }
     var viewSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var terminalExpanded by rememberSaveable { mutableStateOf(false) }
+    var selection by remember(agentId) { mutableStateOf<TerminalSelection?>(null) }
+    var selectVisibleTick by remember(agentId) { mutableIntStateOf(0) }
     BackHandler(enabled = terminalExpanded) { terminalExpanded = false }
-    // The live terminal's gestures zoom and scroll, so selection works on a plain-text snapshot.
-    var selectableText by remember(agentId) { mutableStateOf<String?>(null) }
-    val fontScale = LocalDensity.current.fontScale
-    BackHandler(enabled = selectableText != null) { selectableText = null }
+    // Clear an active highlight first before leaving expanded mode or backing out of the task.
+    BackHandler(enabled = selection != null) { selection = null }
+    LaunchedEffect(snapshot.epoch) { selection = null }
+    LaunchedEffect(snapshot) {
+        selection?.let { selection = clampSelection(it, snapshot) }
+    }
     val projectChatId = agent?.projectChat
     val projectChatOffline = projectChatId != null && !agent.running
     val noTerminal = agent?.collapsed == true || agent?.suspended == true
@@ -954,7 +972,7 @@ fun AgentScreen(
     LaunchedEffect(noTerminal, projectChatOffline) {
         if (noTerminal || projectChatOffline) {
             terminalExpanded = false
-            selectableText = null
+            selection = null
         }
     }
 
@@ -1048,13 +1066,16 @@ fun AgentScreen(
                     actions = {
                         if (tab == AgentTab.TERMINAL && !noTerminal && !projectChatOffline) {
                             IconToggleButton(
-                                checked = selectableText != null,
+                                checked = selection != null,
+                                enabled = selection != null || snapshot.rows.isNotEmpty(),
                                 onCheckedChange = { on ->
-                                    val (maxLines, maxChars) = selectableTerminalCaps(fontScale)
-                                    selectableText = if (on) buffer.screen.copyText(maxLines, maxChars) else null
+                                    if (on) selectVisibleTick++ else selection = null
                                 },
                             ) {
-                                Icon(Icons.Filled.ContentCopy, contentDescription = "Select terminal text")
+                                Icon(
+                                    Icons.Filled.ContentCopy,
+                                    contentDescription = if (selection != null) "Clear selection" else "Select terminal text",
+                                )
                             }
                             IconButton(onClick = { terminalExpanded = true }) {
                                 Icon(Icons.Filled.Fullscreen, contentDescription = "Expand terminal")
@@ -1070,6 +1091,13 @@ fun AgentScreen(
                         }
                     },
                 )
+                if (showTaskUsageGauge) {
+                    TaskUsageGauge(
+                        agentName = agent?.agentName,
+                        client = client,
+                        connected = state.status == ConnectionStatus.CONNECTED,
+                    )
+                }
                 HorizontalDivider(thickness = 1.dp, color = AppTheme.extra.border)
             }
         },
@@ -1091,7 +1119,7 @@ fun AgentScreen(
                         selected = tab == it,
                         onClick = {
                             tab = it
-                            selectableText = null
+                            selection = null
                         },
                         text = {
                             Text(
@@ -1153,31 +1181,24 @@ fun AgentScreen(
                         }
                     } else {
                         Box(Modifier.fillMaxSize()) {
-                            val selectable = selectableText
-                            if (selectable != null) {
-                                TerminalSelectableText(
-                                    selectable,
-                                    Modifier.fillMaxSize(),
-                                    bottomInset = if (nextNeedingYou != null) 44.dp else 0.dp,
-                                )
-                            } else {
-                                TerminalText(
-                                    lines,
-                                    buffer.screen.cols,
-                                    Modifier.fillMaxSize(),
-                                    alwaysFollow = alwaysFollowOutput,
-                                    fitToView = sizeTerminal,
-                                    onViewSize = { cols, rows -> viewSize = cols to rows },
-                                    onZoomedChange = onZoomedChange,
-                                    onWheel = if (fullScreen && state.canControl) {
-                                        { wheelLines: Int -> client.scrollTerminal(agentId, wheelLines) }
-                                    } else {
-                                        null
-                                    },
-                                    // Keeps an agent's prompt clear of the Next task pill below it.
-                                    bottomInset = if (nextNeedingYou != null) 44.dp else 0.dp,
-                                )
-                            }
+                            TerminalText(
+                                snapshot = snapshot,
+                                selection = selection,
+                                onSelectionChange = { selection = it },
+                                selectVisibleTick = selectVisibleTick,
+                                modifier = Modifier.fillMaxSize(),
+                                alwaysFollow = alwaysFollowOutput,
+                                fitToView = sizeTerminal,
+                                onViewSize = { cols, rows -> viewSize = cols to rows },
+                                onPagerLockedChange = onPagerLockedChange,
+                                onWheel = if (snapshot.alternateScreen && state.canControl && selection == null) {
+                                    { wheelLines: Int -> client.scrollTerminal(agentId, wheelLines) }
+                                } else {
+                                    null
+                                },
+                                // Keeps an agent's prompt clear of the Next task pill below it.
+                                bottomInset = if (nextNeedingYou != null) 44.dp else 0.dp,
+                            )
                             // Jump straight to the next task waiting on you, as the phone web UI does.
                             nextNeedingYou?.let { next ->
                                 TerminalPill(
@@ -1365,15 +1386,35 @@ private val QUICK_KEYS = listOf(
     "←" to "\u001b[D",
 )
 
+private data class CellGeometry(
+    val leftScreenX: Float,
+    val rightScreenX: Float,
+    val topScreenY: Float,
+    val bottomScreenY: Float,
+)
+
+private data class ActiveSelectionDrag(
+    val kind: SelectionDragKind,
+    val pointerScreen: Offset,
+    val grabOffset: Offset,
+)
+
+private sealed interface SelectionDragKind {
+    data class LongPress(val initialWord: TerminalSelection) : SelectionDragKind
+    data class Handle(val fixedAnchor: TerminalCell) : SelectionDragKind
+}
+
 @Composable
 private fun TerminalText(
-    lines: List<List<StyledSpan>>,
-    cols: Int,
+    snapshot: TerminalSnapshot,
+    selection: TerminalSelection?,
+    onSelectionChange: (TerminalSelection?) -> Unit,
+    selectVisibleTick: Int,
     modifier: Modifier,
     alwaysFollow: Boolean,
     fitToView: Boolean,
     onViewSize: (cols: Int, rows: Int) -> Unit,
-    onZoomedChange: (Boolean) -> Unit = {},
+    onPagerLockedChange: (Boolean) -> Unit = {},
     /** Takes the drag the terminal cannot follow, as mouse-wheel lines for a full-screen agent. */
     onWheel: ((lines: Int) -> Unit)? = null,
     /** Room kept under the newest line for a pill floating over the terminal's bottom. */
@@ -1383,9 +1424,13 @@ private fun TerminalText(
     // set over the look's panel background.
     val look = AppTheme.palette
     val palette = remember(look) { TerminalPalette.forLook(look) }
+    val selectionAccent = MaterialTheme.colorScheme.primary
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     // A lazy list lays out only the lines on screen; history lines keep their style runs between
     // frames, so a spinner repainting one row no longer rebuilds thousands of lines.
     val list = rememberLazyListState()
+    val visibleLayouts = remember { mutableStateMapOf<Int, TextLayoutResult>() }
     val scope = rememberCoroutineScope()
     var follow by remember { mutableStateOf(true) }
     val isNearBottom by remember { derivedStateOf { !list.canScrollForward } }
@@ -1393,13 +1438,39 @@ private fun TerminalText(
     // Pinching magnifies the whole terminal, as a picture would, rather than reflowing its text.
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
-    // A zoomed terminal pans sideways under one finger, so the task pager must not swipe meanwhile.
+    var activeDrag by remember { mutableStateOf<ActiveSelectionDrag?>(null) }
+    var copiedTick by remember { mutableIntStateOf(0) }
+    var showCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedTick) {
+        if (copiedTick > 0) {
+            showCopied = true
+            delay(1_400)
+            showCopied = false
+        }
+    }
+    // A zoomed terminal pans sideways under one finger, and an active selection drags handles
+    // horizontally; lock the task pager in both states so sideways drags don't switch tasks.
+    val pagerLocked by remember(selection) { derivedStateOf { zoom > 1f || selection != null } }
     val zoomed by remember { derivedStateOf { zoom > 1f } }
-    val currentOnZoomedChange by rememberUpdatedState(onZoomedChange)
-    LaunchedEffect(zoomed) { currentOnZoomedChange(zoomed) }
-    DisposableEffect(Unit) { onDispose { currentOnZoomedChange(false) } }
+    val currentOnPagerLockedChange by rememberUpdatedState(onPagerLockedChange)
+    LaunchedEffect(pagerLocked) { currentOnPagerLockedChange(pagerLocked) }
+    DisposableEffect(Unit) { onDispose { currentOnPagerLockedChange(false) } }
     val wheel = remember { AgentWheel() }
     SideEffect { wheel.onWheel = onWheel }
+
+    val currentSnapshot by rememberUpdatedState(snapshot)
+    val currentSelection by rememberUpdatedState(selection)
+    val currentOnSelectionChange by rememberUpdatedState(onSelectionChange)
+    val currentActiveDrag by rememberUpdatedState(activeDrag)
+
+    LaunchedEffect(selectVisibleTick) {
+        if (selectVisibleTick > 0) {
+            val visible = list.layoutInfo.visibleItemsInfo
+            val first = visible.firstOrNull()?.index ?: 0
+            val last = visible.lastOrNull()?.index ?: currentSnapshot.rows.lastIndex
+            currentOnSelectionChange(selectVisible(currentSnapshot, first, last))
+        }
+    }
 
     // Follow output only while parked at the bottom, decided where each scroll ends. Deciding at
     // the start instead kept follow on for a scroll that began at the bottom (the usual case), so
@@ -1412,11 +1483,14 @@ private fun TerminalText(
         }
     }
 
-    LaunchedEffect(lines) {
+    LaunchedEffect(snapshot, selection == null) {
+        if (selection != null) return@LaunchedEffect
         if (follow && !list.isScrollInProgress) {
             withFrameNanos {}
-            // A scroll may have started or ended during that frame.
-            if (follow && !list.isScrollInProgress && lines.isNotEmpty()) list.scrollToItem(lines.lastIndex)
+            // A scroll or selection may have started during that frame.
+            if (currentSelection == null && follow && !list.isScrollInProgress && snapshot.rows.isNotEmpty()) {
+                list.scrollToItem(snapshot.rows.lastIndex)
+            }
         } else if (!isNearBottom) {
             hasNewOutputWhileScrolled = true
         }
@@ -1426,41 +1500,7 @@ private fun TerminalText(
         modifier = modifier
             .fillMaxSize()
             .background(Color(palette.background))
-            .clipToBounds()
-            .nestedScroll(wheel)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    do {
-                        // The Initial pass runs before the list's own scrolling, so two fingers
-                        // zoom and pan here while one finger still scrolls the history.
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val pressed = event.changes.filter { it.pressed }
-                        if (pressed.size >= 2) {
-                            val next = (zoom * event.calculateZoom()).coerceIn(1f, MAX_TERMINAL_ZOOM)
-                            val centroid = event.calculateCentroid(useCurrent = true)
-                            pan = clampPan(
-                                centroid - (centroid - pan) * (next / zoom) + event.calculatePan(),
-                                next,
-                                size.width.toFloat(),
-                                size.height.toFloat(),
-                            )
-                            zoom = next
-                            event.changes.forEach { it.consume() }
-                        } else if (pressed.size == 1 && zoom > 1f) {
-                            // The list only scrolls vertically: one finger pans sideways too.
-                            val dx = pressed[0].positionChange().x
-                            pan = clampPan(pan + Offset(dx, 0f), zoom, size.width.toFloat(), size.height.toFloat())
-                        }
-                    } while (event.changes.any { it.pressed })
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
-                    zoom = 1f
-                    pan = Offset.Zero
-                })
-            },
+            .clipToBounds(),
     ) {
         // The PTY keeps the desktop's size, which rarely matches the phone. Size the font so its
         // columns span the screen width, and anchor a screen shorter than the view to the bottom,
@@ -1468,23 +1508,34 @@ private fun TerminalText(
         // the agent's layout mid-line, so a wide terminal shrinks instead and pinching reads it.
         val density = LocalDensity.current
         val measurer = rememberTextMeasurer()
+        val paddingStartPx = with(density) { TERMINAL_PADDING_H.toPx() }
         val paddingPx = with(density) { (TERMINAL_PADDING_H * 2).roundToPx() }
         val textWidthPx = constraints.maxWidth - paddingPx
         val charPxAt10 = remember(measurer) {
             measurer.measure("0".repeat(10), terminalTextStyle(10.sp)).size.width / 10f
         }
-        val autoFont = fittedTerminalFont(textWidthPx, cols, charPxAt10).sp
+        val autoFont = fittedTerminalFont(textWidthPx, snapshot.cols, charPxAt10).sp
         val phoneFont = TERMINAL_FONT
         val fontSize = if (fitToView) phoneFont else autoFont
+        val charWidthPx = remember(measurer, fontSize, density) {
+            measurer.measure("0".repeat(10), terminalTextStyle(fontSize)).size.width / 10f
+        }
+        val currentCharWidthPx by rememberUpdatedState(charWidthPx)
         // Full-screen agents scroll about three lines per wheel notch, so a notch per three rows
         // keeps the transcript roughly under the finger (matches src/remote/AgentDetail.tsx).
         SideEffect { wheel.linePx = with(density) { (fontSize * 1.27f).toPx() } * ROWS_PER_WHEEL_NOTCH }
 
         val viewPaddingPx = with(density) { 16.dp.roundToPx() }
+        val viewWidthPx = constraints.maxWidth
         val viewHeightPx = constraints.maxHeight
+        val handleRadiusPx = with(density) { SELECTION_HANDLE_RADIUS.toPx() }
+        val handleHitHalfPx = with(density) { SELECTION_HANDLE_HIT_HALF.toPx() }
+        val autoScrollEdgePx = with(density) { 44.dp.toPx() }
+        val autoScrollMaxSpeedPx = with(density) { 18.dp.toPx() }
+
         // A smaller view (the keyboard opening, leaving expanded mode) must not reveal an empty band.
-        LaunchedEffect(constraints.maxWidth, constraints.maxHeight) {
-            pan = clampPan(pan, zoom, constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+        LaunchedEffect(viewWidthPx, viewHeightPx) {
+            pan = clampPan(pan, zoom, viewWidthPx.toFloat(), viewHeightPx.toFloat())
         }
         LaunchedEffect(textWidthPx, viewHeightPx, phoneFont, density) {
             val probe = measurer.measure("0".repeat(10), terminalTextStyle(phoneFont))
@@ -1493,34 +1544,334 @@ private fun TerminalText(
             if (viewCols > 0 && viewRows > 0) onViewSize(viewCols.coerceAtMost(500), viewRows.coerceAtMost(500))
         }
 
-        LazyColumn(
-            state = list,
+        fun hitTestCell(screenPos: Offset): TerminalCell? {
+            val snap = currentSnapshot
+            val layoutInfo = list.layoutInfo
+            val items = layoutInfo.visibleItemsInfo
+            if (items.isEmpty() || snap.rows.isEmpty()) return null
+            val contentPos = screenToContent(screenPos, pan, zoom)
+            val startOff = layoutInfo.viewportStartOffset
+            val item = items.firstOrNull { info ->
+                val top = info.offset - startOff
+                contentPos.y >= top && contentPos.y < top + info.size
+            } ?: if (contentPos.y < items.first().offset - startOff) items.first() else items.last()
+            val rowIndex = item.index.coerceIn(0, snap.rows.lastIndex)
+            val rowLen = selectableRowLength(snap.rows, rowIndex)
+            val localX = (contentPos.x - paddingStartPx).coerceAtLeast(0f)
+            val col = if (rowLen == 0) {
+                0
+            } else {
+                val layout = visibleLayouts[rowIndex]
+                val raw = if (layout != null && layout.layoutInput.text.isNotEmpty() && localX <= layout.getLineRight(0)) {
+                    val textLen = layout.layoutInput.text.length
+                    val localY = (contentPos.y - (item.offset - startOff))
+                        .coerceIn(0f, (item.size - 1).coerceAtLeast(0).toFloat())
+                    val cand = layout.getOffsetForPosition(Offset(localX, localY))
+                    when {
+                        cand >= textLen -> textLen - 1
+                        cand > 0 && localX < layout.getBoundingBox(cand).left -> cand - 1
+                        else -> cand
+                    }
+                } else if (currentCharWidthPx > 0f) {
+                    (localX / currentCharWidthPx).toInt()
+                } else {
+                    0
+                }
+                val clamped = raw.coerceIn(0, rowLen - 1)
+                val text = snap.rows[rowIndex].plainText()
+                if (clamped in 1 until text.length && text[clamped].isLowSurrogate() && text[clamped - 1].isHighSurrogate()) {
+                    clamped - 1
+                } else {
+                    clamped
+                }
+            }
+            return TerminalCell(snap.baseLine + rowIndex, col)
+        }
+
+        fun cellGeometry(cell: TerminalCell): CellGeometry? {
+            val snap = currentSnapshot
+            val rowIndex = (cell.line - snap.baseLine).toInt()
+            if (rowIndex !in snap.rows.indices) return null
+            val layoutInfo = list.layoutInfo
+            val item = layoutInfo.visibleItemsInfo.firstOrNull { it.index == rowIndex } ?: return null
+            val rowTopY = (item.offset - layoutInfo.viewportStartOffset).toFloat()
+            val rowBottomY = rowTopY + item.size
+            val rowLen = selectableRowLength(snap.rows, rowIndex)
+            val layout = visibleLayouts[rowIndex]
+            val (leftX, rightX) = if (rowLen == 0) {
+                0f to currentCharWidthPx
+            } else {
+                val col = cell.col.coerceIn(0, rowLen - 1)
+                if (layout != null && col < layout.layoutInput.text.length) {
+                    val box = layout.getBoundingBox(col)
+                    val text = layout.layoutInput.text.text
+                    val right = if (col + 1 < text.length && text[col].isHighSurrogate() && text[col + 1].isLowSurrogate()) {
+                        maxOf(box.right, layout.getBoundingBox(col + 1).right)
+                    } else {
+                        box.right
+                    }
+                    box.left to right
+                } else {
+                    (col * currentCharWidthPx) to ((col + 1) * currentCharWidthPx)
+                }
+            }
+            val topLeft = contentToScreen(Offset(paddingStartPx + leftX, rowTopY), pan, zoom)
+            val bottomRight = contentToScreen(Offset(paddingStartPx + rightX, rowBottomY), pan, zoom)
+            return CellGeometry(
+                leftScreenX = topLeft.x,
+                rightScreenX = bottomRight.x,
+                topScreenY = topLeft.y,
+                bottomScreenY = bottomRight.y,
+            )
+        }
+
+        fun updateSelectionForDrag(drag: ActiveSelectionDrag) {
+            val cell = hitTestCell(drag.pointerScreen + drag.grabOffset) ?: return
+            val next = when (val kind = drag.kind) {
+                is SelectionDragKind.LongPress -> extendFromWord(kind.initialWord, cell)
+                is SelectionDragKind.Handle -> TerminalSelection(anchor = kind.fixedAnchor, focus = cell)
+            }
+            if (next != currentSelection) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                currentOnSelectionChange(next)
+            }
+        }
+
+        // Auto-scroll when a handle or long-press drag approaches the top or bottom edge.
+        LaunchedEffect(activeDrag != null) {
+            if (activeDrag == null) return@LaunchedEffect
+            while (true) {
+                withFrameNanos {}
+                val drag = currentActiveDrag ?: break
+                val speed = autoScrollSpeedPx(
+                    pointerY = drag.pointerScreen.y,
+                    viewportHeight = viewHeightPx.toFloat(),
+                    edgePx = autoScrollEdgePx,
+                    maxSpeedPx = autoScrollMaxSpeedPx,
+                )
+                if (speed != 0f) {
+                    val scrolled = list.scrollBy(speed / zoom)
+                    if (scrolled != 0f) updateSelectionForDrag(drag)
+                }
+            }
+        }
+
+        val startGeom = selection?.let { cellGeometry(it.start) }
+        val endGeom = selection?.let { cellGeometry(it.end) }
+        val currentStartGeom by rememberUpdatedState(startGeom)
+        val currentEndGeom by rememberUpdatedState(endGeom)
+
+        // Interactive terminal surface: handle drag, pinch-zoom, long-press highlight-and-drag,
+        // and tap to dismiss all live on this ancestor so the Canvas overlay never blocks scrolling.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    transformOrigin = TransformOrigin(0f, 0f)
-                    scaleX = zoom
-                    scaleY = zoom
-                    translationX = pan.x
-                    translationY = pan.y
+                .nestedScroll(wheel)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val sel = currentSelection ?: return@awaitEachGesture
+                        val sGeom = currentStartGeom
+                        val eGeom = currentEndGeom
+                        val startCenter = sGeom?.let { Offset(it.leftScreenX - handleRadiusPx, it.bottomScreenY + handleRadiusPx) }
+                        val endCenter = eGeom?.let { Offset(it.rightScreenX + handleRadiusPx, it.bottomScreenY + handleRadiusPx) }
+
+                        fun hitDistanceSq(center: Offset?): Float? {
+                            if (center == null) return null
+                            val dx = down.position.x - center.x
+                            val dy = down.position.y - center.y
+                            return if (kotlin.math.abs(dx) <= handleHitHalfPx && kotlin.math.abs(dy) <= handleHitHalfPx) {
+                                dx * dx + dy * dy
+                            } else {
+                                null
+                            }
+                        }
+
+                        val startDist = hitDistanceSq(startCenter)
+                        val endDist = hitDistanceSq(endCenter)
+                        val (picked, targetGeom) = when {
+                            startDist != null && sGeom != null && (endDist == null || startDist <= endDist) ->
+                                SelectionHandle.START to sGeom
+                            endDist != null && eGeom != null ->
+                                SelectionHandle.END to eGeom
+                            else -> return@awaitEachGesture
+                        }
+
+                        down.consume()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val cellCenter = Offset(
+                            (targetGeom.leftScreenX + targetGeom.rightScreenX) / 2f,
+                            (targetGeom.topScreenY + targetGeom.bottomScreenY) / 2f,
+                        )
+                        val fixedAnchor = if (picked == SelectionHandle.START) sel.end else sel.start
+                        var drag = ActiveSelectionDrag(
+                            kind = SelectionDragKind.Handle(fixedAnchor),
+                            pointerScreen = down.position,
+                            grabOffset = cellCenter - down.position,
+                        )
+                        activeDrag = drag
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                if (event.changes.count { it.pressed } >= 2) break
+                                if (change.positionChanged()) {
+                                    change.consume()
+                                    drag = drag.copy(pointerScreen = change.position)
+                                    activeDrag = drag
+                                    updateSelectionForDrag(drag)
+                                }
+                            }
+                        } finally {
+                            activeDrag = null
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        do {
+                            // The Initial pass runs before the list's own scrolling, so two fingers
+                            // zoom and pan here while one finger still scrolls the history.
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                activeDrag = null
+                                val next = (zoom * event.calculateZoom()).coerceIn(1f, MAX_TERMINAL_ZOOM)
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                pan = clampPan(
+                                    centroid - (centroid - pan) * (next / zoom) + event.calculatePan(),
+                                    next,
+                                    size.width.toFloat(),
+                                    size.height.toFloat(),
+                                )
+                                zoom = next
+                                event.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1 && zoom > 1f && !pressed[0].isConsumed && currentActiveDrag == null) {
+                                // The list only scrolls vertically: one finger pans sideways too.
+                                val dx = pressed[0].positionChange().x
+                                pan = clampPan(pan + Offset(dx, 0f), zoom, size.width.toFloat(), size.height.toFloat())
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                        val cell = hitTestCell(longPress.position) ?: return@awaitEachGesture
+                        val word = wordSelectionAt(currentSnapshot, cell) ?: return@awaitEachGesture
+                        longPress.consume()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        currentOnSelectionChange(word)
+                        var drag = ActiveSelectionDrag(
+                            kind = SelectionDragKind.LongPress(word),
+                            pointerScreen = longPress.position,
+                            grabOffset = Offset.Zero,
+                        )
+                        activeDrag = drag
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == longPress.id } ?: break
+                                if (!change.pressed) {
+                                    // Consume lift so detectTapGestures doesn't clear the new selection.
+                                    change.consume()
+                                    break
+                                }
+                                if (event.changes.count { it.pressed } >= 2) break
+                                if (change.positionChanged()) {
+                                    change.consume()
+                                    drag = drag.copy(pointerScreen = change.position)
+                                    activeDrag = drag
+                                    updateSelectionForDrag(drag)
+                                }
+                            }
+                        } finally {
+                            activeDrag = null
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            if (currentSelection != null) currentOnSelectionChange(null)
+                        },
+                        onDoubleTap = {
+                            if (currentSelection == null) {
+                                zoom = 1f
+                                pan = Offset.Zero
+                            }
+                        },
+                    )
                 },
-            contentPadding = PaddingValues(
-                start = TERMINAL_PADDING_H,
-                end = TERMINAL_PADDING_H,
-                top = 8.dp,
-                bottom = 8.dp + bottomInset,
-            ),
-            verticalArrangement = Arrangement.Bottom,
         ) {
-            items(lines.size) { i ->
-                val line = lines[i]
-                val text = remember(line, palette) { terminalLine(line, palette) }
-                Text(
-                    text = text,
-                    color = Color(palette.foreground),
-                    style = terminalTextStyle(fontSize),
-                    softWrap = false,
-                )
+            LazyColumn(
+                state = list,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = zoom
+                        scaleY = zoom
+                        translationX = pan.x
+                        translationY = pan.y
+                    },
+                contentPadding = PaddingValues(
+                    start = TERMINAL_PADDING_H,
+                    end = TERMINAL_PADDING_H,
+                    top = 8.dp,
+                    bottom = 8.dp + bottomInset,
+                ),
+                verticalArrangement = Arrangement.Bottom,
+            ) {
+                items(snapshot.rows.size) { i ->
+                    val row = snapshot.rows[i]
+                    val highlight = rowHighlight(snapshot, selection, i)
+                    val text = remember(row.spans, palette, highlight, selectionAccent, look.dark) {
+                        terminalLine(row.spans, palette, highlight, selectionAccent, look.dark)
+                    }
+                    DisposableEffect(i) {
+                        onDispose { visibleLayouts.remove(i) }
+                    }
+                    Text(
+                        text = text,
+                        color = Color(palette.foreground),
+                        style = terminalTextStyle(fontSize),
+                        softWrap = false,
+                        onTextLayout = { visibleLayouts[i] = it },
+                    )
+                }
+            }
+
+            // Pure visual teardrop handles in screen space: never scale with zoom and never block touches.
+            if (selection != null) {
+                val handleFill = MaterialTheme.colorScheme.primary
+                val handleOutline = Color(palette.background)
+                Canvas(Modifier.fillMaxSize()) {
+                    startGeom?.let { g ->
+                        drawTeardropHandle(
+                            tip = Offset(g.leftScreenX, g.bottomScreenY),
+                            radius = handleRadiusPx,
+                            isStart = true,
+                            fill = handleFill,
+                            outline = handleOutline,
+                        )
+                    }
+                    endGeom?.let { g ->
+                        drawTeardropHandle(
+                            tip = Offset(g.rightScreenX, g.bottomScreenY),
+                            radius = handleRadiusPx,
+                            isStart = false,
+                            fill = handleFill,
+                            outline = handleOutline,
+                        )
+                    }
+                }
             }
         }
 
@@ -1533,7 +1884,7 @@ private fun TerminalText(
                 .padding(end = 2.dp, top = 4.dp, bottom = 4.dp),
         )
 
-        if (zoomed) {
+        if (zoomed && selection == null && !showCopied) {
             ZoomResetPill(
                 zoom = { zoom },
                 onClick = {
@@ -1547,9 +1898,61 @@ private fun TerminalText(
             )
         }
 
+        if (showCopied) {
+            TerminalPill(
+                "Copied",
+                onClick = { showCopied = false },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+                    .semantics { contentDescription = "Copied to clipboard" },
+            )
+        }
+
+        if (selection != null && activeDrag == null) {
+            var barSize by remember { mutableStateOf(IntSize.Zero) }
+            val marginPx = with(density) { 8.dp.roundToPx() }
+            val anchorCenterX = when {
+                startGeom != null && endGeom != null -> (startGeom.leftScreenX + endGeom.rightScreenX) / 2f
+                startGeom != null -> startGeom.leftScreenX
+                endGeom != null -> endGeom.rightScreenX
+                else -> null
+            }
+            val (barX, barY) = toolbarOffsetPx(
+                boxWidth = viewWidthPx,
+                boxHeight = viewHeightPx,
+                barWidth = barSize.width,
+                barHeight = barSize.height,
+                marginPx = marginPx,
+                startTopY = startGeom?.topScreenY,
+                endBottomY = endGeom?.bottomScreenY,
+                anchorCenterX = anchorCenterX,
+                handleHeightPx = handleRadiusPx * 2f,
+            )
+            SelectionActionBar(
+                onCopy = {
+                    val text = extractSelectedText(snapshot, selection)
+                    if (text.isNotEmpty()) {
+                        context.getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("Terminal output", text))
+                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                        copiedTick++
+                    }
+                    onSelectionChange(null)
+                },
+                onSelectAll = {
+                    onSelectionChange(selectAll(snapshot))
+                },
+                onDismiss = { onSelectionChange(null) },
+                modifier = Modifier
+                    .offset { IntOffset(barX, barY) }
+                    .onSizeChanged { barSize = it },
+            )
+        }
+
         // Floating jump-to-bottom / new-output pill button
         AnimatedVisibility(
-            visible = !isNearBottom,
+            visible = !isNearBottom && selection == null,
             enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
             exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 2 },
             modifier = Modifier
@@ -1567,7 +1970,7 @@ private fun TerminalText(
                 onClick = {
                     follow = true
                     hasNewOutputWhileScrolled = false
-                    scope.launch { if (lines.isNotEmpty()) list.animateScrollToItem(lines.lastIndex) }
+                    scope.launch { if (snapshot.rows.isNotEmpty()) list.animateScrollToItem(snapshot.rows.lastIndex) }
                 },
                 interactionSource = jumpInteractionSource,
                 shape = RoundedCornerShape(20.dp),
@@ -1591,6 +1994,109 @@ private fun TerminalText(
                         color = if (hasNewOutputWhileScrolled) MaterialTheme.colorScheme.onPrimaryContainer else AppTheme.extra.textPrimary,
                     )
                 }
+            }
+        }
+    }
+}
+
+private val SELECTION_HANDLE_RADIUS = 10.dp
+private val SELECTION_HANDLE_HIT_HALF = 24.dp
+
+/** Draws a Material-style teardrop handle whose sharp corner touches [tip]. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTeardropHandle(
+    tip: Offset,
+    radius: Float,
+    isStart: Boolean,
+    fill: Color,
+    outline: Color,
+) {
+    val cx = if (isStart) tip.x - radius else tip.x + radius
+    val cy = tip.y + radius
+    val oval = Rect(cx - radius, cy - radius, cx + radius, cy + radius)
+    val path = Path().apply {
+        moveTo(tip.x, tip.y)
+        if (isStart) {
+            lineTo(cx + radius, cy)
+            arcTo(oval, startAngleDegrees = 0f, sweepAngleDegrees = 270f, forceMoveTo = false)
+        } else {
+            lineTo(cx, cy - radius)
+            arcTo(oval, startAngleDegrees = -90f, sweepAngleDegrees = 270f, forceMoveTo = false)
+        }
+        close()
+    }
+    drawPath(path, color = fill)
+    drawPath(path, color = outline, style = Stroke(width = 1.5.dp.toPx()))
+}
+
+/** Floating Copy / All / Clear bar anchored near the live terminal selection. */
+@Composable
+private fun SelectionActionBar(
+    onCopy: () -> Unit,
+    onSelectAll: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, AppTheme.extra.border),
+        shadowElevation = 6.dp,
+        modifier = modifier,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.height(38.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onCopy)
+                    .padding(horizontal = 14.dp),
+            ) {
+                Icon(
+                    Icons.Filled.ContentCopy,
+                    contentDescription = null,
+                    tint = AppTheme.extra.textPrimary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    "Copy",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AppTheme.extra.textPrimary,
+                )
+            }
+            Box(Modifier.width(1.dp).height(18.dp).background(AppTheme.extra.border))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onSelectAll)
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    "All",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = AppTheme.extra.textPrimary,
+                )
+            }
+            Box(Modifier.width(1.dp).height(18.dp).background(AppTheme.extra.border))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onDismiss)
+                    .padding(horizontal = 10.dp)
+                    .semantics { contentDescription = "Clear selection" },
+            ) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = null,
+                    tint = AppTheme.extra.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }
@@ -1638,17 +2144,6 @@ private val TERMINAL_FONT = 11.sp
 private fun terminalTextStyle(fontSize: TextUnit) =
     TextStyle(fontFamily = AppFonts.mono, fontSize = fontSize, lineHeight = fontSize * 1.27f)
 
-/**
- * Lines and characters for the selectable snapshot. One Text lays it all out, and Compose clips a
- * layout much past 262,000 px tall. At the default font both caps bound it to about 4,000
- * soft-wrapped rows on a narrow phone: blank lines cost a row each, long ones about one per 50
- * characters. A larger font makes rows taller and holds fewer characters per row, so the caps shrink
- * to keep the same height.
- */
-internal fun selectableTerminalCaps(fontScale: Float): Pair<Int, Int> {
-    val scale = fontScale.coerceAtLeast(1f)
-    return (2_000 / scale).toInt() to (100_000 / (scale * scale)).toInt()
-}
 private const val MAX_TERMINAL_ZOOM = 4f
 
 /** The font size, in sp, at which [cols] monospace columns fill [textWidthPx], at most 14sp. */
@@ -1668,29 +2163,6 @@ internal fun clampPan(pan: Offset, zoom: Float, width: Float, height: Float): Of
 @Composable
 private fun ZoomResetPill(zoom: () -> Float, onClick: () -> Unit, modifier: Modifier = Modifier) {
     TerminalPill("${(zoom() * 100).roundToInt()}% · Reset", onClick, modifier)
-}
-
-/** A snapshot of the terminal's text for long-press selection and the system Copy menu. */
-@Composable
-private fun TerminalSelectableText(text: String, modifier: Modifier, bottomInset: Dp) {
-    val look = AppTheme.palette
-    val palette = remember(look) { TerminalPalette.forLook(look) }
-    // Open at the newest output, as the terminal shows it: the scroll clamps to the text's end.
-    val scroll = rememberScrollState(Int.MAX_VALUE)
-    Box(
-        modifier
-            .background(Color(palette.background))
-            .verticalScroll(scroll),
-    ) {
-        SelectionContainer {
-            Text(
-                text,
-                Modifier.padding(start = TERMINAL_PADDING_H, end = TERMINAL_PADDING_H, top = 8.dp, bottom = 8.dp + bottomInset),
-                color = Color(palette.foreground),
-                style = terminalTextStyle(TERMINAL_FONT),
-            )
-        }
-    }
 }
 
 /** A small floating button over the terminal, quiet like the rest of the routine controls. */
@@ -1741,32 +2213,79 @@ private fun TerminalVerticalScrollbar(
     }
 }
 
-private fun terminalLine(line: List<StyledSpan>, palette: TerminalPalette) =
-    buildAnnotatedString {
-        line.forEach { span ->
-            if (span.style == CellStyle.DEFAULT) {
-                append(span.text)
-                return@forEach
-            }
-            val s = palette.resolve(span.style)
-            withStyle(
-                SpanStyle(
-                    color = Color(s.foreground),
-                    background = s.background?.let(::Color) ?: Color.Unspecified,
-                    fontWeight = if (s.bold) FontWeight.Bold else null,
-                    fontStyle = if (s.italic) FontStyle.Italic else null,
-                    textDecoration = when {
-                        s.underline && s.strike -> TextDecoration.combine(
-                            listOf(TextDecoration.Underline, TextDecoration.LineThrough),
-                        )
-                        s.underline -> TextDecoration.Underline
-                        s.strike -> TextDecoration.LineThrough
-                        else -> null
-                    },
-                ),
-            ) { append(span.text) }
+private fun terminalLine(
+    line: List<StyledSpan>,
+    palette: TerminalPalette,
+    highlight: RowHighlight? = null,
+    selectionAccent: Color = Color.Unspecified,
+    dark: Boolean = true,
+) = buildAnnotatedString {
+    val baseBg = Color(palette.background)
+    val selectionAlpha = if (dark) 0.42f else 0.30f
+
+    fun appendStyled(text: String, style: Long, selected: Boolean) {
+        if (text.isEmpty()) return
+        if (style == CellStyle.DEFAULT && !selected) {
+            append(text)
+            return
+        }
+        val s = palette.resolve(style)
+        val rawBg = s.background?.let(::Color)
+        val bg = if (selected) {
+            blendOver(rawBg ?: baseBg, selectionAccent, selectionAlpha)
+        } else {
+            rawBg ?: Color.Unspecified
+        }
+        withStyle(
+            SpanStyle(
+                color = Color(s.foreground),
+                background = bg,
+                fontWeight = if (s.bold) FontWeight.Bold else null,
+                fontStyle = if (s.italic) FontStyle.Italic else null,
+                textDecoration = when {
+                    s.underline && s.strike -> TextDecoration.combine(
+                        listOf(TextDecoration.Underline, TextDecoration.LineThrough),
+                    )
+                    s.underline -> TextDecoration.Underline
+                    s.strike -> TextDecoration.LineThrough
+                    else -> null
+                },
+            ),
+        ) { append(text) }
+    }
+
+    if (highlight == null) {
+        line.forEach { span -> appendStyled(span.text, span.style, selected = false) }
+        return@buildAnnotatedString
+    }
+
+    var charPos = 0
+    val hlStart = highlight.startCol
+    val hlEnd = highlight.endColExclusive
+    line.forEach { span ->
+        val spanStart = charPos
+        val spanEnd = charPos + span.text.length
+        charPos = spanEnd
+        if (spanEnd <= hlStart || spanStart >= hlEnd) {
+            appendStyled(span.text, span.style, selected = false)
+        } else {
+            val selFrom = maxOf(spanStart, hlStart) - spanStart
+            val selTo = minOf(spanEnd, hlEnd) - spanStart
+            if (selFrom > 0) appendStyled(span.text.substring(0, selFrom), span.style, selected = false)
+            appendStyled(span.text.substring(selFrom, selTo), span.style, selected = true)
+            if (selTo < span.text.length) appendStyled(span.text.substring(selTo), span.style, selected = false)
         }
     }
+    if (charPos < hlEnd) {
+        if (charPos < hlStart) append(" ".repeat(hlStart - charPos))
+        val padLen = hlEnd - maxOf(charPos, hlStart)
+        if (padLen > 0) {
+            withStyle(SpanStyle(background = blendOver(baseBg, selectionAccent, selectionAlpha))) {
+                append(" ".repeat(padLen))
+            }
+        }
+    }
+}
 
 @Composable
 private fun QuickKeyButton(

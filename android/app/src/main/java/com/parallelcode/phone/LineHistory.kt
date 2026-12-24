@@ -14,6 +14,10 @@ class LineHistory<T>(private val capacity: Int, private val blockSize: Int = 256
     /** Lines of the first block already dropped by the cap. */
     private var dropped = 0
 
+    /** Total lines ever evicted by the cap since creation or the last [clear]. */
+    var totalDropped: Long = 0L
+        private set
+
     var size = 0
         private set
 
@@ -26,6 +30,7 @@ class LineHistory<T>(private val capacity: Int, private val blockSize: Int = 256
         size++
         if (size > capacity) {
             dropped++
+            totalDropped++
             size--
             if (blocks.isNotEmpty() && dropped == blockSize) {
                 blocks.removeFirst()
@@ -42,6 +47,7 @@ class LineHistory<T>(private val capacity: Int, private val blockSize: Int = 256
         blocks.clear()
         open = ArrayList(blockSize)
         dropped = 0
+        totalDropped = 0L
         size = 0
     }
 

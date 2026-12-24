@@ -8,10 +8,26 @@ import java.nio.charset.CodingErrorAction
 data class StyledSpan(val text: String, val style: Long)
 
 /**
- * A row scrolled into history: its style runs, whether it continues the row above, and how many
+ * One terminal row: its style runs, whether it continues the row above via autowrap, and how many
  * blank cells were trimmed from its end (they matter when the next row continues it).
  */
-private class PastLine(val spans: List<StyledSpan>, val wrapped: Boolean, val trailingBlanks: Int)
+data class TerminalRow(val spans: List<StyledSpan>, val wrapped: Boolean, val trailingBlanks: Int) {
+    fun plainText(): String = buildString { spans.forEach { append(it.text) } }
+}
+
+/**
+ * Immutable snapshot of history then screen for rendering and selection.
+ * [baseLine] is the monotonic line index of `rows[0]`, so a selection keeps pointing at the same
+ * text even as older history rolls off the cap. [epoch] increments on full resets, scrollback
+ * clears, and alternate-screen transitions so stale selections are discarded.
+ */
+class TerminalSnapshot(
+    val rows: List<TerminalRow>,
+    val baseLine: Long,
+    val cols: Int,
+    val alternateScreen: Boolean,
+    val epoch: Int,
+)
 
 /** An empty cell. */
 private const val BLANK = " "
@@ -80,7 +96,8 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
     private var savedMainGrid: Array<Line>? = null
     // Lines that scrolled off never change again, so they are kept already split into style runs:
     // rendering then only has to split the screen's rows.
-    private val history = LineHistory<PastLine>(MAX_HISTORY)
+    private val history = LineHistory<TerminalRow>(MAX_HISTORY)
+    private var epoch = 0
     private var row = 0
     private var col = 0
     private var wrapPending = false
@@ -110,6 +127,7 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
         grid = blankGrid()
         savedMainGrid = null
         history.clear()
+        epoch++
         row = 0
         col = 0
         wrapPending = false
@@ -137,7 +155,7 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
         val shift = (row + 1 - newRows).coerceAtLeast(0)
         if (savedMainGrid == null) {
             for (r in 0 until shift) {
-                history.add(pastLine(grid[r]))
+                history.add(terminalRow(grid[r]))
             }
         }
         fun refit(old: Array<Line>, from: Int) = Array(newRows) { r ->
@@ -177,24 +195,46 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
     fun text(): String = styledLines().joinToString("\n") { line -> line.joinToString("") { it.text } }
 
     /**
+     * History then screen as [TerminalRow]s, without trailing blank lines. Built for every output
+     * frame, so history is shared from a snapshot rather than copied. The alternate screen shows
+     * alone, as in xterm: the history above it is the shell's, not the program's.
+     */
+    fun snapshot(): TerminalSnapshot {
+        val past = if (alternateScreen) emptyList() else history.snapshot()
+        val base = if (alternateScreen) 0L else history.totalDropped
+        val screen = grid.map(::terminalRow)
+        var count = past.size + screen.size
+        fun rowAt(i: Int) = if (i < past.size) past[i] else screen[i - past.size]
+        while (count > 0 && rowAt(count - 1).spans.isEmpty()) count--
+        val total = count
+        val rows = object : AbstractList<TerminalRow>() {
+            override val size = total
+
+            override fun get(index: Int): TerminalRow {
+                if (index !in 0 until total) throw IndexOutOfBoundsException("$index of $total")
+                return rowAt(index)
+            }
+        }
+        return TerminalSnapshot(
+            rows = rows,
+            baseLine = base,
+            cols = cols,
+            alternateScreen = alternateScreen,
+            epoch = epoch,
+        )
+    }
+
+    /**
      * History then screen, each line split into style runs, without trailing blank lines. Built
      * for every output frame, so the history is shared from a snapshot rather than copied. The
      * alternate screen shows alone, as in xterm: the history above it is the shell's, not the program's.
      */
     fun styledLines(): List<List<StyledSpan>> {
-        val past = if (alternateScreen) emptyList() else history.snapshot()
-        val screen = grid.map(::spans)
-        var count = past.size + screen.size
-        fun line(i: Int) = if (i < past.size) past[i].spans else screen[i - past.size]
-        while (count > 0 && line(count - 1).isEmpty()) count--
-        val total = count
+        val rows = snapshot().rows
         return object : AbstractList<List<StyledSpan>>() {
-            override val size = total
+            override val size = rows.size
 
-            override fun get(index: Int): List<StyledSpan> {
-                if (index !in 0 until total) throw IndexOutOfBoundsException("$index of $total")
-                return line(index)
-            }
+            override fun get(index: Int): List<StyledSpan> = rows[index].spans
         }
     }
 
@@ -204,7 +244,7 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
      * or command copies whole.
      */
     fun copyText(maxLines: Int, maxChars: Int): String {
-        val rows = (if (alternateScreen) emptyList() else history.snapshot()) + grid.map(::pastLine)
+        val rows = (if (alternateScreen) emptyList() else history.snapshot()) + grid.map(::terminalRow)
         val lines = ArrayList<StringBuilder>()
         rows.forEachIndexed { i, row ->
             val text = row.spans.joinToString("") { it.text }
@@ -218,9 +258,9 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
         return if (text.firstOrNull()?.isLowSurrogate() == true) text.drop(1) else text
     }
 
-    private fun pastLine(line: Line): PastLine {
+    private fun terminalRow(line: Line): TerminalRow {
         val end = contentEnd(line)
-        return PastLine(spans(line, end), line.wrapped, line.chars.size - end)
+        return TerminalRow(spans(line, end), line.wrapped, line.chars.size - end)
     }
 
     /** Trailing blanks only matter when they are painted with a background color. */
@@ -377,7 +417,7 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
         repeat(n.coerceAtMost(scrollBottom - scrollTop + 1)) {
             // Lines scrolling off the top row move into history so agent TUIs with pinned status bars can be scrolled.
             if (scrollTop == 0 && savedMainGrid == null) {
-                history.add(pastLine(grid[0]))
+                history.add(terminalRow(grid[0]))
             }
             for (r in scrollTop until scrollBottom) grid[r] = grid[r + 1]
             grid[scrollBottom] = blankLine()
@@ -482,10 +522,12 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
                     if (mode == 1049) saveCursor()
                     savedMainGrid = grid
                     grid = blankGrid()
-                } else if (!on) {
+                    epoch++
+                } else if (!on && savedMainGrid != null) {
                     savedMainGrid?.let { grid = it }
                     savedMainGrid = null
                     if (mode == 1049) restoreCursor()
+                    epoch++
                 }
             }
         }
@@ -502,7 +544,10 @@ class TerminalScreen(cols: Int = 80, rows: Int = 24) {
                 for (r in 0 until row) grid[r] = blankLine()
             }
             2 -> for (r in 0 until rows) grid[r] = blankLine()
-            3 -> history.clear()
+            3 -> {
+                history.clear()
+                epoch++
+            }
         }
     }
 

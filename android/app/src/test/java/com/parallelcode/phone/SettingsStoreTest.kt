@@ -176,6 +176,18 @@ class SettingsStoreTest {
     }
 
     @Test
+    fun showTaskUsageGaugeDefaultsOffAndPersists() {
+        assertFalse(store.showTaskUsageGauge)
+        store.showTaskUsageGauge = true
+        assertTrue(store.showTaskUsageGauge)
+        assertTrue(prefs.getBoolean(SettingsStore.KEY_SHOW_TASK_USAGE_GAUGE, false))
+
+        store.showTaskUsageGauge = false
+        assertFalse(store.showTaskUsageGauge)
+        assertFalse(prefs.getBoolean(SettingsStore.KEY_SHOW_TASK_USAGE_GAUGE, true))
+    }
+
+    @Test
     fun quickRepliesDefaultAndDropBlankLines() {
         assertEquals(SettingsStore.DEFAULT_QUICK_REPLIES, store.quickReplies)
         store.quickReplies = listOf(" continue ", "", "ship it")
