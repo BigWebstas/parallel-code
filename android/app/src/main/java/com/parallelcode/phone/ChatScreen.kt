@@ -87,6 +87,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.CircleShape
@@ -553,10 +554,15 @@ private fun TypingIndicator(modifier: Modifier) {
 
 @Composable
 private fun UserMessage(text: String) {
+    val uriHandler = LocalUriHandler.current
+    val linkColor = MaterialTheme.colorScheme.onPrimaryContainer
+    val linked = remember(text, linkColor, uriHandler) {
+        linkifyWebUrls(text, linkColor) { openWebUrl(uriHandler, it) }
+    }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         SelectionContainer {
             Text(
-                text,
+                linked,
                 Modifier
                     .widthIn(max = 320.dp)
                     .background(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.shapes.small)
@@ -570,6 +576,8 @@ private fun UserMessage(text: String) {
 
 @Composable
 private fun ShellMessage(item: ChatItem) {
+    val uriHandler = LocalUriHandler.current
+    val linkColor = AppTheme.extra.link
     val activity = item.activity
     val statusText = listOfNotNull(
         when (activity?.status) {
@@ -597,9 +605,12 @@ private fun ShellMessage(item: ChatItem) {
             color = if (activity?.status == "failed") MaterialTheme.colorScheme.error else AppTheme.extra.textMuted,
         )
         activity?.command?.takeIf { it.isNotBlank() }?.let { cmd ->
+            val linkedCmd = remember(cmd, linkColor, uriHandler) {
+                linkifyWebUrls("$ $cmd", linkColor) { openWebUrl(uriHandler, it) }
+            }
             SelectionContainer {
                 Text(
-                    "$ $cmd",
+                    linkedCmd,
                     fontFamily = AppFonts.mono,
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
@@ -609,9 +620,13 @@ private fun ShellMessage(item: ChatItem) {
             }
         }
         if (output.isNotBlank()) {
+            val fullOutput = output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else ""
+            val linkedOutput = remember(fullOutput, linkColor, uriHandler) {
+                linkifyWebUrls(fullOutput, linkColor) { openWebUrl(uriHandler, it) }
+            }
             SelectionContainer {
                 Text(
-                    output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
+                    linkedOutput,
                     Modifier.horizontalScroll(rememberScrollState()),
                     fontFamily = AppFonts.mono,
                     fontSize = 11.sp,
@@ -688,8 +703,14 @@ private fun ToolItem(item: ChatItem) {
                         }
                     }
                     if (output.isNotBlank()) {
+                        val uriHandler = LocalUriHandler.current
+                        val linkColor = AppTheme.extra.link
+                        val fullOutput = output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else ""
+                        val linkedOutput = remember(fullOutput, linkColor, uriHandler) {
+                            linkifyWebUrls(fullOutput, linkColor) { openWebUrl(uriHandler, it) }
+                        }
                         Text(
-                            output + if (item.text.length > MAX_TOOL_OUTPUT) "\n… (more on your computer)" else "",
+                            linkedOutput,
                             Modifier
                                 .padding(top = 6.dp)
                                 .horizontalScroll(rememberScrollState()),
@@ -902,9 +923,14 @@ private fun ThinkingItem(item: ChatItem) {
                 style = MaterialTheme.typography.labelSmall,
                 color = AppTheme.extra.textMuted,
             )
+            val uriHandler = LocalUriHandler.current
+            val linkColor = AppTheme.extra.link
+            val linkedThinking = remember(item.text, linkColor, uriHandler) {
+                linkifyWebUrls(item.text, linkColor) { openWebUrl(uriHandler, it) }
+            }
             SelectionContainer {
                 Text(
-                    item.text,
+                    linkedThinking,
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.extra.textMuted,
                 )
@@ -1015,9 +1041,14 @@ private fun RequestCard(
             fontWeight = FontWeight.Bold,
             color = AppTheme.extra.warningText,
         )
+        val uriHandler = LocalUriHandler.current
+        val linkColor = AppTheme.extra.link
         if (!isQuestion) {
+            val linkedText = remember(request.text, linkColor, uriHandler) {
+                linkifyWebUrls(request.text, linkColor) { openWebUrl(uriHandler, it) }
+            }
             SelectionContainer {
-                Text(request.text, style = MaterialTheme.typography.bodyMedium)
+                Text(linkedText, style = MaterialTheme.typography.bodyMedium)
             }
             request.diffs.forEach { diff ->
                 SelectionContainer { RequestDiff(diff) }
@@ -1030,15 +1061,21 @@ private fun RequestCard(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (showDetails) {
+                    val linkedDetails = remember(details, linkColor, uriHandler) {
+                        linkifyWebUrls(details, linkColor) { openWebUrl(uriHandler, it) }
+                    }
                     SelectionContainer {
-                        Text(details, fontFamily = AppFonts.mono, fontSize = 11.sp, lineHeight = 14.sp)
+                        Text(linkedDetails, fontFamily = AppFonts.mono, fontSize = 11.sp, lineHeight = 14.sp)
                     }
                 }
             }
         }
         request.questions.forEach { q ->
+            val linkedQuestion = remember(q.question, linkColor, uriHandler) {
+                linkifyWebUrls(q.question, linkColor) { openWebUrl(uriHandler, it) }
+            }
             SelectionContainer {
-                Text(q.question, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(linkedQuestion, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             }
             if (q.options.isNotEmpty()) {
                 Row(

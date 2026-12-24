@@ -145,6 +145,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.SpanStyle
@@ -1430,6 +1431,7 @@ private fun TerminalText(
     val selectionAccent = MaterialTheme.colorScheme.primary
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val uriHandler = LocalUriHandler.current
     // A lazy list lays out only the lines on screen; history lines keep their style runs between
     // frames, so a spinner repainting one row no longer rebuilds thousands of lines.
     val list = rememberLazyListState()
@@ -1547,7 +1549,7 @@ private fun TerminalText(
             if (viewCols > 0 && viewRows > 0) onViewSize(viewCols.coerceAtMost(500), viewRows.coerceAtMost(500))
         }
 
-        fun hitTestCell(screenPos: Offset): TerminalCell? {
+        fun hitTestCell(screenPos: Offset, clampPastLineEnd: Boolean = true): TerminalCell? {
             val snap = currentSnapshot
             val layoutInfo = list.layoutInfo
             val items = layoutInfo.visibleItemsInfo
@@ -1557,10 +1559,16 @@ private fun TerminalText(
             val item = items.firstOrNull { info ->
                 val top = info.offset - startOff
                 contentPos.y >= top && contentPos.y < top + info.size
-            } ?: if (contentPos.y < items.first().offset - startOff) items.first() else items.last()
+            } ?: if (clampPastLineEnd) {
+                if (contentPos.y < items.first().offset - startOff) items.first() else items.last()
+            } else {
+                return null
+            }
             val rowIndex = item.index.coerceIn(0, snap.rows.lastIndex)
             val rowLen = selectableRowLength(snap.rows, rowIndex)
-            val localX = (contentPos.x - paddingStartPx).coerceAtLeast(0f)
+            val rawLocalX = contentPos.x - paddingStartPx
+            if (!clampPastLineEnd && (rawLocalX < 0f || rowLen == 0)) return null
+            val localX = rawLocalX.coerceAtLeast(0f)
             val col = if (rowLen == 0) {
                 0
             } else {
@@ -1575,11 +1583,14 @@ private fun TerminalText(
                         cand > 0 && localX < layout.getBoundingBox(cand).left -> cand - 1
                         else -> cand
                     }
+                } else if (!clampPastLineEnd) {
+                    return null
                 } else if (currentCharWidthPx > 0f) {
                     (localX / currentCharWidthPx).toInt()
                 } else {
                     0
                 }
+                if (!clampPastLineEnd && raw !in 0 until rowLen) return null
                 val clamped = raw.coerceIn(0, rowLen - 1)
                 val text = snap.rows[rowIndex].plainText()
                 if (clamped in 1 until text.length && text[clamped].isLowSurrogate() && text[clamped - 1].isHighSurrogate()) {
@@ -1809,13 +1820,20 @@ private fun TerminalText(
                                 val dt = tapped.uptimeMillis - lastTapUptime
                                 val withinDoubleTap = dt in 1..viewConfiguration.doubleTapTimeoutMillis &&
                                     (tapped.position - lastTapPos).getDistance() <= doubleTapSlopPx
-                                if (withinDoubleTap) {
+                                if (withinDoubleTap && zoom > 1f) {
                                     zoom = 1f
                                     pan = Offset.Zero
                                     lastTapUptime = 0L
                                 } else {
-                                    lastTapUptime = tapped.uptimeMillis
-                                    lastTapPos = tapped.position
+                                    val url = hitTestCell(tapped.position, clampPastLineEnd = false)
+                                        ?.let { webUrlAt(currentSnapshot, it) }
+                                    if (url != null) {
+                                        lastTapUptime = 0L
+                                        openWebUrl(uriHandler, url)
+                                    } else {
+                                        lastTapUptime = tapped.uptimeMillis
+                                        lastTapPos = tapped.position
+                                    }
                                 }
                             }
                             return@awaitEachGesture
@@ -1879,8 +1897,9 @@ private fun TerminalText(
                 items(snapshot.rows.size) { i ->
                     val row = snapshot.rows[i]
                     val highlight = rowHighlight(snapshot, selection, i)
-                    val text = remember(row.spans, palette, highlight, selectionAccent, look.dark) {
-                        terminalLine(row.spans, palette, highlight, selectionAccent, look.dark)
+                    val linkRanges = remember(snapshot, i) { webUrlRangesOnRow(snapshot, i) }
+                    val text = remember(row.spans, palette, highlight, linkRanges, selectionAccent, look.dark) {
+                        terminalLine(row.spans, palette, highlight, linkRanges, selectionAccent, look.dark)
                     }
                     DisposableEffect(i) {
                         onDispose { visibleLayouts.remove(i) }
@@ -1976,6 +1995,9 @@ private fun TerminalText(
                 anchorCenterX = anchorCenterX,
                 handleHeightPx = handleRadiusPx * 2f,
             )
+            val selectedUrl = remember(snapshot, selection) {
+                singleWebUrlOrNull(extractSelectedText(snapshot, selection))
+            }
             SelectionActionBar(
                 onCopy = {
                     val text = extractSelectedText(snapshot, selection)
@@ -1986,6 +2008,12 @@ private fun TerminalText(
                         copiedTick++
                     }
                     onSelectionChange(null)
+                },
+                onOpenUrl = selectedUrl?.let { url ->
+                    {
+                        openWebUrl(uriHandler, url)
+                        onSelectionChange(null)
+                    }
                 },
                 onSelectAll = {
                     onSelectionChange(selectAll(snapshot))
@@ -2079,6 +2107,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTeardropHandle(
 @Composable
 private fun SelectionActionBar(
     onCopy: () -> Unit,
+    onOpenUrl: (() -> Unit)? = null,
     onSelectAll: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2114,6 +2143,23 @@ private fun SelectionActionBar(
                     fontWeight = FontWeight.SemiBold,
                     color = AppTheme.extra.textPrimary,
                 )
+            }
+            if (onOpenUrl != null) {
+                Box(Modifier.width(1.dp).height(18.dp).background(AppTheme.extra.border))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .clickable(onClick = onOpenUrl)
+                        .padding(horizontal = 12.dp),
+                ) {
+                    Text(
+                        "Open",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AppTheme.extra.link,
+                    )
+                }
             }
             Box(Modifier.width(1.dp).height(18.dp).background(AppTheme.extra.border))
             Box(
@@ -2264,6 +2310,7 @@ private fun terminalLine(
     line: List<StyledSpan>,
     palette: TerminalPalette,
     highlight: RowHighlight? = null,
+    linkRanges: List<IntRange> = emptyList(),
     selectionAccent: Color = Color.Unspecified,
     dark: Boolean = true,
 ) = buildAnnotatedString {
@@ -2303,32 +2350,42 @@ private fun terminalLine(
 
     if (highlight == null) {
         line.forEach { span -> appendStyled(span.text, span.style, selected = false) }
-        return@buildAnnotatedString
-    }
-
-    var charPos = 0
-    val hlStart = highlight.startCol
-    val hlEnd = highlight.endColExclusive
-    line.forEach { span ->
-        val spanStart = charPos
-        val spanEnd = charPos + span.text.length
-        charPos = spanEnd
-        if (spanEnd <= hlStart || spanStart >= hlEnd) {
-            appendStyled(span.text, span.style, selected = false)
-        } else {
-            val selFrom = maxOf(spanStart, hlStart) - spanStart
-            val selTo = minOf(spanEnd, hlEnd) - spanStart
-            if (selFrom > 0) appendStyled(span.text.substring(0, selFrom), span.style, selected = false)
-            appendStyled(span.text.substring(selFrom, selTo), span.style, selected = true)
-            if (selTo < span.text.length) appendStyled(span.text.substring(selTo), span.style, selected = false)
+    } else {
+        var charPos = 0
+        val hlStart = highlight.startCol
+        val hlEnd = highlight.endColExclusive
+        line.forEach { span ->
+            val spanStart = charPos
+            val spanEnd = charPos + span.text.length
+            charPos = spanEnd
+            if (spanEnd <= hlStart || spanStart >= hlEnd) {
+                appendStyled(span.text, span.style, selected = false)
+            } else {
+                val selFrom = maxOf(spanStart, hlStart) - spanStart
+                val selTo = minOf(spanEnd, hlEnd) - spanStart
+                if (selFrom > 0) appendStyled(span.text.substring(0, selFrom), span.style, selected = false)
+                appendStyled(span.text.substring(selFrom, selTo), span.style, selected = true)
+                if (selTo < span.text.length) appendStyled(span.text.substring(selTo), span.style, selected = false)
+            }
+        }
+        if (charPos < hlEnd) {
+            if (charPos < hlStart) append(" ".repeat(hlStart - charPos))
+            val padLen = hlEnd - maxOf(charPos, hlStart)
+            if (padLen > 0) {
+                withStyle(SpanStyle(background = blendOver(baseBg, selectionAccent, selectionAlpha))) {
+                    append(" ".repeat(padLen))
+                }
+            }
         }
     }
-    if (charPos < hlEnd) {
-        if (charPos < hlStart) append(" ".repeat(hlStart - charPos))
-        val padLen = hlEnd - maxOf(charPos, hlStart)
-        if (padLen > 0) {
-            withStyle(SpanStyle(background = blendOver(baseBg, selectionAccent, selectionAlpha))) {
-                append(" ".repeat(padLen))
+
+    if (linkRanges.isNotEmpty()) {
+        val len = length
+        linkRanges.forEach { range ->
+            val start = range.first.coerceIn(0, len)
+            val end = (range.last + 1).coerceIn(start, len)
+            if (end > start) {
+                addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, end)
             }
         }
     }
